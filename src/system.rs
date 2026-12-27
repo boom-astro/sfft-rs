@@ -168,9 +168,9 @@ impl System {
     }
 
     /// The number of pixels to sum over in [`weighted_normal`](Self::weighted_normal):
-    /// about a second's worth, and enough for the fit to converge quickly.
+    /// about a second's worth on one core, and enough for the fit to converge quickly.
     pub fn affordable_pixels(&self) -> usize {
-        const OPERATIONS: usize = 200_000_000_000;
+        const OPERATIONS: usize = 50_000_000_000;
         const PIXELS_PER_UNKNOWN: usize = 30;
         let n = self.unknowns.len();
         (OPERATIONS / (n * n)).max(PIXELS_PER_UNKNOWN * n)
