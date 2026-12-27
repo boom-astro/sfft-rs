@@ -1,8 +1,8 @@
 use ndarray::parallel::prelude::*;
 use ndarray::{Array2, ArrayView2, ArrayViewMut1, Axis, CowArray, Ix2};
 
-use crate::Wcs;
 use crate::subtract::fill;
+use crate::{Pixel, Wcs};
 
 /// Pixels between the positions that are projected exactly.
 const STEP: usize = 16;
@@ -111,8 +111,12 @@ impl Mapping {
     ///
     /// Values are interpolated as they are, as a surface brightness. A pixel is
     /// NaN where one of the four around its position is missing or outside.
-    pub fn resample(&self, image: ArrayView2<f64>, interpolation: Interpolation) -> Array2<f64> {
-        let mut out = Array2::zeros(self.shape);
+    pub fn resample<P: Pixel>(
+        &self,
+        image: ArrayView2<P>,
+        interpolation: Interpolation,
+    ) -> Array2<P> {
+        let mut out = Array2::from_elem(self.shape, P::from_value(0.0));
         let sampler = Sampler::new(image, interpolation);
         self.rows(out.axis_iter_mut(Axis(0)).into_par_iter(), |out, at| {
             sampler.row(at, out);
@@ -122,16 +126,16 @@ impl Mapping {
 
     /// The other image, its variance and the pixels of its sources on this one's
     /// pixels. A pixel is a source's when `share` of it is.
-    pub(crate) fn resample_exposure(
+    pub(crate) fn resample_exposure<P: Pixel>(
         &self,
-        image: ArrayView2<f64>,
-        variance: ArrayView2<f64>,
+        image: ArrayView2<P>,
+        variance: ArrayView2<P>,
         sources: ArrayView2<bool>,
         interpolation: Interpolation,
         share: f64,
-    ) -> (Array2<f64>, Array2<f64>, Array2<bool>) {
-        let mut out = Array2::zeros(self.shape);
-        let mut out_variance = Array2::zeros(self.shape);
+    ) -> (Array2<P>, Array2<P>, Array2<bool>) {
+        let mut out = Array2::from_elem(self.shape, P::from_value(0.0));
+        let mut out_variance = out.clone();
         let mut out_sources = Array2::from_elem(self.shape, false);
         let image = Sampler::new(image, interpolation);
         // Interpolated variance leaves out the noise that neighbouring pixels
@@ -224,16 +228,16 @@ fn cubic(position: f64, nodes: usize) -> (usize, [f64; 4]) {
 }
 
 /// Reads an image between its pixels.
-enum Sampler<'a> {
-    Bilinear(ArrayView2<'a, f64>),
+enum Sampler<'a, P> {
+    Bilinear(ArrayView2<'a, P>),
     Lanczos3 {
-        image: ArrayView2<'a, f64>,
-        filled: CowArray<'a, f64, Ix2>,
+        image: ArrayView2<'a, P>,
+        filled: CowArray<'a, P, Ix2>,
     },
 }
 
-impl<'a> Sampler<'a> {
-    fn new(image: ArrayView2<'a, f64>, interpolation: Interpolation) -> Self {
+impl<'a, P: Pixel> Sampler<'a, P> {
+    fn new(image: ArrayView2<'a, P>, interpolation: Interpolation) -> Self {
         match interpolation {
             Interpolation::Bilinear => Sampler::Bilinear(image),
             Interpolation::Lanczos3 => Sampler::Lanczos3 {
@@ -243,18 +247,18 @@ impl<'a> Sampler<'a> {
         }
     }
 
-    fn row(&self, positions: &[[f64; 2]], mut out: ArrayViewMut1<f64>) {
+    fn row(&self, positions: &[[f64; 2]], mut out: ArrayViewMut1<P>) {
         for (out, &at) in out.iter_mut().zip(positions) {
-            *out = match self {
-                Sampler::Bilinear(image) => bilinear(image, at, |v| v),
+            *out = P::from_value(match self {
+                Sampler::Bilinear(image) => bilinear(image, at, P::value),
                 Sampler::Lanczos3 { image, filled } => {
-                    if bilinear(image, at, |v| v).is_nan() {
+                    if bilinear(image, at, P::value).is_nan() {
                         f64::NAN
                     } else {
                         interpolate(filled, at, Interpolation::Lanczos3, Outside::Edge)
                     }
                 }
-            };
+            });
         }
     }
 }
@@ -308,7 +312,7 @@ enum Outside {
     Edge,
 }
 
-fn interpolate<S: ndarray::Data<Elem = f64>>(
+fn interpolate<P: Pixel, S: ndarray::Data<Elem = P>>(
     image: &ndarray::ArrayBase<S, ndarray::Ix2>,
     position: [f64; 2],
     interpolation: Interpolation,
@@ -329,7 +333,7 @@ fn interpolate<S: ndarray::Data<Elem = f64>>(
         };
         for (j, wx) in wx[..n].iter().enumerate() {
             if let Some(x) = index(corner[1], j, image.ncols()) {
-                sum += wy * wx * image[[y, x]];
+                sum += wy * wx * image[[y, x]].value();
             }
         }
     }

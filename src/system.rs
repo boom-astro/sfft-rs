@@ -10,7 +10,7 @@ use rustfft::num_complex::Complex64;
 use crate::basis::Term;
 use crate::fourier::{Fft2, Spectrum};
 use crate::model::{Unknown, Unknowns};
-use crate::{Error, Model};
+use crate::{Error, Model, Pixel};
 
 pub(crate) struct System {
     pub unknowns: Unknowns,
@@ -57,7 +57,7 @@ impl System {
     }
 
     /// The transform of a term, multiplied by an image if there is one.
-    fn product(&self, term: &Term, image: Option<ArrayView2<f64>>) -> Spectrum {
+    fn product<P: Pixel>(&self, term: &Term, image: Option<ArrayView2<P>>) -> Spectrum {
         self.fft.forward(|y, out| {
             if y >= self.shape[0] {
                 return;
@@ -68,13 +68,13 @@ impl System {
             }
             if let Some(image) = image {
                 for (out, v) in out.iter_mut().zip(image.row(y)) {
-                    *out *= v;
+                    *out *= v.value();
                 }
             }
         })
     }
 
-    pub fn planes(&self, reference: ArrayView2<f64>) -> Vec<Spectrum> {
+    pub fn planes<P: Pixel>(&self, reference: ArrayView2<P>) -> Vec<Spectrum> {
         self.planes
             .iter()
             .map(|term| self.product(term, Some(reference)))
@@ -96,7 +96,7 @@ impl System {
             .background
             .iter()
             .map(|term| {
-                let spectrum = self.product(term, None);
+                let spectrum = self.product::<f64>(term, None);
                 planes
                     .iter()
                     .map(|plane| self.fft.correlation(plane, &spectrum, m))
@@ -180,11 +180,11 @@ impl System {
     /// and the sums of the products with the science image. With more than
     /// `wanted` such pixels they are estimated from a sample, drawn more often
     /// where the reference is bright.
-    pub fn weighted_normal(
+    pub fn weighted_normal<P: Pixel, W: Pixel>(
         &self,
-        reference: ArrayView2<f64>,
-        science: ArrayView2<f64>,
-        weights: ArrayView2<f64>,
+        reference: ArrayView2<P>,
+        science: ArrayView2<P>,
+        weights: ArrayView2<W>,
         wanted: usize,
     ) -> WeightedNormal {
         const CHUNK: usize = 4096;
@@ -201,7 +201,7 @@ impl System {
                 .zip(pixels)
                 .for_each(|(row, &(position, weight))| {
                     self.row(reference, position, &mut row[..n]);
-                    row[n] = science[position];
+                    row[n] = science[position].value();
                     row.iter_mut().for_each(|v| *v *= weight.sqrt());
                 });
             let rows = faer::MatRef::from_row_major_slice(rows, pixels.len(), columns);
@@ -226,12 +226,12 @@ impl System {
     }
 
     /// The value of each of the system's images at one pixel.
-    fn row(&self, reference: ArrayView2<f64>, [y, x]: [usize; 2], out: &mut [f64]) {
+    fn row<P: Pixel>(&self, reference: ArrayView2<P>, [y, x]: [usize; 2], out: &mut [f64]) {
         let side = self.unknowns.side;
         let free = side * side - 1;
         let (pixels, rest) = out.split_at_mut(self.unknowns.n_pixels());
         let (scales, backgrounds) = rest.split_at_mut(self.unknowns.scaling);
-        let here = reference[[y, x]];
+        let here = reference[[y, x]].value();
         let center = self.unknowns.center();
         for (column, a) in (0..side * side).filter(|a| *a != center).enumerate() {
             let from = [
@@ -240,7 +240,7 @@ impl System {
             ];
             let shifted = match from {
                 [Some(y), Some(x)] if y < self.shape[0] && x < self.shape[1] => {
-                    Some((reference[[y, x]], y, x))
+                    Some((reference[[y, x]].value(), y, x))
                 }
                 _ => None,
             };
@@ -259,14 +259,15 @@ impl System {
 
     /// About `wanted` of the pixels of nonzero weight, with their weights
     /// raised to stand for the pixels left out; whether these are all of them.
-    fn sample(
+    fn sample<P: Pixel, W: Pixel>(
         &self,
-        reference: ArrayView2<f64>,
-        weights: ArrayView2<f64>,
+        reference: ArrayView2<P>,
+        weights: ArrayView2<W>,
         wanted: usize,
     ) -> (Vec<([usize; 2], f64)>, bool) {
         const TILES: usize = 8;
-        let used = |((y, x), w): ((usize, usize), &f64)| (*w > 0.0).then_some(([y, x], *w));
+        let used =
+            |((y, x), w): ((usize, usize), &W)| (w.value() > 0.0).then_some(([y, x], w.value()));
         let pixels: Vec<_> = weights.indexed_iter().filter_map(used).collect();
         if pixels.len() <= wanted {
             return (pixels, true);
@@ -281,7 +282,7 @@ impl System {
                 let rows = y.saturating_sub(m)..(y + m + 1).min(self.shape[0]);
                 let columns = x.saturating_sub(m)..(x + m + 1).min(self.shape[1]);
                 let footprint = reference.slice(s![rows, columns]);
-                w * footprint.iter().map(|v| v * v).sum::<f64>()
+                w * footprint.iter().map(|v| v.value().powi(2)).sum::<f64>()
             })
             .collect();
         let tile =
@@ -358,22 +359,22 @@ impl System {
     }
 
     /// [`evaluate`](Self::evaluate) by summing over the kernel at every pixel.
-    pub fn evaluate_directly(&self, reference: ArrayView2<f64>, x: &[f64]) -> Array2<f64> {
+    pub fn evaluate_directly<P: Pixel>(&self, reference: ArrayView2<P>, x: &[f64]) -> Array2<P> {
         let kernels = self.kernels(x);
         let (across, index) = self.across();
         let side = self.unknowns.side;
         let m = side / 2;
         let [ny, nx] = self.shape;
         let [n0, n1] = [self.fft.n0, self.fft.n1];
-        let mut image = Array2::zeros((ny, nx));
+        let mut image = Array2::from_elem((ny, nx), P::from_value(0.0));
         image
             .outer_iter_mut()
             .into_par_iter()
             .enumerate()
             .for_each_init(
-                || (vec![0.0; nx + 2 * m], vec![0.0; side]),
-                |(line, taps), (y, mut out)| {
-                    let out = out.as_slice_mut().expect("the image is stored row by row");
+                || (vec![0.0; nx + 2 * m], vec![0.0; side], vec![0.0; nx]),
+                |(line, taps, sum), (y, mut out)| {
+                    sum.fill(0.0);
                     for a in 0..side {
                         let from = (y + n0 + m - a) % n0;
                         if from >= ny {
@@ -394,18 +395,27 @@ impl System {
                                 }
                             }
                             for ((v, r), f) in line[m..].iter_mut().zip(row).zip(*factor) {
-                                *v = r * f;
+                                *v = r.value() * f;
                             }
                             // Beyond its edges the grid wraps around.
                             for i in 0..m {
-                                let at = |x: usize| if x < nx { row[x] * factor[x] } else { 0.0 };
+                                let at = |x: usize| {
+                                    if x < nx {
+                                        row[x].value() * factor[x]
+                                    } else {
+                                        0.0
+                                    }
+                                };
                                 line[i] = at((i + n1 - m) % n1);
                                 line[m + nx + i] = at((nx + i) % n1);
                             }
-                            add_convolved(out, line, taps);
+                            add_convolved(sum, line, taps);
                         }
                     }
-                    self.add_background(y, x, out);
+                    self.add_background(y, x, sum);
+                    for (out, v) in out.iter_mut().zip(sum) {
+                        *out = P::from_value(*v);
+                    }
                 },
             );
         image
@@ -447,12 +457,12 @@ impl System {
     }
 
     /// The sum over the image of `values` times each term.
-    pub fn project(&self, planes: &[Spectrum], values: ArrayView2<f64>) -> Vec<f64> {
+    pub fn project<P: Pixel>(&self, planes: &[Spectrum], values: ArrayView2<P>) -> Vec<f64> {
         let m = self.half_width();
         let spectrum = self.fft.forward(|y, out| {
             if y < self.shape[0] {
                 for (out, v) in out.iter_mut().zip(values.row(y)) {
-                    *out = *v;
+                    *out = v.value();
                 }
             }
         });
@@ -465,8 +475,14 @@ impl System {
             .par_iter()
             .map(|term| {
                 let rows = values.rows().into_iter().zip(&term.y);
-                rows.map(|(row, y)| y * row.iter().zip(&term.x).map(|(v, x)| v * x).sum::<f64>())
-                    .sum()
+                rows.map(|(row, y)| {
+                    y * row
+                        .iter()
+                        .zip(&term.x)
+                        .map(|(v, x)| v.value() * x)
+                        .sum::<f64>()
+                })
+                .sum()
             })
             .collect();
         let side = self.unknowns.side;
@@ -649,6 +665,8 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(a, b)| a * b).sum()
 }
 
-pub(crate) fn multiply(a: ArrayView2<f64>, b: ArrayView2<f64>) -> Array2<f64> {
-    Zip::from(a).and(b).par_map_collect(|a, b| a * b)
+pub(crate) fn multiply<A: Pixel, B: Pixel>(a: ArrayView2<A>, b: ArrayView2<B>) -> Array2<f64> {
+    Zip::from(a)
+        .and(b)
+        .par_map_collect(|a, b| a.value() * b.value())
 }

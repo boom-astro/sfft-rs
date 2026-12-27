@@ -9,6 +9,8 @@ use rayon::prelude::*;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 use rustfft::{Fft, FftPlanner, num_complex::Complex64};
 
+use crate::Pixel;
+
 pub(crate) type Spectrum = Vec<Complex64>;
 
 const ZERO: Complex64 = Complex64::new(0.0, 0.0);
@@ -195,10 +197,12 @@ impl Fft2 {
     }
 
     /// The transform of an image that fits in the grid, zero beyond it.
-    pub fn image(&self, image: ArrayView2<f64>) -> Spectrum {
+    pub fn image<P: Pixel>(&self, image: ArrayView2<P>) -> Spectrum {
         self.forward(|y, row| {
             if y < image.nrows() {
-                row.iter_mut().zip(image.row(y)).for_each(|(r, v)| *r = *v);
+                row.iter_mut()
+                    .zip(image.row(y))
+                    .for_each(|(r, v)| *r = v.value());
             }
         })
     }

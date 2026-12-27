@@ -6,7 +6,7 @@ use rayon::prelude::*;
 use crate::fourier::fast_size;
 use crate::model::{Penalty, Unknown};
 use crate::system::{Factor, System, conjugate_gradients, multiply, symmetric_product};
-use crate::{Error, Model};
+use crate::{Error, Model, Pixel};
 
 /// The noise of the science image, from which the flux scale gets its error.
 #[derive(Debug, Clone, Copy)]
@@ -36,20 +36,20 @@ impl Model {
     /// Every reference pixel within the kernel's half-width of such a pixel
     /// enters the fit and must hold a good value; outside the image the
     /// reference counts as zero. [`difference`](crate::difference) sees to both.
-    pub fn fit(
+    pub fn fit<P: Pixel>(
         &self,
-        reference: ArrayView2<f64>,
-        science: ArrayView2<f64>,
+        reference: ArrayView2<P>,
+        science: ArrayView2<P>,
         weights: ArrayView2<f64>,
     ) -> Result<Solution, Error> {
         self.fit_with_noise(reference, science, weights, None)
     }
 
     /// [`fit`](Self::fit), with the error of the flux scale.
-    pub fn fit_with_noise(
+    pub fn fit_with_noise<P: Pixel>(
         &self,
-        reference: ArrayView2<f64>,
-        science: ArrayView2<f64>,
+        reference: ArrayView2<P>,
+        science: ArrayView2<P>,
         weights: ArrayView2<f64>,
         noise: Option<Noise>,
     ) -> Result<Solution, Error> {
@@ -58,18 +58,18 @@ impl Model {
 
     /// `pixels` limits the pixels behind the matrix that starts the fit; the
     /// result does not depend on it.
-    fn fit_from_sample(
+    pub(crate) fn fit_from_sample<P: Pixel, W: Pixel>(
         &self,
-        reference: ArrayView2<f64>,
-        science: ArrayView2<f64>,
-        weights: ArrayView2<f64>,
+        reference: ArrayView2<P>,
+        science: ArrayView2<P>,
+        weights: ArrayView2<W>,
         noise: Option<Noise>,
         pixels: Option<usize>,
     ) -> Result<Solution, Error> {
         let shape = self.check_images(reference, science, noise)?;
         check_shape("the weight image", weights, reference.dim())?;
-        let total: f64 = weights.iter().sum();
-        if weights.iter().any(|w| *w < 0.0) || !total.is_finite() || total == 0.0 {
+        let total: f64 = weights.iter().map(|w| w.value()).sum();
+        if weights.iter().any(|w| w.value() < 0.0) || !total.is_finite() || total == 0.0 {
             return Err(Error::Weights);
         }
         let grid = shape.map(|n| fast_size(n + 2 * self.half_width));
@@ -123,10 +123,10 @@ impl Model {
     /// Fits the model over every pixel of images that wrap around at their
     /// edges, as SFFT does. The pixels that should not count are set to zero in
     /// both images beforehand; a zeroed pixel inside a source biases the fit.
-    pub fn fit_periodic(
+    pub fn fit_periodic<P: Pixel>(
         &self,
-        reference: ArrayView2<f64>,
-        science: ArrayView2<f64>,
+        reference: ArrayView2<P>,
+        science: ArrayView2<P>,
         noise: Option<Noise>,
     ) -> Result<Solution, Error> {
         let shape = self.check_images(reference, science, noise)?;
@@ -148,10 +148,10 @@ impl Model {
         self.solution(shape, shape, factor.solve(&b), scale_covariance, 0)
     }
 
-    fn check_images(
+    fn check_images<P: Pixel>(
         &self,
-        reference: ArrayView2<f64>,
-        science: ArrayView2<f64>,
+        reference: ArrayView2<P>,
+        science: ArrayView2<P>,
         noise: Option<Noise>,
     ) -> Result<[usize; 2], Error> {
         let shape = [reference.nrows(), reference.ncols()];
@@ -269,9 +269,9 @@ fn correlated_sum(a: &Array2<f64>, b: &Array2<f64>, c: ArrayView2<f64>) -> f64 {
         .sum()
 }
 
-fn check_shape(
+fn check_shape<P: Pixel>(
     what: &'static str,
-    image: ArrayView2<f64>,
+    image: ArrayView2<P>,
     expected: (usize, usize),
 ) -> Result<(), Error> {
     if image.dim() != expected {
@@ -284,13 +284,13 @@ fn check_shape(
     Ok(())
 }
 
-fn check_image(
+fn check_image<P: Pixel>(
     what: &'static str,
-    image: ArrayView2<f64>,
+    image: ArrayView2<P>,
     expected: (usize, usize),
 ) -> Result<(), Error> {
     check_shape(what, image, expected)?;
-    if image.iter().any(|v| !v.is_finite()) {
+    if image.iter().any(|v| !v.value().is_finite()) {
         return Err(Error::NotFinite(what));
     }
     Ok(())
@@ -307,23 +307,23 @@ impl Solution {
     }
 
     /// The science image minus the matched reference and the background.
-    pub fn subtract(
+    pub fn subtract<P: Pixel>(
         &self,
-        reference: ArrayView2<f64>,
-        science: ArrayView2<f64>,
-    ) -> Result<Array2<f64>, Error> {
+        reference: ArrayView2<P>,
+        science: ArrayView2<P>,
+    ) -> Result<Array2<P>, Error> {
         let expected = (self.shape[0], self.shape[1]);
         check_image("the science image", science, expected)?;
         let mut out = self.matched(reference)?;
         Zip::from(&mut out)
             .and(science)
-            .par_for_each(|out, s| *out = s - *out);
+            .par_for_each(|out, s| *out = P::from_value(s.value() - out.value()));
         Ok(out)
     }
 
     /// The reference as the model expects it in the science image: convolved,
     /// scaled, and with the background difference added.
-    pub fn matched(&self, reference: ArrayView2<f64>) -> Result<Array2<f64>, Error> {
+    pub fn matched<P: Pixel>(&self, reference: ArrayView2<P>) -> Result<Array2<P>, Error> {
         let expected = (self.shape[0], self.shape[1]);
         check_image("the reference image", reference, expected)?;
         let system = System::new(&self.model, self.shape, self.grid);
@@ -331,7 +331,7 @@ impl Solution {
             return Ok(system.evaluate_directly(reference, &self.unknowns));
         }
         let planes = system.planes(reference);
-        Ok(system.evaluate(&planes, &self.unknowns))
+        Ok(system.evaluate(&planes, &self.unknowns).mapv(P::from_value))
     }
 
     /// The kernel at a position; it sums to the flux scale there.

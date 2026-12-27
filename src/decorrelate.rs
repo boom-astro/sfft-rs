@@ -1,10 +1,10 @@
 use ndarray::{Array2, ArrayView2, CowArray, Ix2, Zip, s};
 use rayon::prelude::*;
 
-use crate::Error;
 use crate::blocks::Blocks;
 use crate::fourier::{Fft2, Spectrum};
 use crate::subtract::{fill, fill_in_place, keep_missing};
+use crate::{Error, Pixel};
 
 /// The grid on which the reach of the decorrelating filter is found.
 const PROBE: usize = 256;
@@ -83,12 +83,15 @@ impl Decorrelation {
     }
 
     /// The image with its noise decorrelated. Missing pixels stay missing.
-    pub fn image(&self, image: ArrayView2<f64>) -> Result<Array2<f64>, Error> {
+    pub fn image<P: Pixel>(&self, image: ArrayView2<P>) -> Result<Array2<P>, Error> {
         self.decorrelated(image.into())
     }
 
     /// [`image`](Self::image), which uses the memory of an image that it owns.
-    pub(crate) fn decorrelated(&self, image: CowArray<f64, Ix2>) -> Result<Array2<f64>, Error> {
+    pub(crate) fn decorrelated<P: Pixel>(
+        &self,
+        image: CowArray<P, Ix2>,
+    ) -> Result<Array2<P>, Error> {
         check_shape("the image to decorrelate", image.dim(), self.shape)?;
         let (image, missing) = filled(image);
         let mut out = self.blocks.convolve(&[(image.view(), &self.filter[..])]);
@@ -118,12 +121,15 @@ impl Decorrelation {
 
     /// The variance of the decorrelated image, from the variance of each part
     /// before its convolution, in the order the parts were given.
-    pub fn variance(&self, parts: &[ArrayView2<f64>]) -> Result<Array2<f64>, Error> {
+    pub fn variance<P: Pixel>(&self, parts: &[ArrayView2<P>]) -> Result<Array2<P>, Error> {
         self.variance_of(parts.iter().map(|v| (*v).into()).collect())
     }
 
     /// [`variance`](Self::variance), which uses the memory of images it owns.
-    pub(crate) fn variance_of(&self, parts: Vec<CowArray<f64, Ix2>>) -> Result<Array2<f64>, Error> {
+    pub(crate) fn variance_of<P: Pixel>(
+        &self,
+        parts: Vec<CowArray<P, Ix2>>,
+    ) -> Result<Array2<P>, Error> {
         if parts.len() != self.kernels.len() {
             return Err(Error::Model(format!(
                 "{} variance images for {} parts",
@@ -158,8 +164,8 @@ impl Decorrelation {
 }
 
 /// An image with values in its missing pixels, and which those are.
-fn filled(image: CowArray<f64, Ix2>) -> (CowArray<f64, Ix2>, Option<Array2<bool>>) {
-    if image.iter().all(|v| v.is_finite()) {
+fn filled<P: Pixel>(image: CowArray<P, Ix2>) -> (CowArray<P, Ix2>, Option<Array2<bool>>) {
+    if image.iter().all(|v| v.value().is_finite()) {
         return (image, None);
     }
     let mut image = image.into_owned();
@@ -224,22 +230,25 @@ fn reach(filter: &Array2<f64>) -> usize {
 
 /// An image convolved with a small kernel, such as another image's PSF. The
 /// image counts as zero beyond its edges, and missing pixels stay missing.
-pub fn convolve(image: ArrayView2<f64>, kernel: ArrayView2<f64>) -> Result<Array2<f64>, Error> {
+pub fn convolve<P: Pixel>(
+    image: ArrayView2<P>,
+    kernel: ArrayView2<f64>,
+) -> Result<Array2<P>, Error> {
     let half = kernel.nrows().max(kernel.ncols()) / 2;
     let mut out = convolve_filled(fill(image, half).view(), kernel)?;
     Zip::from(&mut out).and(image).par_for_each(|out, v| {
-        if !v.is_finite() {
-            *out = f64::NAN;
+        if !v.value().is_finite() {
+            *out = P::from_value(f64::NAN);
         }
     });
     Ok(out)
 }
 
 /// [`convolve`] for an image without missing pixels.
-pub(crate) fn convolve_filled(
-    image: ArrayView2<f64>,
+pub(crate) fn convolve_filled<P: Pixel>(
+    image: ArrayView2<P>,
     kernel: ArrayView2<f64>,
-) -> Result<Array2<f64>, Error> {
+) -> Result<Array2<P>, Error> {
     let (ny, nx) = image.dim();
     let half = kernel.nrows().max(kernel.ncols()) / 2;
     check_kernel(kernel, [ny, nx])?;
@@ -264,15 +273,23 @@ pub fn compose(a: ArrayView2<f64>, b: ArrayView2<f64>) -> Array2<f64> {
 ///
 /// The noise must be independent from pixel to pixel, as in a decorrelated
 /// image. A pixel is NaN where the image is; other missing pixels count as zero.
-pub fn psf_flux(
-    image: ArrayView2<f64>,
-    variance: ArrayView2<f64>,
+pub fn psf_flux<P: Pixel>(
+    image: ArrayView2<P>,
+    variance: ArrayView2<P>,
     psf: ArrayView2<f64>,
-) -> Result<(Array2<f64>, Array2<f64>), Error> {
+) -> Result<(Array2<P>, Array2<P>), Error> {
     check_shape("the variance", variance.dim(), image.dim())?;
     let flipped = psf.slice(s![..;-1, ..;-1]);
     let norm: f64 = psf.iter().map(|v| v * v).sum();
-    let zeroed = |a: ArrayView2<f64>| a.mapv(|v| if v.is_finite() { v } else { 0.0 });
+    let zeroed = |a: ArrayView2<P>| {
+        a.mapv(|v| {
+            if v.value().is_finite() {
+                v
+            } else {
+                P::from_value(0.0)
+            }
+        })
+    };
     let mut flux = convolve(zeroed(image).view(), flipped)?;
     let squared = flipped.mapv(|v| v * v);
     let mut error = convolve(zeroed(variance).view(), squared.view())?;
@@ -280,11 +297,11 @@ pub fn psf_flux(
         .and(&mut error)
         .and(image)
         .for_each(|flux, error, v| {
-            if v.is_finite() {
-                *flux /= norm;
-                *error = error.max(0.0).sqrt() / norm;
+            if v.value().is_finite() {
+                *flux = P::from_value(flux.value() / norm);
+                *error = P::from_value(error.value().max(0.0).sqrt() / norm);
             } else {
-                (*flux, *error) = (f64::NAN, f64::NAN);
+                (*flux, *error) = (P::from_value(f64::NAN), P::from_value(f64::NAN));
             }
         });
     Ok((flux, error))

@@ -4,7 +4,7 @@ use ndarray::{Array2, ArrayView2, Axis};
 use crate::align::{Interpolation, Mapping};
 use crate::decorrelate::{Decorrelation, NoisePart, compose, convolve_filled};
 use crate::subtract::{difference_of_filled, fill_in_place, keep_missing};
-use crate::{Error, Model, Solution};
+use crate::{Error, Model, Pixel, Solution};
 
 /// The least part of a pixel that a reference source must cover for the fit to
 /// use it.
@@ -12,10 +12,10 @@ const SOURCE_SHARE: f64 = 0.1;
 
 /// One image of a pair, on its own pixels.
 #[derive(Debug, Clone, Copy)]
-pub struct Exposure<'a> {
+pub struct Exposure<'a, P = f64> {
     /// The image with its background subtracted, NaN where a pixel has no value.
-    pub image: ArrayView2<'a, f64>,
-    pub variance: ArrayView2<'a, f64>,
+    pub image: ArrayView2<'a, P>,
+    pub variance: ArrayView2<'a, P>,
     /// An odd number of pixels a side, with the source at the centre.
     pub psf: ArrayView2<'a, f64>,
     /// The noise of a pixel of blank sky.
@@ -27,14 +27,14 @@ pub struct Exposure<'a> {
 
 /// The difference of a pair, on the pixels and the flux scale of the science
 /// image, with noise that is independent from pixel to pixel.
-pub struct PairDifference {
+pub struct PairDifference<P = f64> {
     /// NaN where either image has no value. Pixels within a PSF of those carry
     /// the error of the values assumed there; [`near`](crate::near) finds them.
-    pub image: Array2<f64>,
-    pub variance: Array2<f64>,
+    pub image: Array2<P>,
+    pub variance: Array2<P>,
     /// The science image filtered as the difference is, so that its stars have
     /// the PSF of a transient in the difference.
-    pub science: Array2<f64>,
+    pub science: Array2<P>,
     pub solution: Solution,
     /// The number of pixels that entered the fit.
     pub fitted: usize,
@@ -42,7 +42,7 @@ pub struct PairDifference {
     decorrelation: Decorrelation,
 }
 
-impl PairDifference {
+impl<P> PairDifference<P> {
     /// The PSF in the difference of a source whose PSF in the science image is
     /// `psf`, on stamps of the same size. A stamp made for a source off the
     /// centre of its pixel gives the PSF there.
@@ -59,13 +59,13 @@ impl PairDifference {
 /// the other's PSF, the reference is matched to the science image with `model`,
 /// and the noise of the difference is decorrelated. The PSFs and the noise are
 /// taken to be those at the centre of the image throughout.
-pub fn subtract_pair(
+pub fn subtract_pair<P: Pixel>(
     model: &Model,
-    science: &Exposure,
-    reference: &Exposure,
+    science: &Exposure<P>,
+    reference: &Exposure<P>,
     to_reference: Option<&Mapping>,
     interpolation: Interpolation,
-) -> Result<PairDifference, Error> {
+) -> Result<PairDifference<P>, Error> {
     let shape = science.image.dim();
     let center = [shape.0, shape.1].map(|n| (n as f64 - 1.0) / 2.0);
     let (mut filled_reference, variance, sources) = match to_reference {
@@ -179,13 +179,13 @@ struct Assumed<'a> {
 }
 
 impl<'a> Assumed<'a> {
-    fn new(missing: &Array2<bool>, filled: &Array2<f64>, psf: &'a Array2<f64>) -> Self {
+    fn new<P: Pixel>(missing: &Array2<bool>, filled: &Array2<P>, psf: &'a Array2<f64>) -> Self {
         let rows = missing.axis_iter(Axis(0)).into_par_iter();
         let values = rows
             .zip(filled.axis_iter(Axis(0)))
             .map(|(row, filled)| {
-                let assumed = |(x, (missing, f)): (usize, (&bool, &f64))| {
-                    (*missing && *f != 0.0).then_some((x, f.abs()))
+                let assumed = |(x, (missing, f)): (usize, (&bool, &P))| {
+                    (*missing && f.value() != 0.0).then_some((x, f.value().abs()))
                 };
                 row.iter()
                     .zip(filled)

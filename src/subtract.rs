@@ -1,14 +1,14 @@
 use ndarray::{Array2, ArrayView2, CowArray, Ix2, Zip, s};
 use rayon::prelude::*;
 
-use crate::{Error, Model, Solution};
+use crate::{Error, Model, Pixel, Solution};
 
 #[derive(Debug, Clone)]
-pub struct Difference {
+pub struct Difference<P = f64> {
     /// The science image minus the matched reference and background: NaN where
     /// either image has no value, and at the edges, where the kernel reaches
     /// outside the image.
-    pub image: Array2<f64>,
+    pub image: Array2<P>,
     pub solution: Solution,
     /// The number of pixels that entered the fit.
     pub fitted: usize,
@@ -19,12 +19,12 @@ pub struct Difference {
 /// NaN marks pixels without a value in either image. The fit uses the pixels
 /// set in `fit_pixels`, except those whose kernel footprint holds a missing
 /// reference pixel or leaves the image.
-pub fn difference(
+pub fn difference<P: Pixel>(
     model: &Model,
-    reference: ArrayView2<f64>,
-    science: ArrayView2<f64>,
+    reference: ArrayView2<P>,
+    science: ArrayView2<P>,
     fit_pixels: ArrayView2<bool>,
-) -> Result<Difference, Error> {
+) -> Result<Difference<P>, Error> {
     for (what, found) in [
         ("the science image", science.dim()),
         ("the mask of fitted pixels", fit_pixels.dim()),
@@ -38,8 +38,8 @@ pub fn difference(
         }
     }
     let hw = model.half_width;
-    let missing_reference = reference.mapv(|v| !v.is_finite());
-    let missing_science = science.mapv(|v| !v.is_finite());
+    let missing_reference = reference.mapv(|v| !v.value().is_finite());
+    let missing_science = science.mapv(|v| !v.value().is_finite());
     let touched = near(missing_reference.view(), hw);
     let fit_pixels = Array2::from_shape_fn(reference.dim(), |p| {
         fit_pixels[p] && !touched[p] && !missing_science[p]
@@ -58,24 +58,24 @@ pub fn difference(
 
 /// [`difference`] for images whose missing pixels hold assumed values. The fit
 /// uses all of `fit_pixels` but those at the edges.
-pub(crate) fn difference_of_filled(
+pub(crate) fn difference_of_filled<P: Pixel>(
     model: &Model,
-    reference: CowArray<f64, Ix2>,
-    science: ArrayView2<f64>,
+    reference: CowArray<P, Ix2>,
+    science: ArrayView2<P>,
     mut fit_pixels: Array2<bool>,
-) -> Result<Difference, Error> {
+) -> Result<Difference<P>, Error> {
     let hw = model.half_width;
     let (ny, nx) = reference.dim();
     let edge = |y: usize, x: usize| y < hw || x < hw || y + hw >= ny || x + hw >= nx;
     Zip::indexed(&mut fit_pixels).for_each(|(y, x), fit| *fit &= !edge(y, x));
-    let weights = fit_pixels.mapv(|fit| f64::from(u8::from(fit)));
-    let solution = model.fit(reference.view(), science, weights.view())?;
-    let fitted = weights.sum() as usize;
+    let weights = fit_pixels.mapv(|fit| f32::from(u8::from(fit)));
+    let solution = model.fit_from_sample(reference.view(), science, weights.view(), None, None)?;
+    let fitted = fit_pixels.iter().filter(|fit| **fit).count();
     drop(weights);
     let mut image = solution.subtract(reference.view(), science)?;
     Zip::indexed(&mut image).par_for_each(|(y, x), out| {
         if edge(y, x) {
-            *out = f64::NAN;
+            *out = P::from_value(f64::NAN);
         }
     });
     Ok(Difference {
@@ -86,10 +86,10 @@ pub(crate) fn difference_of_filled(
 }
 
 /// Marks pixels of `out` as missing.
-pub(crate) fn keep_missing(out: &mut Array2<f64>, missing: &Array2<bool>) {
+pub(crate) fn keep_missing<P: Pixel>(out: &mut Array2<P>, missing: &Array2<bool>) {
     Zip::from(out).and(missing).par_for_each(|out, missing| {
         if *missing {
-            *out = f64::NAN;
+            *out = P::from_value(f64::NAN);
         }
     });
 }
@@ -121,8 +121,8 @@ pub fn near(mask: ArrayView2<bool>, radius: usize) -> Array2<bool> {
 /// a good one, and zero beyond.
 ///
 /// An image without missing pixels is returned as it is.
-pub(crate) fn fill(image: ArrayView2<'_, f64>, depth: usize) -> CowArray<'_, f64, Ix2> {
-    if image.iter().all(|v| v.is_finite()) {
+pub(crate) fn fill<P: Pixel>(image: ArrayView2<'_, P>, depth: usize) -> CowArray<'_, P, Ix2> {
+    if image.iter().all(|v| v.value().is_finite()) {
         return image.into();
     }
     let mut out = image.to_owned();
@@ -131,8 +131,8 @@ pub(crate) fn fill(image: ArrayView2<'_, f64>, depth: usize) -> CowArray<'_, f64
 }
 
 /// [`fill`] an image and return the pixels it was missing.
-pub(crate) fn fill_in_place(out: &mut Array2<f64>, depth: usize) -> Array2<bool> {
-    let missing = out.mapv(|v| !v.is_finite());
+pub(crate) fn fill_in_place<P: Pixel>(out: &mut Array2<P>, depth: usize) -> Array2<bool> {
+    let missing = out.mapv(|v| !v.value().is_finite());
     let (ny, nx) = out.dim();
     let around = |(y, x): (usize, usize)| {
         let columns = x.saturating_sub(1)..(x + 2).min(nx);
@@ -164,24 +164,30 @@ pub(crate) fn fill_in_place(out: &mut Array2<f64>, depth: usize) -> Array2<bool>
             .iter()
             .map(|&p| {
                 let (sum, n) = around(p)
-                    .map(|p| out[p])
+                    .map(|p| out[p].value())
                     .filter(|v| v.is_finite())
                     .fold((0.0, 0), |(sum, n), v| (sum + v, n + 1));
                 sum / n as f64
             })
             .collect();
         for (&p, mean) in edge.iter().zip(means) {
-            out[p] = mean;
+            out[p] = P::from_value(mean);
         }
         edge = edge
             .iter()
             .flat_map(|&p| around(p))
-            .filter(|&p| !out[p].is_finite())
+            .filter(|&p| !out[p].value().is_finite())
             .collect();
         edge.sort_unstable();
         edge.dedup();
     }
-    out.par_mapv_inplace(|v| if v.is_finite() { v } else { 0.0 });
+    out.par_mapv_inplace(|v| {
+        if v.value().is_finite() {
+            v
+        } else {
+            P::from_value(0.0)
+        }
+    });
     missing
 }
 

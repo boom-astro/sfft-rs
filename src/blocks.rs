@@ -7,6 +7,7 @@ use ndarray::{Array2, ArrayView2, ArrayViewMut2, Axis, s};
 use rayon::prelude::*;
 use rustfft::num_complex::Complex64;
 
+use crate::Pixel;
 use crate::fourier::{Fft2, Spectrum, Work, even_fast_size};
 
 /// Beyond this many pixels a block and its transform leave a core's cache.
@@ -76,16 +77,17 @@ impl Blocks {
 
     /// The sum of the images, each convolved with the filter whose transform on
     /// the grid of `fft` comes with it.
-    pub fn convolve<T>(&self, parts: &[(ArrayView2<f64>, &[T])]) -> Array2<f64>
+    pub fn convolve<P, T>(&self, parts: &[(ArrayView2<P>, &[T])]) -> Array2<P>
     where
+        P: Pixel,
         T: Copy + Sync,
         Complex64: Mul<T, Output = Complex64>,
     {
         if self.step == self.shape && rayon::current_num_threads() > 1 {
             return self.convolve_at_once(parts);
         }
-        let mut out = Array2::zeros((self.shape[0], self.shape[1]));
-        let mut blocks: Vec<([usize; 2], ArrayViewMut2<f64>)> = Vec::new();
+        let mut out = Array2::from_elem((self.shape[0], self.shape[1]), P::from_value(0.0));
+        let mut blocks: Vec<([usize; 2], ArrayViewMut2<P>)> = Vec::new();
         for (i, mut band) in out.axis_chunks_iter_mut(Axis(0), self.step[0]).enumerate() {
             let mut start = 0;
             while !band.is_empty() {
@@ -122,7 +124,7 @@ impl Blocks {
                         out.row_mut(y)
                             .iter_mut()
                             .zip(row)
-                            .for_each(|(o, v)| *o = *v);
+                            .for_each(|(o, v)| *o = P::from_value(*v));
                     }
                 });
             },
@@ -132,8 +134,9 @@ impl Blocks {
 
     /// [`convolve`](Self::convolve) for a single block, its transforms shared
     /// among the threads.
-    fn convolve_at_once<T>(&self, parts: &[(ArrayView2<f64>, &[T])]) -> Array2<f64>
+    fn convolve_at_once<P, T>(&self, parts: &[(ArrayView2<P>, &[T])]) -> Array2<P>
     where
+        P: Pixel,
         T: Copy + Sync,
         Complex64: Mul<T, Output = Complex64>,
     {
@@ -150,14 +153,16 @@ impl Blocks {
             }
         }
         let image = self.fft.image_of(&sum);
-        image.slice_move(s![..self.shape[0], ..self.shape[1]])
+        image
+            .slice(s![..self.shape[0], ..self.shape[1]])
+            .mapv(P::from_value)
     }
 
     /// Transforms the block around the pixels from `start` on; false when the
     /// image is zero there.
-    fn block(
+    fn block<P: Pixel>(
         &self,
-        image: ArrayView2<f64>,
+        image: ArrayView2<P>,
         start: [usize; 2],
         spectrum: &mut Vec<Complex64>,
         work: &mut Work,
@@ -171,7 +176,7 @@ impl Blocks {
         };
         let ((rows, top), (columns, left)) = (range(0), range(1));
         let image = image.slice_move(s![rows, columns]);
-        if image.iter().all(|v| *v == 0.0) {
+        if image.iter().all(|v| v.value() == 0.0) {
             return false;
         }
         self.fft.forward_rows(spectrum, work, |y, row| {
@@ -183,7 +188,7 @@ impl Blocks {
             row[left..]
                 .iter_mut()
                 .zip(image.row(y))
-                .for_each(|(r, v)| *r = *v);
+                .for_each(|(r, v)| *r = v.value());
             true
         });
         true
