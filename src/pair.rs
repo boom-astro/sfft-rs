@@ -68,22 +68,23 @@ pub fn subtract_pair(
 ) -> Result<PairDifference, Error> {
     let shape = science.image.dim();
     let center = [shape.0, shape.1].map(|n| (n as f64 - 1.0) / 2.0);
-    let reference_sources = reference.sources.mapv(|s| f64::from(u8::from(s)));
-    let (image, variance, sources, psf) = match to_reference {
-        // Interpolated variance leaves out the noise that neighbouring pixels
-        // then share, but keeps the noise of a sum over many pixels right.
-        Some(map) => (
-            map.resample(reference.image, interpolation),
-            map.resample(reference.variance, Interpolation::Bilinear),
-            map.resample(reference_sources.view(), Interpolation::Bilinear),
-            map.resample_psf(reference.psf, center, interpolation),
+    let (image, variance, sources) = match to_reference {
+        Some(map) => map.resample_exposure(
+            reference.image,
+            reference.variance,
+            reference.sources,
+            interpolation,
+            SOURCE_SHARE,
         ),
         None => (
             reference.image.to_owned(),
             reference.variance.to_owned(),
-            reference_sources,
-            reference.psf.to_owned(),
+            reference.sources.to_owned(),
         ),
+    };
+    let psf = match to_reference {
+        Some(map) => map.resample_psf(reference.psf, center, interpolation),
+        None => reference.psf.to_owned(),
     };
     let unit = |psf: ArrayView2<f64>| psf.as_standard_layout().into_owned() / psf.sum();
     let (science_psf, reference_psf) = (unit(science.psf), unit(psf.view()));
@@ -111,7 +112,7 @@ pub fn subtract_pair(
                 let mut reach = vec![0; shape.1];
                 let mut last = 0;
                 for x in edge..shape.1.saturating_sub(edge) {
-                    row[x] = science.sources[[y, x]] && sources[[y, x]] >= SOURCE_SHARE;
+                    row[x] = science.sources[[y, x]] && sources[[y, x]];
                     last = if row[x] { x + 1 } else { last };
                     reach[x] = last;
                 }

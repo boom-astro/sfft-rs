@@ -1,5 +1,5 @@
 use ndarray::parallel::prelude::*;
-use ndarray::{Array2, ArrayView2, Axis};
+use ndarray::{Array2, ArrayView2, ArrayViewMut1, Axis};
 
 use crate::Wcs;
 use crate::subtract::fill;
@@ -112,29 +112,80 @@ impl Mapping {
     /// Values are interpolated as they are, as a surface brightness. A pixel is
     /// NaN where one of the four around its position is missing or outside.
     pub fn resample(&self, image: ArrayView2<f64>, interpolation: Interpolation) -> Array2<f64> {
-        let filled = fill(image, 3);
-        let mut out = Array2::from_elem(self.shape, f64::NAN);
-        out.axis_iter_mut(Axis(0))
-            .into_par_iter()
-            .enumerate()
-            .for_each(|(y, mut row)| {
-                let (first, wy) = cubic(y as f64, self.lattice.nrows());
-                let line: Vec<[f64; 2]> = (0..self.lattice.ncols())
-                    .map(|j| {
-                        let node = |i: usize| self.lattice[[first + i, j]];
-                        std::array::from_fn(|k| (0..4).map(|i| wy[i] * node(i)[k]).sum())
-                    })
-                    .collect();
-                for (x, out) in row.iter_mut().enumerate() {
-                    let (first, wx) = cubic(x as f64, line.len());
-                    let position =
-                        std::array::from_fn(|k| (0..4).map(|j| wx[j] * line[first + j][k]).sum());
-                    if has_value(image, position) {
-                        *out = interpolate(&filled, position, interpolation, Outside::Edge);
-                    }
-                }
-            });
+        let mut out = Array2::zeros(self.shape);
+        let sampler = Sampler::new(image, interpolation);
+        self.rows(out.axis_iter_mut(Axis(0)).into_par_iter(), |out, at| {
+            sampler.row(at, out);
+        });
         out
+    }
+
+    /// The other image, its variance and the pixels of its sources on this one's
+    /// pixels. A pixel is a source's when `share` of it is.
+    pub(crate) fn resample_exposure(
+        &self,
+        image: ArrayView2<f64>,
+        variance: ArrayView2<f64>,
+        sources: ArrayView2<bool>,
+        interpolation: Interpolation,
+        share: f64,
+    ) -> (Array2<f64>, Array2<f64>, Array2<bool>) {
+        let mut out = Array2::zeros(self.shape);
+        let mut out_variance = Array2::zeros(self.shape);
+        let mut out_sources = Array2::from_elem(self.shape, false);
+        let image = Sampler::new(image, interpolation);
+        // Interpolated variance leaves out the noise that neighbouring pixels
+        // then share, but keeps the noise of a sum over many pixels right.
+        let variance = Sampler::new(variance, Interpolation::Bilinear);
+        let rows = (
+            out.axis_iter_mut(Axis(0)),
+            out_variance.axis_iter_mut(Axis(0)),
+            out_sources.axis_iter_mut(Axis(0)),
+        );
+        self.rows(
+            rows.into_par_iter(),
+            |(out, out_variance, mut out_sources), at| {
+                image.row(at, out);
+                variance.row(at, out_variance);
+                for (out, &at) in out_sources.iter_mut().zip(at) {
+                    let light = bilinear(&sources, at, |s| f64::from(u8::from(s)));
+                    *out = light >= share;
+                }
+            },
+        );
+        (out, out_variance, out_sources)
+    }
+
+    /// Calls `each` with every row and the positions of its pixels in the other
+    /// image.
+    fn rows<R: Send>(
+        &self,
+        rows: impl IndexedParallelIterator<Item = R>,
+        each: impl Fn(R, &[[f64; 2]]) + Sync,
+    ) {
+        let columns: Vec<_> = (0..self.shape.1)
+            .map(|x| cubic(x as f64, self.lattice.ncols()))
+            .collect();
+        rows.enumerate().for_each_init(
+            || {
+                (
+                    vec![[0.0; 2]; self.lattice.ncols()],
+                    vec![[0.0; 2]; columns.len()],
+                )
+            },
+            |(line, positions), (y, row)| {
+                let (first, wy) = cubic(y as f64, self.lattice.nrows());
+                for (j, node) in line.iter_mut().enumerate() {
+                    let at = |i: usize, k: usize| self.lattice[[first + i, j]][k];
+                    *node = std::array::from_fn(|k| (0..4).map(|i| wy[i] * at(i, k)).sum());
+                }
+                for (position, (first, wx)) in positions.iter_mut().zip(&columns) {
+                    let nodes = &line[*first..first + 4];
+                    *position = std::array::from_fn(|k| (0..4).map(|j| wx[j] * nodes[j][k]).sum());
+                }
+                each(row, positions);
+            },
+        );
     }
 
     /// A PSF stamp of the other image as it looks at a position of this one:
@@ -172,27 +223,82 @@ fn cubic(position: f64, nodes: usize) -> (usize, [f64; 4]) {
     (first, weights)
 }
 
-/// Whether the pixels around a position that share in its bilinear value all
-/// have one.
-fn has_value(image: ArrayView2<f64>, position: [f64; 2]) -> bool {
-    if !position.iter().all(|p| p.is_finite()) {
-        return false;
+/// Reads an image between its pixels.
+enum Sampler<'a> {
+    Bilinear(ArrayView2<'a, f64>),
+    Lanczos3 {
+        image: ArrayView2<'a, f64>,
+        filled: Array2<f64>,
+    },
+}
+
+impl<'a> Sampler<'a> {
+    fn new(image: ArrayView2<'a, f64>, interpolation: Interpolation) -> Self {
+        match interpolation {
+            Interpolation::Bilinear => Sampler::Bilinear(image),
+            Interpolation::Lanczos3 => Sampler::Lanczos3 {
+                image,
+                filled: fill(image, 3),
+            },
+        }
     }
-    let corner = position.map(f64::floor);
-    let share = |axis: usize, step: usize| {
-        let t = position[axis] - corner[axis];
-        if step == 0 { 1.0 - t } else { t }
-    };
-    (0..4).all(|k| {
-        let (dy, dx) = (k / 2, k % 2);
-        let (y, x) = (corner[0] + dy as f64, corner[1] + dx as f64);
-        share(0, dy) * share(1, dx) <= NEGLIGIBLE
-            || (y >= 0.0
-                && x >= 0.0
-                && image
-                    .get([y as usize, x as usize])
-                    .is_some_and(|v| v.is_finite()))
-    })
+
+    fn row(&self, positions: &[[f64; 2]], mut out: ArrayViewMut1<f64>) {
+        for (out, &at) in out.iter_mut().zip(positions) {
+            *out = match self {
+                Sampler::Bilinear(image) => bilinear(image, at, |v| v),
+                Sampler::Lanczos3 { image, filled } => {
+                    if bilinear(image, at, |v| v).is_nan() {
+                        f64::NAN
+                    } else {
+                        interpolate(filled, at, Interpolation::Lanczos3, Outside::Edge)
+                    }
+                }
+            };
+        }
+    }
+}
+
+/// The value at a position between four pixels; NaN if one that matters is
+/// missing or outside.
+fn bilinear<T: Copy>(image: &ArrayView2<T>, [y, x]: [f64; 2], value: impl Fn(T) -> f64) -> f64 {
+    let (top, left) = (y.floor(), x.floor());
+    let (ty, tx) = (y - top, x - left);
+    let weights = [
+        (1.0 - ty) * (1.0 - tx),
+        (1.0 - ty) * tx,
+        ty * (1.0 - tx),
+        ty * tx,
+    ];
+    let (ny, nx) = image.dim();
+    if top >= 0.0 && left >= 0.0 && y < ny as f64 - 1.0 && x < nx as f64 - 1.0 {
+        let (y, x) = (top as usize, left as usize);
+        let sum = weights[0] * value(image[[y, x]])
+            + weights[1] * value(image[[y, x + 1]])
+            + weights[2] * value(image[[y + 1, x]])
+            + weights[3] * value(image[[y + 1, x + 1]]);
+        if sum.is_finite() {
+            return sum;
+        }
+    }
+    let (mut sum, mut total) = (0.0, 0.0);
+    for (k, weight) in weights.into_iter().enumerate() {
+        let (y, x) = (top + (k / 2) as f64, left + (k % 2) as f64);
+        let inside = y >= 0.0 && x >= 0.0;
+        let pixel = inside
+            .then(|| image.get([y as usize, x as usize]))
+            .flatten();
+        match pixel.map(|v| value(*v)).filter(|v| v.is_finite()) {
+            Some(v) => {
+                sum += weight * v;
+                total += weight;
+            }
+            None if weight <= NEGLIGIBLE => {}
+            // Also where the position is not a number.
+            None => return f64::NAN,
+        }
+    }
+    sum / total
 }
 
 /// What lies beyond an image's edge.
