@@ -75,6 +75,10 @@ impl Blocks {
         }
     }
 
+    pub fn is_periodic(&self) -> bool {
+        [self.fft.n0, self.fft.n1] == self.shape
+    }
+
     /// The sum of the images, each convolved with the filter whose transform on
     /// the grid of `fft` comes with it.
     pub fn convolve<P, T>(&self, parts: &[(ArrayView2<P>, &[T])]) -> Array2<P>

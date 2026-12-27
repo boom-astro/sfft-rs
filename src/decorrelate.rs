@@ -113,10 +113,7 @@ impl Decorrelation {
                 "a stamp cannot be {side} pixels a side"
             )));
         }
-        let half = side / 2;
-        Ok(Array2::from_shape_fn((side, side), |(y, x)| {
-            out[[(y + n0 - half) % n0, (x + n1 - half) % n1]]
-        }))
+        Ok(stamp(&out, side))
     }
 
     /// The variance of the decorrelated image, from the variance of each part
@@ -140,22 +137,31 @@ impl Decorrelation {
         for variance in &parts {
             check_shape("a variance image", variance.dim(), self.shape)?;
         }
-        let fft = &self.blocks.fft;
-        let squared: Vec<Spectrum> = self
+        let (fft, shape) = (&self.blocks.fft, self.shape);
+        let squared: Vec<Array2<f64>> = self
             .kernels
             .iter()
-            .map(|kernel| {
-                let kernel = filtered(fft, &fft.kernel(kernel.view()), &self.filter);
-                fft.image(kernel.mapv(|v| v * v).view())
-            })
+            .map(|k| filtered(fft, &fft.kernel(k.view()), &self.filter).mapv(|v| v * v))
             .collect();
+        // Squares reach less far, so that smaller blocks do.
+        let reach = squared.iter().map(reach).max().unwrap_or(0);
+        let own;
+        let (blocks, squared): (_, Vec<Spectrum>) =
+            if self.blocks.is_periodic() || 4 * reach > shape.0.min(shape.1) {
+                let spectra = squared.iter().map(|k| fft.image(k.view()));
+                (&self.blocks, spectra.collect())
+            } else {
+                own = Blocks::new([shape.0, shape.1], reach);
+                let stamps = squared.iter().map(|k| stamp(k, 2 * reach + 1));
+                (&own, stamps.map(|k| own.fft.kernel(k.view())).collect())
+            };
         let (parts, missing): (Vec<_>, Vec<_>) = parts.into_iter().map(filled).unzip();
         let pairs: Vec<_> = parts
             .iter()
             .zip(&squared)
             .map(|(v, k)| (v.view(), &k[..]))
             .collect();
-        let mut out = self.blocks.convolve(&pairs);
+        let mut out = blocks.convolve(&pairs);
         for missing in missing.iter().flatten() {
             keep_missing(&mut out, missing);
         }
@@ -215,6 +221,14 @@ fn filtered(fft: &Fft2, spectrum: &Spectrum, filter: &[f64]) -> Array2<f64> {
         for (out, (s, f)) in out.iter_mut().zip(pairs) {
             *out = s * f;
         }
+    })
+}
+
+/// The pixels around the origin of a periodic grid, `side` along each axis.
+fn stamp(grid: &Array2<f64>, side: usize) -> Array2<f64> {
+    let ((n0, n1), half) = (grid.dim(), side / 2);
+    Array2::from_shape_fn((side, side), |(y, x)| {
+        grid[[(y + n0 - half) % n0, (x + n1 - half) % n1]]
     })
 }
 
