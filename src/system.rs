@@ -1,0 +1,490 @@
+//! The least-squares system of a model on a grid: each unknown is the
+//! coefficient of an image, and those images are the reference times a smooth
+//! function, shifted by a kernel pixel.
+
+use faer::linalg::matmul::triangular;
+use ndarray::{Array2, ArrayView2, Zip, s};
+use rayon::prelude::*;
+use rustfft::num_complex::Complex64;
+
+use crate::basis::Term;
+use crate::fourier::{Fft2, Spectrum};
+use crate::model::{Unknown, Unknowns};
+use crate::{Error, Model};
+
+pub(crate) struct System {
+    pub unknowns: Unknowns,
+    shape: [usize; 2],
+    fft: Fft2,
+    /// The distinct smooth functions that multiply the reference; the kernel's
+    /// come first.
+    planes: Vec<Term>,
+    /// The plane of each flux-scale term.
+    scaling: Vec<usize>,
+    background: Vec<Term>,
+}
+
+impl System {
+    /// The image sits at the origin of a periodic grid of `padded` pixels.
+    pub fn new(model: &Model, shape: [usize; 2], padded: [usize; 2]) -> Self {
+        let mut planes = model.kernel.terms(shape);
+        let scaling = model
+            .scaling_basis()
+            .terms(shape)
+            .into_iter()
+            .map(|term| {
+                planes.iter().position(|p| *p == term).unwrap_or_else(|| {
+                    planes.push(term);
+                    planes.len() - 1
+                })
+            })
+            .collect();
+        System {
+            unknowns: model.unknowns(),
+            shape,
+            fft: Fft2::new(padded),
+            planes,
+            scaling,
+            background: model.background.terms(shape),
+        }
+    }
+
+    fn half_width(&self) -> usize {
+        self.unknowns.side / 2
+    }
+
+    /// The transform of a term, multiplied by an image if there is one.
+    fn product(&self, term: &Term, image: Option<ArrayView2<f64>>) -> Spectrum {
+        self.fft.forward(|y, out| {
+            if y >= self.shape[0] {
+                return;
+            }
+            let out = &mut out[..self.shape[1]];
+            for (out, x) in out.iter_mut().zip(&term.x) {
+                *out = term.y[y] * x;
+            }
+            if let Some(image) = image {
+                for (out, v) in out.iter_mut().zip(image.row(y)) {
+                    *out *= v;
+                }
+            }
+        })
+    }
+
+    pub fn planes(&self, reference: ArrayView2<f64>) -> Vec<Spectrum> {
+        self.planes
+            .iter()
+            .map(|term| self.product(term, Some(reference)))
+            .collect()
+    }
+
+    /// The products of every pair of the system's images summed over a grid
+    /// without padding: the lower triangle, column by column.
+    pub fn normal(&self, planes: &[Spectrum]) -> Vec<f64> {
+        let m = self.half_width();
+        let pairs: Vec<Vec<Array2<f64>>> = (0..planes.len())
+            .map(|i| {
+                (0..=i)
+                    .map(|j| self.fft.correlation(&planes[i], &planes[j], 2 * m))
+                    .collect()
+            })
+            .collect();
+        let with_background: Vec<Vec<Array2<f64>>> = self
+            .background
+            .iter()
+            .map(|term| {
+                let spectrum = self.product(term, None);
+                planes
+                    .iter()
+                    .map(|plane| self.fft.correlation(plane, &spectrum, m))
+                    .collect()
+            })
+            .collect();
+
+        let center = self.unknowns.center();
+        let side = self.unknowns.side;
+        let offset = |pixel: usize| [(pixel / side) as isize, (pixel % side) as isize];
+        let zero = offset(center);
+        // sum_x P_k(x - a) P_l(x - b)
+        let planes_at = |k: usize, a: [isize; 2], l: usize, b: [isize; 2]| {
+            let lag = [b[0] - a[0], b[1] - a[1]];
+            let at = |d: isize| (d + 2 * m as isize) as usize;
+            if k >= l {
+                pairs[k][l][[at(lag[0]), at(lag[1])]]
+            } else {
+                pairs[l][k][[at(-lag[0]), at(-lag[1])]]
+            }
+        };
+        // sum_x P_k(x - a) T(x)
+        let background_at = |k: usize, a: [isize; 2], term: usize| {
+            let m = m as isize;
+            with_background[term][k][[(2 * m - a[0]) as usize, (2 * m - a[1]) as usize]]
+        };
+
+        let n = self.unknowns.len();
+        let mut matrix = vec![0.0; n * n];
+        matrix
+            .par_chunks_mut(n)
+            .enumerate()
+            .for_each(|(j, column)| {
+                let second = self.unknowns.get(j);
+                for (i, out) in column.iter_mut().enumerate().skip(j) {
+                    *out = match (second, self.unknowns.get(i)) {
+                        (
+                            Unknown::Pixel { term: k, pixel: a },
+                            Unknown::Pixel { term: l, pixel: b },
+                        ) => {
+                            let (a, b) = (offset(a), offset(b));
+                            planes_at(k, a, l, b)
+                                - planes_at(k, a, l, zero)
+                                - planes_at(k, zero, l, b)
+                                + planes_at(k, zero, l, zero)
+                        }
+                        (Unknown::Pixel { term: k, pixel: a }, Unknown::Scale { term: s }) => {
+                            let s = self.scaling[s];
+                            planes_at(k, offset(a), s, zero) - planes_at(k, zero, s, zero)
+                        }
+                        (Unknown::Pixel { term: k, pixel: a }, Unknown::Background { term }) => {
+                            background_at(k, offset(a), term) - background_at(k, zero, term)
+                        }
+                        (Unknown::Scale { term: s }, Unknown::Scale { term: t }) => {
+                            planes_at(self.scaling[s], zero, self.scaling[t], zero)
+                        }
+                        (Unknown::Scale { term: s }, Unknown::Background { term }) => {
+                            background_at(self.scaling[s], zero, term)
+                        }
+                        (Unknown::Background { term: s }, Unknown::Background { term: t }) => {
+                            let (s, t) = (&self.background[s], &self.background[t]);
+                            dot(&s.y, &t.y) * dot(&s.x, &t.x)
+                        }
+                        _ => unreachable!("the unknowns come in this order"),
+                    };
+                }
+            });
+        matrix
+    }
+
+    /// The number of pixels to sum over in [`weighted_normal`](Self::weighted_normal):
+    /// about a second's worth, and enough for the fit to converge quickly.
+    pub fn affordable_pixels(&self) -> usize {
+        const OPERATIONS: usize = 200_000_000_000;
+        const PIXELS_PER_UNKNOWN: usize = 30;
+        let n = self.unknowns.len();
+        (OPERATIONS / (n * n)).max(PIXELS_PER_UNKNOWN * n)
+    }
+
+    /// The same sums over the pixels of nonzero weight, each times its weight.
+    /// With more than `wanted` such pixels they are estimated from a sample,
+    /// drawn more often where the reference is bright.
+    pub fn weighted_normal(
+        &self,
+        reference: ArrayView2<f64>,
+        weights: ArrayView2<f64>,
+        wanted: usize,
+    ) -> Vec<f64> {
+        const CHUNK: usize = 4096;
+
+        let n = self.unknowns.len();
+        let pixels = self.sample(reference, weights, wanted);
+        let mut matrix = vec![0.0; n * n];
+        let mut rows = vec![0.0; CHUNK.min(pixels.len()) * n];
+        for pixels in pixels.chunks(CHUNK) {
+            let rows = &mut rows[..pixels.len() * n];
+            rows.par_chunks_mut(n)
+                .zip(pixels)
+                .for_each(|(row, &(position, weight))| {
+                    self.row(reference, position, row);
+                    row.iter_mut().for_each(|v| *v *= weight.sqrt());
+                });
+            let rows = faer::MatRef::from_row_major_slice(rows, pixels.len(), n);
+            triangular::matmul(
+                faer::MatMut::from_column_major_slice_mut(&mut matrix, n, n),
+                triangular::BlockStructure::TriangularLower,
+                faer::Accum::Add,
+                rows.transpose(),
+                triangular::BlockStructure::Rectangular,
+                rows,
+                triangular::BlockStructure::Rectangular,
+                1.0,
+                faer::get_global_parallelism(),
+            );
+        }
+        matrix
+    }
+
+    /// The value of each of the system's images at one pixel.
+    fn row(&self, reference: ArrayView2<f64>, [y, x]: [usize; 2], out: &mut [f64]) {
+        let side = self.unknowns.side;
+        let free = side * side - 1;
+        let (pixels, rest) = out.split_at_mut(self.unknowns.n_pixels());
+        let (scales, backgrounds) = rest.split_at_mut(self.unknowns.scaling);
+        let here = reference[[y, x]];
+        let center = self.unknowns.center();
+        for (column, a) in (0..side * side).filter(|a| *a != center).enumerate() {
+            let from = [
+                (y + side / 2).checked_sub(a / side),
+                (x + side / 2).checked_sub(a % side),
+            ];
+            let shifted = match from {
+                [Some(y), Some(x)] if y < self.shape[0] && x < self.shape[1] => {
+                    Some((reference[[y, x]], y, x))
+                }
+                _ => None,
+            };
+            for (k, plane) in self.planes[..self.unknowns.kernel].iter().enumerate() {
+                let there = shifted.map_or(0.0, |(v, y, x)| v * plane.y[y] * plane.x[x]);
+                pixels[k * free + column] = there - here * plane.y[y] * plane.x[x];
+            }
+        }
+        for (out, plane) in scales.iter_mut().zip(&self.scaling) {
+            *out = here * self.planes[*plane].y[y] * self.planes[*plane].x[x];
+        }
+        for (out, term) in backgrounds.iter_mut().zip(&self.background) {
+            *out = term.y[y] * term.x[x];
+        }
+    }
+
+    /// About `wanted` of the pixels of nonzero weight, with their weights
+    /// raised to stand for the pixels left out.
+    fn sample(
+        &self,
+        reference: ArrayView2<f64>,
+        weights: ArrayView2<f64>,
+        wanted: usize,
+    ) -> Vec<([usize; 2], f64)> {
+        const TILES: usize = 8;
+        let used = |((y, x), w): ((usize, usize), &f64)| (*w > 0.0).then_some(([y, x], *w));
+        let pixels: Vec<_> = weights.indexed_iter().filter_map(used).collect();
+        if pixels.len() <= wanted {
+            return pixels;
+        }
+        // The light under the kernel, which decides how much a pixel tells:
+        // over the image, and within its part of the image, where it may be
+        // all there is to go by.
+        let m = self.half_width();
+        let light: Vec<f64> = pixels
+            .par_iter()
+            .map(|&([y, x], w)| {
+                let rows = y.saturating_sub(m)..(y + m + 1).min(self.shape[0]);
+                let columns = x.saturating_sub(m)..(x + m + 1).min(self.shape[1]);
+                let footprint = reference.slice(s![rows, columns]);
+                w * footprint.iter().map(|v| v * v).sum::<f64>()
+            })
+            .collect();
+        let tile =
+            |[y, x]: [usize; 2]| y * TILES / self.shape[0] * TILES + x * TILES / self.shape[1];
+        let mut tiles = vec![0.0; TILES * TILES];
+        for ((position, _), light) in pixels.iter().zip(&light) {
+            tiles[tile(*position)] += light;
+        }
+        let lit = tiles.iter().filter(|t| **t > 0.0).count() as f64;
+        let (light_sum, weight_sum): (f64, f64) =
+            (light.iter().sum(), pixels.iter().map(|p| p.1).sum());
+        let share = |part: f64, whole: f64| if whole > 0.0 { part / whole } else { 0.0 };
+
+        let mut drawn = Vec::with_capacity(wanted);
+        let mut sum = 0.5;
+        for ((position, w), light) in pixels.into_iter().zip(light) {
+            let mean = (share(w, weight_sum)
+                + share(light, light_sum)
+                + share(light, tiles[tile(position)] * lit))
+                / 3.0;
+            let chance = (mean * wanted as f64).min(1.0);
+            sum += chance;
+            if sum >= 1.0 {
+                sum -= 1.0;
+                drawn.push((position, w / chance));
+            }
+        }
+        drawn
+    }
+
+    /// The model for a vector of unknowns.
+    pub fn evaluate(&self, planes: &[Spectrum], x: &[f64]) -> Array2<f64> {
+        let side = self.unknowns.side;
+        let center = self.unknowns.center();
+        let mut kernels = vec![Array2::<f64>::zeros((side, side)); planes.len()];
+        for (i, &value) in x.iter().enumerate() {
+            match self.unknowns.get(i) {
+                Unknown::Pixel { term, pixel } => {
+                    kernels[term][[pixel / side, pixel % side]] = value;
+                    kernels[term][[center / side, center % side]] -= value;
+                }
+                Unknown::Scale { term } => {
+                    kernels[self.scaling[term]][[center / side, center % side]] += value;
+                }
+                Unknown::Background { .. } => break,
+            }
+        }
+        let n0 = self.fft.n0;
+        let image = self.fft.inverse(|c, out| {
+            let mut column = vec![Complex64::default(); n0];
+            let mut scratch = Vec::new();
+            for (plane, kernel) in planes.iter().zip(&kernels) {
+                self.fft.kernel_column(kernel, c, &mut column, &mut scratch);
+                let plane = &plane[c * n0..(c + 1) * n0];
+                for ((out, k), p) in out.iter_mut().zip(&column).zip(plane) {
+                    *out += k * p;
+                }
+            }
+        });
+        let mut image = image.slice_move(s![..self.shape[0], ..self.shape[1]]);
+        let coefficients = &x[self.unknowns.len() - self.unknowns.background..];
+        image
+            .outer_iter_mut()
+            .into_par_iter()
+            .enumerate()
+            .for_each(|(y, mut row)| {
+                for (term, c) in self.background.iter().zip(coefficients) {
+                    for (out, x) in row.iter_mut().zip(&term.x) {
+                        *out += c * term.y[y] * x;
+                    }
+                }
+            });
+        image
+    }
+
+    /// The sum over the image of `values` times each term.
+    pub fn project(&self, planes: &[Spectrum], values: ArrayView2<f64>) -> Vec<f64> {
+        let m = self.half_width();
+        let spectrum = self.fft.forward(|y, out| {
+            if y < self.shape[0] {
+                for (out, v) in out.iter_mut().zip(values.row(y)) {
+                    *out = *v;
+                }
+            }
+        });
+        let shifted: Vec<Array2<f64>> = planes
+            .iter()
+            .map(|plane| self.fft.correlation(&spectrum, plane, m))
+            .collect();
+        let background: Vec<f64> = self
+            .background
+            .par_iter()
+            .map(|term| {
+                let rows = values.rows().into_iter().zip(&term.y);
+                rows.map(|(row, y)| y * row.iter().zip(&term.x).map(|(v, x)| v * x).sum::<f64>())
+                    .sum()
+            })
+            .collect();
+        let side = self.unknowns.side;
+        (0..self.unknowns.len())
+            .map(|i| match self.unknowns.get(i) {
+                Unknown::Pixel { term, pixel } => {
+                    shifted[term][[pixel / side, pixel % side]] - shifted[term][[m, m]]
+                }
+                Unknown::Scale { term } => shifted[self.scaling[term]][[m, m]],
+                Unknown::Background { term } => background[term],
+            })
+            .collect()
+    }
+}
+
+/// The factors of a symmetric positive matrix, scaled to a unit diagonal.
+pub(crate) struct Factor {
+    scale: Vec<f64>,
+    factor: Kind,
+}
+
+enum Kind {
+    Cholesky(faer::linalg::solvers::Llt<f64>),
+    Pivoted(faer::linalg::solvers::Lblt<f64>),
+}
+
+impl Factor {
+    /// `matrix` holds the lower triangle, column by column.
+    pub fn new(mut matrix: Vec<f64>, n: usize) -> Result<Self, Error> {
+        let scale: Vec<f64> = (0..n).map(|i| 1.0 / matrix[i * n + i].sqrt()).collect();
+        if scale.iter().any(|s| !s.is_finite()) {
+            return Err(Error::Singular);
+        }
+        matrix
+            .par_chunks_mut(n)
+            .enumerate()
+            .for_each(|(j, column)| {
+                for (value, s) in column.iter_mut().zip(&scale) {
+                    *value *= s * scale[j];
+                }
+            });
+        let matrix = faer::MatRef::from_column_major_slice(&matrix, n, n);
+        // Rounding can leave a nearly singular matrix slightly indefinite.
+        let factor = match matrix.llt(faer::Side::Lower) {
+            Ok(llt) => Kind::Cholesky(llt),
+            Err(_) => Kind::Pivoted(matrix.lblt(faer::Side::Lower)),
+        };
+        Ok(Factor { scale, factor })
+    }
+
+    pub fn solve(&self, b: &[f64]) -> Vec<f64> {
+        use faer::linalg::solvers::Solve;
+        let mut x = faer::Mat::from_fn(b.len(), 1, |i, _| b[i] * self.scale[i]);
+        match &self.factor {
+            Kind::Cholesky(f) => f.solve_in_place(x.as_mut()),
+            Kind::Pivoted(f) => f.solve_in_place(x.as_mut()),
+        }
+        self.scale
+            .iter()
+            .enumerate()
+            .map(|(i, s)| s * x[(i, 0)])
+            .collect()
+    }
+}
+
+/// Minimizes over `x` with conjugate gradients, given the product of the
+/// system's matrix with a vector and the factors of a matrix close to it.
+pub(crate) fn conjugate_gradients(
+    apply: impl Fn(&[f64]) -> Vec<f64>,
+    near: &Factor,
+    b: &[f64],
+) -> Result<(Vec<f64>, usize), Error> {
+    const TOLERANCE: f64 = 1e-11;
+    const ACCEPTED: f64 = 1e-7;
+    const MAX_ITERATIONS: usize = 300;
+
+    let mut x = near.solve(b);
+    let start = dot(b, &x);
+    if start == 0.0 {
+        return Ok((x, 0));
+    }
+    let mut r: Vec<f64> = b.iter().zip(apply(&x)).map(|(b, a)| b - a).collect();
+    let mut z = near.solve(&r);
+    let mut p = z.clone();
+    let mut rz = dot(&r, &z);
+    let mut iterations = 0;
+    // Relative to the fitted light, whatever the units of the images.
+    let size = |rz: f64| (rz / start).abs().sqrt();
+    while size(rz) > TOLERANCE && iterations < MAX_ITERATIONS {
+        let ap = apply(&p);
+        let step = rz / dot(&p, &ap);
+        for i in 0..x.len() {
+            x[i] += step * p[i];
+            r[i] -= step * ap[i];
+        }
+        z = near.solve(&r);
+        let next = dot(&r, &z);
+        for (p, z) in p.iter_mut().zip(&z) {
+            *p = z + next / rz * *p;
+        }
+        rz = next;
+        iterations += 1;
+    }
+    let residual = size(rz);
+    if residual.is_nan() {
+        return Err(Error::Singular);
+    }
+    if residual > ACCEPTED {
+        return Err(Error::NotConverged {
+            iterations,
+            residual,
+        });
+    }
+    Ok((x, iterations))
+}
+
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(a, b)| a * b).sum()
+}
+
+pub(crate) fn multiply(a: ArrayView2<f64>, b: ArrayView2<f64>) -> Array2<f64> {
+    Zip::from(a).and(b).par_map_collect(|a, b| a * b)
+}

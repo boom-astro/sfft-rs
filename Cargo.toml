@@ -1,0 +1,25 @@
+[package]
+name = "sfft-rs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Rust port of the Saccadic Fast Fourier Transform (SFFT) algorithm for astronomical image subtraction in Fourier space"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/boom-astro/sfft-rs"
+keywords = ["astronomy", "image-subtraction", "fft"]
+categories = ["science", "mathematics"]
+
+[lib]
+name = "sfft"
+
+[dependencies]
+faer = "0.24.4"
+ndarray = { version = "0.17.2", features = ["rayon"] }
+rayon = "1.12.0"
+realfft = "3.5.1"
+rustfft = "6.4.1"
+thiserror = "2.0.24"
+
+[dev-dependencies]
+ndarray-npy = "0.11.0"

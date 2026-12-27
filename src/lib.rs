@@ -1,0 +1,44 @@
+//! Image subtraction in Fourier space with the Saccadic Fast Fourier Transform
+//! (SFFT) algorithm of Hu et al. (2022, ApJ 936, 157).
+//!
+//! A reference image is convolved with a kernel that varies over the field, so
+//! that it matches a science image; the kernel, the flux scale and the
+//! background difference come from one linear least-squares fit whose terms are
+//! correlations, computed with FFTs.
+//!
+//! ```
+//! use ndarray::Array2;
+//! use sfft::{Basis, Model, Scaling};
+//!
+//! let reference = Array2::from_shape_fn((64, 64), |(y, x)| ((y * 7 + x * 13) % 11) as f64);
+//! let science = &reference * 0.8 + 3.0;
+//! let model = Model {
+//!     half_width: 1,
+//!     kernel: Basis::Polynomial { degree: 0 },
+//!     scaling: Scaling::Constant,
+//!     background: Basis::Polynomial { degree: 0 },
+//!     regularization: None,
+//! };
+//! let weights = Array2::ones(reference.dim());
+//! let fit = model.fit(reference.view(), science.view(), weights.view()).unwrap();
+//! let difference = fit.subtract(reference.view(), science.view()).unwrap();
+//! assert!((fit.scale_at([32.0, 32.0]) - 0.8).abs() < 1e-8);
+//! assert!(difference.iter().all(|d| d.abs() < 1e-6));
+//! ```
+//!
+//! Arrays are `[y, x]`, and positions are `[y, x]` in pixels with the centre of
+//! the first pixel at 0.
+
+mod basis;
+mod error;
+mod fit;
+mod fourier;
+mod model;
+mod subtract;
+mod system;
+
+pub use basis::Basis;
+pub use error::Error;
+pub use fit::{Noise, Solution};
+pub use model::{Model, Regularization, Scaling};
+pub use subtract::{Difference, difference, near};
