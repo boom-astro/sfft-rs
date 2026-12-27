@@ -1,5 +1,5 @@
 use ndarray::{Array2, ArrayView2};
-use sfft::{Basis, Interpolation, Mapping, Model, Scaling, subtract_pair};
+use sfft::{Basis, Interpolation, Mapping, Model, Scaling, match_pair};
 
 use crate::psf::{Psf, REACH as PSF_REACH, STAMP, solve3};
 use crate::sky::median;
@@ -290,8 +290,8 @@ impl Pair {
             let from = [y as f64 + first[0] - at[0], x as f64 + first[1] - at[1]];
             *source &= from[0].hypot(from[1]) > SOURCE;
         }
-        let science = Doubles::new(exposure);
-        let reference = Doubles::new(template);
+        let science = Noise::new(exposure);
+        let reference = Noise::new(template);
         let model = Model {
             half_width: KERNEL,
             kernel: Basis::Polynomial {
@@ -301,7 +301,7 @@ impl Pair {
             background: None,
             regularization: None,
         };
-        let difference = subtract_pair(
+        let matched = match_pair(
             &model,
             &science.view(exposure, sources.view()),
             &reference.view(template, template.fit.view()),
@@ -309,15 +309,25 @@ impl Pair {
             Interpolation::Bilinear,
         )?;
 
+        const SIDE: usize = 2 * REACH as usize + 1;
         let first = [0, 1].map(|i| at[i].round() as isize - REACH);
-        let around = |image: &Array2<f64>| {
-            let side = 2 * REACH as usize + 1;
-            Array2::from_shape_fn((side, side), |(y, x)| {
+        // The part of the images around the source, which may lie near an edge.
+        let from = [0, 1].map(|i| first[i] - exposure.origin[i] as isize);
+        let range = |from: isize, n: usize| {
+            let on = |p: isize| p.clamp(0, n as isize) as usize;
+            on(from)..on(from + SIDE as isize)
+        };
+        let (rows, columns) = (range(from[0], shape.0), range(from[1], shape.1));
+        let start = [rows.start, columns.start];
+        let difference = matched.decorrelate_part(rows, columns)?;
+        let around = |image: &Array2<f32>| {
+            Array2::from_shape_fn((SIDE, SIDE), |(y, x)| {
                 let on = |p: usize, i: usize| {
-                    usize::try_from(p as isize + first[i] - exposure.origin[i] as isize).ok()
+                    usize::try_from(p as isize + from[i] - start[i] as isize).ok()
                 };
                 let p = on(y, 0).zip(on(x, 1));
-                p.and_then(|p| image.get(p)).copied().unwrap_or(f64::NAN)
+                p.and_then(|p| image.get(p))
+                    .map_or(f64::NAN, |v| f64::from(*v))
             })
         };
         let mut point = Array2::zeros((STAMP, STAMP));
@@ -453,25 +463,27 @@ impl Pair {
     }
 }
 
-/// An exposure's images in double precision.
-struct Doubles {
-    image: Array2<f64>,
-    variance: Array2<f64>,
+/// What a subtraction takes from an exposure besides its image.
+struct Noise {
+    variance: Array2<f32>,
     psf: Array2<f64>,
 }
 
-impl Doubles {
-    fn new(exposure: &Exposure) -> Doubles {
-        Doubles {
-            image: exposure.image.mapv(f64::from),
-            variance: exposure.error.mapv(|e| f64::from(e).powi(2)),
+impl Noise {
+    fn new(exposure: &Exposure) -> Noise {
+        Noise {
+            variance: exposure.error.mapv(|e| e * e),
             psf: exposure.psf.stamp([0.0; 2]),
         }
     }
 
-    fn view<'a>(&'a self, from: &Exposure, sources: ArrayView2<'a, bool>) -> sfft::Exposure<'a> {
+    fn view<'a>(
+        &'a self,
+        from: &'a Exposure,
+        sources: ArrayView2<'a, bool>,
+    ) -> sfft::Exposure<'a, f32> {
         sfft::Exposure {
-            image: self.image.view(),
+            image: from.image.view(),
             variance: self.variance.view(),
             psf: self.psf.view(),
             sky_sigma: from.noise,

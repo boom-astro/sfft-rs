@@ -26,4 +26,6 @@ An exposure is left out, with the reason, if it has a bad pixel within 3 pixels 
 
 If no exposure is left, because the templates have a bad pixel there or do not match, other templates can be tried with another `measure`.
 
+The container image `ghcr.io/boom-astro/sfft-rs` holds the program.
+
 As a library, `Image`, `Exposure` and `light_curve` do the same, and `Image`, `Wcs`, `Sky` and `Psf` are useful on their own.

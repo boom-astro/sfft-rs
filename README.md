@@ -48,7 +48,7 @@ let psf = d.psf(science.psf)?;
 let (flux, error) = psf_flux(d.image.view(), d.variance.view(), psf.view())?;
 ```
 
-`science` and `reference` are `Exposure`s: an image with its variance, its PSF and the pixels its sources cover. Leave saturated stars and their wings out of those pixels, because they bias the flux scale.
+`science` and `reference` are `Exposure`s: an image with its variance, its PSF and the pixels its sources cover. Leave saturated stars and their wings out of those pixels, because they bias the flux scale. The images can be in single precision, which takes less memory. When only a part of the difference is needed, `match_pair` and then `decorrelate_part` take less time.
 
 The two convolutions already match the PSFs, so a `half_width` of 1 or 2 is enough here. With stars several pixels wide, as in most images from the ground, a larger kernel that varies over the image leaves the noise larger than its variance says. The difference is empty in a border as wide as the PSF.
 
