@@ -15,6 +15,10 @@ A reference image is convolved with a kernel that varies over the field, so that
 
 The PSFs and the noise are taken to be the same over the whole image. Still to come: PSFs that vary over the image, choosing the pixels to fit, and reading FITS files.
 
+## Roman images
+
+[`roman`](roman) holds `roman-phot`, a program that measures light curves of transients in images of the Roman Space Telescope, with everything that takes around the subtraction: reading the files, sky coordinates, PSFs from the stars, and checks of the pointing and the zero points.
+
 ## Use
 
 ```rust
@@ -45,6 +49,8 @@ let (flux, error) = psf_flux(d.image.view(), d.variance.view(), psf.view())?;
 ```
 
 `science` and `reference` are `Exposure`s: an image with its variance, its PSF and the pixels its sources cover. Leave saturated stars and their wings out of those pixels, because they bias the flux scale.
+
+The two convolutions already match the PSFs, so a `half_width` of 1 or 2 is enough here. With stars several pixels wide, as in most images from the ground, a larger kernel that varies over the image leaves the noise larger than its variance says. The difference is empty in a border as wide as the PSF.
 
 `examples/subtract.rs` and `examples/pair.rs` do the same for images in `.npy` and `.npz` files.
 

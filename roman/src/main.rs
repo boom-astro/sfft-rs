@@ -1,0 +1,175 @@
+//! Measures the light curve of a source in Roman images:
+//!
+//!     roman-phot RIGHT_ASCENSION DECLINATION
+//!
+//! It takes one command per line and answers each with a line of JSON. An image
+//! is not needed any more once its command is answered.
+//!
+//!     exposure FILE   an image to measure the source in
+//!     template FILE   an image from before the source, in the same filter
+//!     measure         the light curve, against the templates since the last one
+//!
+//! If it measures no points, another `measure` can follow with other templates.
+
+use std::io::{BufRead, Write};
+use std::path::Path;
+
+use roman::{Error, Exposure, Image, light_curve};
+use serde::Serialize;
+
+#[derive(Serialize)]
+struct Read<'a> {
+    image: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stars: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct Measured<'a> {
+    points: Vec<PointOf<'a>>,
+    left_out: Vec<Without<'a>>,
+    /// Right ascension and declination, in degrees.
+    position: [f64; 2],
+    /// Arcseconds from the position asked for, if the source was centred on.
+    offset: Option<f64>,
+}
+
+#[derive(Serialize)]
+struct PointOf<'a> {
+    image: &'a str,
+    band: &'a str,
+    mjd: f64,
+    /// Nanojanskys.
+    flux: f64,
+    error: f64,
+    /// The zero point's error in magnitudes, and the stars that tell.
+    zero_point: Option<f64>,
+    stars: usize,
+    templates: Vec<&'a str>,
+}
+
+#[derive(Serialize)]
+struct Without<'a> {
+    image: &'a str,
+    why: String,
+}
+
+#[derive(Default)]
+struct Images {
+    names: Vec<String>,
+    read: Vec<Exposure>,
+}
+
+impl Images {
+    fn add(&mut self, name: &str, exposure: Exposure) {
+        self.names.push(name.to_string());
+        self.read.push(exposure);
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let position: Vec<f64> = args.iter().filter_map(|a| a.parse().ok()).collect();
+    let (&[ra, dec], 2) = (position.as_slice(), args.len()) else {
+        return Err("usage: roman-phot RIGHT_ASCENSION DECLINATION".into());
+    };
+    let mut out = std::io::stdout().lock();
+    let mut exposures = Images::default();
+    let mut templates = Images::default();
+    let mut unread: Vec<(String, String)> = Vec::new();
+    for line in std::io::stdin().lock().lines() {
+        let line = line?;
+        let (command, path) = line.trim().split_once(' ').unwrap_or((line.trim(), ""));
+        let answer = match command {
+            "exposure" | "template" => {
+                let name = Path::new(path)
+                    .file_name()
+                    .map_or(path.into(), |n| n.to_string_lossy());
+                let band = exposures.read.first().map(|e| e.band.as_str());
+                let read = open(path.as_ref(), [ra, dec], band);
+                let answer = Read {
+                    image: &name,
+                    error: read.as_ref().err().map(ToString::to_string),
+                    stars: read.as_ref().ok().map(|e| e.stars.len()),
+                };
+                let answer = serde_json::to_string(&answer)?;
+                match (read, command) {
+                    (Ok(exposure), "exposure") => exposures.add(&name, exposure),
+                    (Ok(template), _) => templates.add(&name, template),
+                    (Err(e), "exposure") => unread.push((name.into_owned(), e.to_string())),
+                    (Err(_), _) => {}
+                }
+                answer
+            }
+            "measure" => {
+                let answer = measure(&exposures, &templates, &unread, [ra, dec])?;
+                templates = Images::default();
+                answer
+            }
+            "" => continue,
+            other => return Err(format!("{other:?} is not a command").into()),
+        };
+        writeln!(out, "{answer}")?;
+        out.flush()?;
+    }
+    Ok(())
+}
+
+fn open(path: &Path, position: [f64; 2], band: Option<&str>) -> Result<Exposure, Error> {
+    let image = Image::open(path)?;
+    match band {
+        Some(band) if band != image.band => Err(Error::Input(format!(
+            "it is in {}, and the others in {band}",
+            image.band
+        ))),
+        _ => Exposure::new(image, position),
+    }
+}
+
+fn measure(
+    exposures: &Images,
+    templates: &Images,
+    unread: &[(String, String)],
+    position: [f64; 2],
+) -> Result<String, serde_json::Error> {
+    let curve = light_curve(&exposures.read, &templates.read, position);
+    let mut points = Vec::new();
+    let mut left_out: Vec<Without> = unread
+        .iter()
+        .map(|(image, why)| Without {
+            image,
+            why: why.clone(),
+        })
+        .collect();
+    let named = curve.points.iter().zip(&exposures.names);
+    for ((point, image), exposure) in named.zip(&exposures.read) {
+        match point {
+            Ok(point) => points.push(PointOf {
+                image,
+                band: &exposure.band,
+                mjd: point.mjd,
+                flux: point.flux,
+                error: point.error,
+                zero_point: point.zero_point.map(|z| z.0),
+                stars: point.zero_point.map_or(0, |z| z.1),
+                templates: point
+                    .templates
+                    .iter()
+                    .map(|&t| templates.names[t].as_str())
+                    .collect(),
+            }),
+            Err(why) => left_out.push(Without {
+                image,
+                why: why.to_string(),
+            }),
+        }
+    }
+    serde_json::to_string(&Measured {
+        points,
+        left_out,
+        position: curve.position,
+        offset: curve.offset,
+    })
+}

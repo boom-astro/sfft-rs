@@ -1,0 +1,144 @@
+//! Light curves from simulated images, whose fluxes are known.
+
+use std::path::Path;
+
+use ndarray::Array2;
+use roman::{Exposure, File, Image, LeftOut, Wcs, light_curve, separation, unit_vector};
+
+const SIDE: usize = 640;
+/// Nanojanskys per DN/s, and the area of a nominal pixel.
+const NJY: f64 = 150.0;
+const AREA: f64 = 2.72e-13;
+const NOISE: f64 = 0.02;
+
+/// The share of a simulated star's light within 10 pixels.
+const WITHIN_10: f64 = 1.0 - 1.0 / 201.0;
+
+struct Random(u64);
+
+impl Random {
+    fn uniform(&mut self) -> f64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) as f64 / (1_u64 << 53) as f64
+    }
+
+    fn normal(&mut self) -> f64 {
+        (0..12).map(|_| self.uniform()).sum::<f64>() - 6.0
+    }
+}
+
+/// An undersampled star of unit flux, integrated over the pixel this far from it.
+fn star(y: f64, x: f64) -> f64 {
+    const PARTS: i32 = 6;
+    let part = |i: i32| (f64::from(i) + 0.5) / f64::from(PARTS) - 0.5;
+    let mut sum = 0.0;
+    for (i, j) in (0..PARTS).flat_map(|i| (0..PARTS).map(move |j| (i, j))) {
+        let r2 = (y + part(i)).powi(2) + (x + part(j)).powi(2);
+        sum += (1.0 + r2 / 0.5).powf(-2.0);
+    }
+    sum / f64::from(PARTS * PARTS) / (std::f64::consts::PI * 0.5)
+}
+
+/// Right ascension, declination and flux in nanojanskys.
+type Source = ([f64; 2], f64);
+
+fn wcs(origin: [usize; 2]) -> Wcs {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/wcs.asdf");
+    let file = File::open(&path).unwrap();
+    let wcs = Wcs::from_node(file.tree().at("wcs").unwrap(), (4088, 4088));
+    wcs.unwrap().part(origin)
+}
+
+/// Stars all over the images, away from their middle.
+fn stars(seed: u64) -> Vec<Source> {
+    let (wcs, mut random) = (wcs([1700, 1700]), Random(seed));
+    let mut out = Vec::new();
+    for i in 0..13 * 13 {
+        let at = [i / 13, i % 13].map(|k| (k * 48 + 32) as f64 + 16.0 * random.uniform() - 8.0);
+        if (at[0] - 320.0).hypot(at[1] - 320.0) > 30.0 {
+            out.push((wcs.sky(at), 1000.0 * 20_f64.powf(random.uniform())));
+        }
+    }
+    out
+}
+
+/// An image whose sources lie `shift` pixels from where its coordinates say.
+fn image(sources: &[Source], origin: [usize; 2], shift: [f64; 2], seed: u64) -> Image {
+    let (wcs, mut random) = (wcs(origin), Random(seed));
+    let mut data = Array2::from_shape_fn((SIDE, SIDE), |_| 0.5 + NOISE * random.normal());
+    let mut variance = Array2::from_elem((SIDE, SIDE), NOISE * NOISE);
+    for (sky, flux) in sources {
+        let at = wcs.pixel(*sky).unwrap();
+        let flux = flux / (NJY * wcs.pixel_area(at) / AREA);
+        let at = [at[0] + shift[0], at[1] + shift[1]];
+        let near = |at: f64| {
+            (at.round() as i64 - 20..at.round() as i64 + 21)
+                .filter(|p| (0..SIDE as i64).contains(p))
+        };
+        for (y, x) in near(at[0]).flat_map(|y| near(at[1]).map(move |x| (y, x))) {
+            let value = flux * star(y as f64 - at[0], x as f64 - at[1]);
+            let shot = value.max(0.0) * 0.002;
+            data[[y as usize, x as usize]] += value + shot.sqrt() * random.normal();
+            variance[[y as usize, x as usize]] += shot;
+        }
+    }
+    Image {
+        data: data.mapv(|v| v as f32),
+        error: variance.mapv(|v| v.sqrt() as f32),
+        wcs,
+        band: "F158".into(),
+        detector: 2,
+        mjd: 61_375.0,
+        njy: NJY,
+        nominal_area: AREA,
+    }
+}
+
+#[test]
+fn a_transient_is_measured_where_it_is() {
+    let stars = stars(7);
+    let truth = wcs([1700, 1700]).sky([320.3, 319.6]);
+    // 0.03 arcseconds south of it.
+    let asked = [truth[0], truth[1] - 0.03 / 3600.0];
+    let with = |flux: f64| [stars.as_slice(), &[(truth, flux)]].concat();
+
+    let mut hidden = image(&with(900.0), [1700, 1700], [0.0, 0.0], 14);
+    hidden.data[[321, 321]] = f32::NAN;
+    let exposures = [
+        image(&with(900.0), [1712, 1691], [0.0, 0.0], 11),
+        // Its coordinates are three pixels off.
+        image(&with(450.0), [1695, 1704], [1.7, -2.4], 12),
+        image(&stars, [1700, 1700], [0.0, 0.0], 13),
+        hidden,
+    ]
+    .map(|image| Exposure::new(image, asked).unwrap());
+    let template = Exposure::new(image(&stars, [1706, 1698], [0.4, 0.3], 15), asked).unwrap();
+    let elsewhere = image(&self::stars(8), [1700, 1700], [0.0, 0.0], 16);
+    let elsewhere = Exposure::new(elsewhere, asked).unwrap();
+
+    let curve = light_curve(&exposures, &[elsewhere.clone(), template], asked);
+    // The template's own coordinates are what positions are on.
+    let on_template = wcs([1706, 1698]);
+    let place = on_template.pixel(truth).unwrap();
+    let expected = on_template.sky([place[0] + 0.4, place[1] + 0.3]);
+    let off = separation(unit_vector(curve.position), unit_vector(expected));
+    assert!(off < 0.008, "{off} arcseconds off");
+    // Fluxes assume that 90.18% of the light falls within 10 pixels, as Roman's does.
+    let light = WITHIN_10 / 0.9018;
+    for (point, flux) in curve.points.iter().zip([900.0, 450.0, 0.0]) {
+        let point = point.as_ref().unwrap();
+        let off = (point.flux - flux * light) / point.error;
+        assert!(off.abs() < 3.0, "{point:?}, and {flux} was put in");
+        assert!((5.0..40.0).contains(&point.error), "{point:?}");
+        assert_eq!(point.templates, [1]);
+        let (offset, stars) = point.zero_point.unwrap();
+        assert!(offset.abs() < 0.01 && stars > 60, "{point:?}");
+    }
+    assert_eq!(curve.points[3], Err(LeftOut::BadPixels));
+
+    let curve = light_curve(&exposures, &[elsewhere], asked);
+    assert!(curve.points.iter().all(|p| *p == Err(LeftOut::NoMatch)));
+    assert_eq!((curve.position, curve.offset), (asked, None));
+}

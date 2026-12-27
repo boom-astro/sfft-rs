@@ -1,3 +1,6 @@
+[workspace]
+members = ["roman"]
+
 [package]
 name = "sfft-rs"
 version = "0.1.0"
