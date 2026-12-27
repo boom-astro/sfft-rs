@@ -143,16 +143,19 @@ pub(crate) fn fill_in_place(out: &mut Array2<f64>, depth: usize) -> Array2<bool>
     let mut edge: Vec<(usize, usize)> = (0..ny)
         .into_par_iter()
         .flat_map_iter(|y| {
-            let rows = missing.slice(s![y.saturating_sub(1)..(y + 2).min(ny), ..]);
-            let lit: Vec<bool> = rows
-                .columns()
-                .into_iter()
-                .map(|column| column.iter().any(|missing| !missing))
-                .collect();
-            let missing = &missing;
+            let mut lit = vec![false; nx];
+            for row in missing
+                .slice(s![y.saturating_sub(1)..(y + 2).min(ny), ..])
+                .rows()
+            {
+                lit.iter_mut()
+                    .zip(row)
+                    .for_each(|(lit, gone)| *lit |= !gone);
+            }
+            let row = missing.row(y);
             (0..nx).filter_map(move |x| {
                 let touches = || lit[x.saturating_sub(1)..(x + 2).min(nx)].contains(&true);
-                (missing[(y, x)] && touches()).then_some((y, x))
+                (row[x] && touches()).then_some((y, x))
             })
         })
         .collect();
