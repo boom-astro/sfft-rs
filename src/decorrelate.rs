@@ -1,13 +1,20 @@
-use ndarray::{Array2, ArrayView2, Zip, s};
+use ndarray::{Array2, ArrayView2, CowArray, Ix2, Zip, s};
 use rayon::prelude::*;
 
-use crate::Error;
-use crate::fourier::{Fft2, Spectrum, fast_size};
-use crate::subtract::fill;
+use crate::blocks::Blocks;
+use crate::fourier::{Fft2, Spectrum};
+use crate::subtract::{fill, fill_in_place, keep_missing};
+use crate::{Error, Pixel};
 
-/// Pixels added around an image for the decorrelating filter, which reaches
-/// farther than the kernels it undoes.
-const PAD: usize = 64;
+/// The grid on which the reach of the decorrelating filter is found.
+const PROBE: usize = 256;
+/// A filter that reaches farther than this many pixels is applied to the whole
+/// image at once.
+const MAX_REACH: usize = 96;
+/// What the filter may leave out beyond its reach, relative to its centre.
+const NEGLIGIBLE: f64 = 1e-10;
+/// Missing pixels this close to a good one get a value before the filter.
+const FILL_DEPTH: usize = 8;
 /// The weakest a frequency may be, relative to the noise, before the filter
 /// stops raising it.
 const FLOOR: f64 = 1e-5;
@@ -24,7 +31,7 @@ pub struct NoisePart<'a> {
 /// pixel again. It keeps the total flux of a source and changes its PSF.
 pub struct Decorrelation {
     shape: (usize, usize),
-    fft: Fft2,
+    blocks: Blocks,
     filter: Vec<f64>,
     kernels: Vec<Array2<f64>>,
 }
@@ -33,89 +40,95 @@ impl Decorrelation {
     /// The filter for images of the given shape whose noise is the sum of
     /// independent `parts`: the images of a difference, or of a stack.
     pub fn new(shape: (usize, usize), parts: &[NoisePart]) -> Result<Self, Error> {
-        let grid = [fast_size(shape.0 + PAD), fast_size(shape.1 + PAD)];
-        Self::on_grid(shape, grid, parts)
+        let kernels = kernels(parts)?;
+        let reach = filter_reach(parts, &kernels)?;
+        let image = [shape.0, shape.1];
+        let blocks = if reach <= MAX_REACH {
+            Blocks::new(image, reach)
+        } else {
+            Blocks::whole(image, reach)
+        };
+        Self::on_blocks(shape, blocks, parts, kernels)
+    }
+
+    /// How far around a pixel an image decides its decorrelated value; `None`
+    /// when that may be all of the image.
+    pub(crate) fn margin(parts: &[NoisePart]) -> Result<Option<usize>, Error> {
+        let reach = filter_reach(parts, &kernels(parts)?)?;
+        Ok((reach <= MAX_REACH).then_some(reach + FILL_DEPTH))
     }
 
     /// [`new`](Self::new) for images that wrap around at their edges, as in SFFT.
     pub fn periodic(shape: (usize, usize), parts: &[NoisePart]) -> Result<Self, Error> {
-        Self::on_grid(shape, [shape.0, shape.1], parts)
+        Self::on_blocks(
+            shape,
+            Blocks::periodic([shape.0, shape.1]),
+            parts,
+            kernels(parts)?,
+        )
     }
 
-    fn on_grid(
+    fn on_blocks(
         shape: (usize, usize),
-        grid: [usize; 2],
+        blocks: Blocks,
         parts: &[NoisePart],
+        kernels: Vec<Array2<f64>>,
     ) -> Result<Self, Error> {
-        if parts.is_empty() || !parts.iter().all(|p| p.sigma > 0.0 && p.sigma.is_finite()) {
-            return Err(Error::Model(
-                "decorrelation needs the positive noise of each part".into(),
-            ));
-        }
-        let delta = Array2::ones((1, 1));
-        let kernels: Vec<Array2<f64>> = parts
-            .iter()
-            .map(|p| p.kernel.map_or_else(|| delta.clone(), |k| k.to_owned()))
-            .collect();
-        for kernel in &kernels {
-            check_kernel(kernel.view(), grid)?;
-        }
-        let fft = Fft2::new(grid);
-        let mut power = vec![0.0; grid[0] * (grid[1] / 2 + 1)];
-        let mut total = 0.0;
-        for (part, kernel) in parts.iter().zip(&kernels) {
-            let spectrum = fft.kernel(kernel.view());
-            power
-                .par_iter_mut()
-                .zip(&spectrum)
-                .for_each(|(p, k)| *p += part.sigma.powi(2) * k.norm_sqr());
-            total += part.sigma;
-        }
-        let floor = (FLOOR * total).powi(2);
-        let zero = (power[0] + floor).sqrt();
-        power
-            .par_iter_mut()
-            .for_each(|p| *p = zero / (*p + floor).sqrt());
         Ok(Decorrelation {
             shape,
-            fft,
-            filter: power,
+            filter: filter(&blocks.fft, parts, &kernels)?,
+            blocks,
             kernels,
         })
     }
 
-    /// The image with its noise decorrelated. Missing pixels stay missing.
-    pub fn image(&self, image: ArrayView2<f64>) -> Result<Array2<f64>, Error> {
+    /// The image with its noise decorrelated. Missing pixels stay missing. With
+    /// broad stars the image must be in double precision, because the filter then
+    /// amplifies rounding errors.
+    pub fn image<P: Pixel>(&self, image: ArrayView2<P>) -> Result<Array2<P>, Error> {
+        self.decorrelated(image.into())
+    }
+
+    /// [`image`](Self::image), which uses the memory of an image that it owns.
+    pub(crate) fn decorrelated<P: Pixel, Q: Pixel>(
+        &self,
+        image: CowArray<P, Ix2>,
+    ) -> Result<Array2<Q>, Error> {
         check_shape("the image to decorrelate", image.dim(), self.shape)?;
-        let filled = fill(image, PAD / 8);
-        let spectrum = self.fft.image(filled.view());
-        let mut out = self
-            .filtered(&spectrum)
-            .slice_move(s![..self.shape.0, ..self.shape.1]);
-        keep_missing(&mut out, image);
+        let (image, missing) = filled(image);
+        let mut out = self.blocks.convolve(&[(image.view(), &self.filter[..])]);
+        if let Some(missing) = missing {
+            keep_missing(&mut out, &missing);
+        }
         Ok(out)
     }
 
     /// The PSF, or any other small kernel, that the filter turns `kernel` into,
     /// on `side` pixels a side.
     pub fn kernel(&self, kernel: ArrayView2<f64>, side: usize) -> Result<Array2<f64>, Error> {
-        check_kernel(kernel, [self.fft.n0, self.fft.n1])?;
-        let out = self.filtered(&self.fft.kernel(kernel));
+        let fft = &self.blocks.fft;
+        check_kernel(kernel, [fft.n0, fft.n1])?;
+        let out = filtered(fft, &fft.kernel(kernel), &self.filter);
         let (n0, n1) = out.dim();
         if side.is_multiple_of(2) || side > n0.min(n1) {
             return Err(Error::Model(format!(
                 "a stamp cannot be {side} pixels a side"
             )));
         }
-        let half = side / 2;
-        Ok(Array2::from_shape_fn((side, side), |(y, x)| {
-            out[[(y + n0 - half) % n0, (x + n1 - half) % n1]]
-        }))
+        Ok(stamp(&out, side))
     }
 
     /// The variance of the decorrelated image, from the variance of each part
     /// before its convolution, in the order the parts were given.
-    pub fn variance(&self, parts: &[ArrayView2<f64>]) -> Result<Array2<f64>, Error> {
+    pub fn variance<P: Pixel>(&self, parts: &[ArrayView2<P>]) -> Result<Array2<P>, Error> {
+        self.variance_of(parts.iter().map(|v| (*v).into()).collect())
+    }
+
+    /// [`variance`](Self::variance), which uses the memory of images it owns.
+    pub(crate) fn variance_of<P: Pixel>(
+        &self,
+        parts: Vec<CowArray<P, Ix2>>,
+    ) -> Result<Array2<P>, Error> {
         if parts.len() != self.kernels.len() {
             return Err(Error::Model(format!(
                 "{} variance images for {} parts",
@@ -123,77 +136,153 @@ impl Decorrelation {
                 self.kernels.len()
             )));
         }
-        let mut sum: Spectrum = Vec::new();
-        for (variance, kernel) in parts.iter().zip(&self.kernels) {
+        for variance in &parts {
             check_shape("a variance image", variance.dim(), self.shape)?;
-            let squared = self
-                .filtered(&self.fft.kernel(kernel.view()))
-                .mapv(|v| v * v);
-            let squared = self.fft.image(squared.view());
-            let mut part = self.fft.image(fill(*variance, PAD / 8).view());
-            part.par_iter_mut().zip(&squared).for_each(|(v, k)| *v *= k);
-            if sum.is_empty() {
-                sum = part;
-            } else {
-                sum.par_iter_mut().zip(&part).for_each(|(s, v)| *s += v);
-            }
         }
-        let mut out = self
-            .fft
-            .image_of(&sum)
-            .slice_move(s![..self.shape.0, ..self.shape.1]);
-        for variance in parts {
-            keep_missing(&mut out, *variance);
+        let (fft, shape) = (&self.blocks.fft, self.shape);
+        let squared: Vec<Array2<f64>> = self
+            .kernels
+            .iter()
+            .map(|k| filtered(fft, &fft.kernel(k.view()), &self.filter).mapv(|v| v * v))
+            .collect();
+        // Squares reach less far, so that smaller blocks do.
+        let reach = squared.iter().map(reach).max().unwrap_or(0);
+        let own;
+        let (blocks, squared): (_, Vec<Spectrum>) =
+            if self.blocks.is_periodic() || 4 * reach > shape.0.min(shape.1) {
+                let spectra = squared.iter().map(|k| fft.image(k.view()));
+                (&self.blocks, spectra.collect())
+            } else {
+                own = Blocks::new([shape.0, shape.1], reach);
+                let stamps = squared.iter().map(|k| stamp(k, 2 * reach + 1));
+                (&own, stamps.map(|k| own.fft.kernel(k.view())).collect())
+            };
+        let (parts, missing): (Vec<_>, Vec<_>) = parts.into_iter().map(filled).unzip();
+        let pairs: Vec<_> = parts
+            .iter()
+            .zip(&squared)
+            .map(|(v, k)| (v.view(), &k[..]))
+            .collect();
+        let mut out = blocks.convolve(&pairs);
+        for missing in missing.iter().flatten() {
+            keep_missing(&mut out, missing);
         }
         Ok(out)
     }
+}
 
-    fn filtered(&self, spectrum: &Spectrum) -> Array2<f64> {
-        let n0 = self.fft.n0;
-        self.fft.inverse(|c, out| {
-            let column = c * n0..(c + 1) * n0;
-            let pairs = spectrum[column.clone()].iter().zip(&self.filter[column]);
-            for (out, (s, f)) in out.iter_mut().zip(pairs) {
-                *out = s * f;
-            }
-        })
+/// An image with values in its missing pixels, and which those are.
+fn filled<P: Pixel>(image: CowArray<P, Ix2>) -> (CowArray<P, Ix2>, Option<Array2<bool>>) {
+    if image.iter().all(|v| v.value().is_finite()) {
+        return (image, None);
     }
+    let mut image = image.into_owned();
+    let missing = fill_in_place(&mut image, FILL_DEPTH);
+    (image.into(), Some(missing))
+}
+
+fn kernels(parts: &[NoisePart]) -> Result<Vec<Array2<f64>>, Error> {
+    if parts.is_empty() || !parts.iter().all(|p| p.sigma > 0.0 && p.sigma.is_finite()) {
+        return Err(Error::Model(
+            "decorrelation needs the positive noise of each part".into(),
+        ));
+    }
+    let delta = Array2::ones((1, 1));
+    Ok(parts
+        .iter()
+        .map(|p| p.kernel.map_or_else(|| delta.clone(), |k| k.to_owned()))
+        .collect())
+}
+
+/// How far the filter that decorrelates the noise of `parts` reaches.
+fn filter_reach(parts: &[NoisePart], kernels: &[Array2<f64>]) -> Result<usize, Error> {
+    let widest = kernels.iter().map(|k| k.nrows().max(k.ncols())).max();
+    if widest.is_none_or(|w| w >= PROBE / 2) {
+        return Ok(PROBE);
+    }
+    let fft = Fft2::new([PROBE, PROBE]);
+    let filter = filter(&fft, parts, kernels)?;
+    let ones = vec![1.0.into(); filter.len()];
+    Ok(reach(&filtered(&fft, &ones, &filter)))
+}
+
+/// The transform of the filter that decorrelates the noise of `parts`.
+fn filter(fft: &Fft2, parts: &[NoisePart], kernels: &[Array2<f64>]) -> Result<Vec<f64>, Error> {
+    let mut power = vec![0.0; fft.n0 * (fft.n1 / 2 + 1)];
+    let mut total = 0.0;
+    for (part, kernel) in parts.iter().zip(kernels) {
+        check_kernel(kernel.view(), [fft.n0, fft.n1])?;
+        let spectrum = fft.kernel(kernel.view());
+        power
+            .par_iter_mut()
+            .zip(&spectrum)
+            .for_each(|(p, k)| *p += part.sigma.powi(2) * k.norm_sqr());
+        total += part.sigma;
+    }
+    let floor = (FLOOR * total).powi(2);
+    let zero = (power[0] + floor).sqrt();
+    power
+        .par_iter_mut()
+        .for_each(|p| *p = zero / (*p + floor).sqrt());
+    Ok(power)
+}
+
+/// The image whose transform is the product of a spectrum and a filter.
+fn filtered(fft: &Fft2, spectrum: &Spectrum, filter: &[f64]) -> Array2<f64> {
+    fft.inverse(|c, out| {
+        let column = c * fft.n0..(c + 1) * fft.n0;
+        let pairs = spectrum[column.clone()].iter().zip(&filter[column]);
+        for (out, (s, f)) in out.iter_mut().zip(pairs) {
+            *out = s * f;
+        }
+    })
+}
+
+/// The pixels around the origin of a periodic grid, `side` along each axis.
+fn stamp(grid: &Array2<f64>, side: usize) -> Array2<f64> {
+    let ((n0, n1), half) = (grid.dim(), side / 2);
+    Array2::from_shape_fn((side, side), |(y, x)| {
+        grid[[(y + n0 - half) % n0, (x + n1 - half) % n1]]
+    })
+}
+
+/// How far from the origin of a periodic grid a filter still matters.
+fn reach(filter: &Array2<f64>) -> usize {
+    let (n0, n1) = filter.dim();
+    let least = NEGLIGIBLE * filter[[0, 0]].abs();
+    let far = |((y, x), v): ((usize, usize), &f64)| {
+        (v.abs() > least).then_some(y.min(n0 - y).max(x.min(n1 - x)))
+    };
+    filter.indexed_iter().filter_map(far).max().unwrap_or(0)
 }
 
 /// An image convolved with a small kernel, such as another image's PSF. The
 /// image counts as zero beyond its edges, and missing pixels stay missing.
-pub fn convolve(image: ArrayView2<f64>, kernel: ArrayView2<f64>) -> Result<Array2<f64>, Error> {
-    let mut out = convolve_filled(image, kernel)?;
-    keep_missing(&mut out, image);
+pub fn convolve<P: Pixel>(
+    image: ArrayView2<P>,
+    kernel: ArrayView2<f64>,
+) -> Result<Array2<P>, Error> {
+    let half = kernel.nrows().max(kernel.ncols()) / 2;
+    let mut out = convolve_filled(fill(image, half).view(), kernel)?;
+    Zip::from(&mut out).and(image).par_for_each(|out, v| {
+        if !v.value().is_finite() {
+            *out = P::from_value(f64::NAN);
+        }
+    });
     Ok(out)
 }
 
-/// [`convolve`], with a value in the missing pixels too.
-pub(crate) fn convolve_filled(
-    image: ArrayView2<f64>,
+/// [`convolve`] for an image without missing pixels.
+pub(crate) fn convolve_filled<P: Pixel, Q: Pixel>(
+    image: ArrayView2<P>,
     kernel: ArrayView2<f64>,
-) -> Result<Array2<f64>, Error> {
+) -> Result<Array2<Q>, Error> {
     let (ny, nx) = image.dim();
     let half = kernel.nrows().max(kernel.ncols()) / 2;
-    let grid = [fast_size(ny + half), fast_size(nx + half)];
-    check_kernel(kernel, grid)?;
-    let fft = Fft2::new(grid);
-    let mut spectrum = fft.image(fill(image, half).view());
-    let kernel = fft.kernel(kernel);
-    spectrum
-        .par_iter_mut()
-        .zip(&kernel)
-        .for_each(|(v, k)| *v *= k);
-    Ok(fft.image_of(&spectrum).slice_move(s![..ny, ..nx]))
-}
-
-/// Marks as missing the pixels of `out` that `image` misses.
-pub(crate) fn keep_missing(out: &mut Array2<f64>, image: ArrayView2<f64>) {
-    Zip::from(out).and(image).for_each(|out, v| {
-        if !v.is_finite() {
-            *out = f64::NAN;
-        }
-    });
+    check_kernel(kernel, [ny, nx])?;
+    let blocks = Blocks::new([ny, nx], half);
+    let spectrum = blocks.fft.kernel(kernel);
+    Ok(blocks.convolve(&[(image, &spectrum[..])]))
 }
 
 /// The kernel that does the work of two in turn, large enough to hold it all.
@@ -212,15 +301,23 @@ pub fn compose(a: ArrayView2<f64>, b: ArrayView2<f64>) -> Array2<f64> {
 ///
 /// The noise must be independent from pixel to pixel, as in a decorrelated
 /// image. A pixel is NaN where the image is; other missing pixels count as zero.
-pub fn psf_flux(
-    image: ArrayView2<f64>,
-    variance: ArrayView2<f64>,
+pub fn psf_flux<P: Pixel>(
+    image: ArrayView2<P>,
+    variance: ArrayView2<P>,
     psf: ArrayView2<f64>,
-) -> Result<(Array2<f64>, Array2<f64>), Error> {
+) -> Result<(Array2<P>, Array2<P>), Error> {
     check_shape("the variance", variance.dim(), image.dim())?;
     let flipped = psf.slice(s![..;-1, ..;-1]);
     let norm: f64 = psf.iter().map(|v| v * v).sum();
-    let zeroed = |a: ArrayView2<f64>| a.mapv(|v| if v.is_finite() { v } else { 0.0 });
+    let zeroed = |a: ArrayView2<P>| {
+        a.mapv(|v| {
+            if v.value().is_finite() {
+                v
+            } else {
+                P::from_value(0.0)
+            }
+        })
+    };
     let mut flux = convolve(zeroed(image).view(), flipped)?;
     let squared = flipped.mapv(|v| v * v);
     let mut error = convolve(zeroed(variance).view(), squared.view())?;
@@ -228,11 +325,11 @@ pub fn psf_flux(
         .and(&mut error)
         .and(image)
         .for_each(|flux, error, v| {
-            if v.is_finite() {
-                *flux /= norm;
-                *error = error.max(0.0).sqrt() / norm;
+            if v.value().is_finite() {
+                *flux = P::from_value(flux.value() / norm);
+                *error = P::from_value(error.value().max(0.0).sqrt() / norm);
             } else {
-                (*flux, *error) = (f64::NAN, f64::NAN);
+                (*flux, *error) = (P::from_value(f64::NAN), P::from_value(f64::NAN));
             }
         });
     Ok((flux, error))

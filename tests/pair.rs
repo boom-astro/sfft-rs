@@ -2,7 +2,8 @@
 
 use ndarray::{Array2, s};
 use sfft::{
-    Basis, Exposure, Interpolation, Mapping, Model, Scaling, near, psf_flux, subtract_pair,
+    Basis, Exposure, Interpolation, Mapping, Model, Scaling, match_pair, near, psf_flux,
+    subtract_pair,
 };
 
 const SIZE: usize = 400;
@@ -225,4 +226,74 @@ fn broad_stars_and_missing_pixels_leave_the_noise_as_predicted_up_to_the_border(
     println!("spread {far:.3}, near missing pixels {close:.3}");
     assert!((far - 1.0).abs() < 0.05, "spread {far}");
     assert!((close - 1.0).abs() < 0.15, "near missing pixels {close}");
+}
+
+#[test]
+fn a_part_and_single_precision_give_the_same_difference() {
+    // The noise filter reaches across the whole image where the stars are broad.
+    for widths in [[1.0, 1.1], [1.9, 2.2]] {
+        let mut random = Random(1181783497276652981);
+        let stars: Vec<([f64; 2], f64)> = (0..200)
+            .map(|_| {
+                let at = [random.uniform(), random.uniform()].map(|u| u * SIZE as f64);
+                (at, 10f64.powf(2.0 + 1.5 * random.uniform()))
+            })
+            .collect();
+        let reference = Image::new(&stars, widths[0], 1.0, &mut random);
+        let mut science = Image::new(&stars, widths[1], 1.4, &mut random);
+        science.pixels.slice_mut(s![220..224, ..]).fill(f64::NAN);
+        let model = Model {
+            half_width: 1,
+            kernel: Basis::Polynomial { degree: 1 },
+            scaling: Scaling::Constant,
+            background: None,
+            regularization: None,
+        };
+        let bilinear = Interpolation::Bilinear;
+        let pair = [&science, &reference].map(Image::exposure);
+        let whole = match_pair(&model, &pair[0], &pair[1], None, bilinear).unwrap();
+        // One reaches the empty border, the other the missing rows.
+        let parts = [(0..60, 340..400), (190..240, 100..171)].map(|(rows, columns)| {
+            let part = whole.decorrelate_part(rows.clone(), columns.clone());
+            (s![rows, columns], part.unwrap())
+        });
+        let whole = whole.decorrelate().unwrap();
+        let largest = |a: &Array2<f64>, b: &Array2<f64>| {
+            assert_eq!(a.mapv(f64::is_nan), b.mapv(f64::is_nan));
+            (a - b).iter().map(|v| v.abs()).fold(0.0, f64::max)
+        };
+        for (at, part) in &parts {
+            assert!(part.image.iter().any(|v| v.is_nan()));
+            for (whole, part) in [
+                (&whole.image, &part.image),
+                (&whole.science, &part.science),
+                (&whole.variance, &part.variance),
+            ] {
+                let apart = largest(&whole.slice(at).to_owned(), part);
+                assert!(apart < 1e-4, "stars of {widths:?}, a part: {apart:e}");
+            }
+        }
+
+        let single = |a: &Array2<f64>| a.mapv(|v| v as f32);
+        let singles = pair.map(|e| {
+            (
+                single(&e.image.to_owned()),
+                single(&e.variance.to_owned()),
+                e,
+            )
+        });
+        let [a, b] = singles.each_ref().map(|(image, variance, e)| Exposure {
+            image: image.view(),
+            variance: variance.view(),
+            psf: e.psf,
+            sky_sigma: e.sky_sigma,
+            sources: e.sources,
+        });
+        let single = subtract_pair(&model, &a, &b, None, bilinear).unwrap();
+        let apart = largest(&whole.image, &single.image.mapv(f64::from));
+        assert!(
+            apart < 1e-3,
+            "stars of {widths:?}, single precision: {apart:e}"
+        );
+    }
 }

@@ -10,7 +10,7 @@ use rustfft::num_complex::Complex64;
 use crate::basis::Term;
 use crate::fourier::{Fft2, Spectrum};
 use crate::model::{Unknown, Unknowns};
-use crate::{Error, Model};
+use crate::{Error, Model, Pixel};
 
 pub(crate) struct System {
     pub unknowns: Unknowns,
@@ -57,7 +57,7 @@ impl System {
     }
 
     /// The transform of a term, multiplied by an image if there is one.
-    fn product(&self, term: &Term, image: Option<ArrayView2<f64>>) -> Spectrum {
+    fn product<P: Pixel>(&self, term: &Term, image: Option<ArrayView2<P>>) -> Spectrum {
         self.fft.forward(|y, out| {
             if y >= self.shape[0] {
                 return;
@@ -68,13 +68,13 @@ impl System {
             }
             if let Some(image) = image {
                 for (out, v) in out.iter_mut().zip(image.row(y)) {
-                    *out *= v;
+                    *out *= v.value();
                 }
             }
         })
     }
 
-    pub fn planes(&self, reference: ArrayView2<f64>) -> Vec<Spectrum> {
+    pub fn planes<P: Pixel>(&self, reference: ArrayView2<P>) -> Vec<Spectrum> {
         self.planes
             .iter()
             .map(|term| self.product(term, Some(reference)))
@@ -96,7 +96,7 @@ impl System {
             .background
             .iter()
             .map(|term| {
-                let spectrum = self.product(term, None);
+                let spectrum = self.product::<f64>(term, None);
                 planes
                     .iter()
                     .map(|plane| self.fft.correlation(plane, &spectrum, m))
@@ -168,40 +168,45 @@ impl System {
     }
 
     /// The number of pixels to sum over in [`weighted_normal`](Self::weighted_normal):
-    /// about a second's worth, and enough for the fit to converge quickly.
+    /// about a second's worth on one core, and enough for the fit to converge quickly.
     pub fn affordable_pixels(&self) -> usize {
-        const OPERATIONS: usize = 200_000_000_000;
+        const OPERATIONS: usize = 50_000_000_000;
         const PIXELS_PER_UNKNOWN: usize = 30;
         let n = self.unknowns.len();
         (OPERATIONS / (n * n)).max(PIXELS_PER_UNKNOWN * n)
     }
 
-    /// The same sums over the pixels of nonzero weight, each times its weight.
-    /// With more than `wanted` such pixels they are estimated from a sample,
-    /// drawn more often where the reference is bright.
-    pub fn weighted_normal(
+    /// The same sums over the pixels of nonzero weight, each times its weight,
+    /// and the sums of the products with the science image. With more than
+    /// `wanted` such pixels they are estimated from a sample, drawn more often
+    /// where the reference is bright.
+    pub fn weighted_normal<P: Pixel, W: Pixel>(
         &self,
-        reference: ArrayView2<f64>,
-        weights: ArrayView2<f64>,
+        reference: ArrayView2<P>,
+        science: ArrayView2<P>,
+        weights: ArrayView2<W>,
         wanted: usize,
-    ) -> Vec<f64> {
+    ) -> WeightedNormal {
         const CHUNK: usize = 4096;
 
+        // The science image comes last, as one more image of the system.
         let n = self.unknowns.len();
-        let pixels = self.sample(reference, weights, wanted);
-        let mut matrix = vec![0.0; n * n];
-        let mut rows = vec![0.0; CHUNK.min(pixels.len()) * n];
+        let columns = n + 1;
+        let (pixels, exact) = self.sample(reference, weights, wanted);
+        let mut sums = vec![0.0; columns * columns];
+        let mut rows = vec![0.0; CHUNK.min(pixels.len()) * columns];
         for pixels in pixels.chunks(CHUNK) {
-            let rows = &mut rows[..pixels.len() * n];
-            rows.par_chunks_mut(n)
+            let rows = &mut rows[..pixels.len() * columns];
+            rows.par_chunks_mut(columns)
                 .zip(pixels)
                 .for_each(|(row, &(position, weight))| {
-                    self.row(reference, position, row);
+                    self.row(reference, position, &mut row[..n]);
+                    row[n] = science[position].value();
                     row.iter_mut().for_each(|v| *v *= weight.sqrt());
                 });
-            let rows = faer::MatRef::from_row_major_slice(rows, pixels.len(), n);
+            let rows = faer::MatRef::from_row_major_slice(rows, pixels.len(), columns);
             triangular::matmul(
-                faer::MatMut::from_column_major_slice_mut(&mut matrix, n, n),
+                faer::MatMut::from_column_major_slice_mut(&mut sums, columns, columns),
                 triangular::BlockStructure::TriangularLower,
                 faer::Accum::Add,
                 rows.transpose(),
@@ -212,16 +217,21 @@ impl System {
                 faer::get_global_parallelism(),
             );
         }
-        matrix
+        let columns = || sums.chunks_exact(columns).take(n);
+        WeightedNormal {
+            matrix: columns().flat_map(|c| &c[..n]).copied().collect(),
+            right: columns().map(|c| c[n]).collect(),
+            exact,
+        }
     }
 
     /// The value of each of the system's images at one pixel.
-    fn row(&self, reference: ArrayView2<f64>, [y, x]: [usize; 2], out: &mut [f64]) {
+    fn row<P: Pixel>(&self, reference: ArrayView2<P>, [y, x]: [usize; 2], out: &mut [f64]) {
         let side = self.unknowns.side;
         let free = side * side - 1;
         let (pixels, rest) = out.split_at_mut(self.unknowns.n_pixels());
         let (scales, backgrounds) = rest.split_at_mut(self.unknowns.scaling);
-        let here = reference[[y, x]];
+        let here = reference[[y, x]].value();
         let center = self.unknowns.center();
         for (column, a) in (0..side * side).filter(|a| *a != center).enumerate() {
             let from = [
@@ -230,7 +240,7 @@ impl System {
             ];
             let shifted = match from {
                 [Some(y), Some(x)] if y < self.shape[0] && x < self.shape[1] => {
-                    Some((reference[[y, x]], y, x))
+                    Some((reference[[y, x]].value(), y, x))
                 }
                 _ => None,
             };
@@ -248,18 +258,19 @@ impl System {
     }
 
     /// About `wanted` of the pixels of nonzero weight, with their weights
-    /// raised to stand for the pixels left out.
-    fn sample(
+    /// raised to stand for the pixels left out; whether these are all of them.
+    fn sample<P: Pixel, W: Pixel>(
         &self,
-        reference: ArrayView2<f64>,
-        weights: ArrayView2<f64>,
+        reference: ArrayView2<P>,
+        weights: ArrayView2<W>,
         wanted: usize,
-    ) -> Vec<([usize; 2], f64)> {
+    ) -> (Vec<([usize; 2], f64)>, bool) {
         const TILES: usize = 8;
-        let used = |((y, x), w): ((usize, usize), &f64)| (*w > 0.0).then_some(([y, x], *w));
+        let used =
+            |((y, x), w): ((usize, usize), &W)| (w.value() > 0.0).then_some(([y, x], w.value()));
         let pixels: Vec<_> = weights.indexed_iter().filter_map(used).collect();
         if pixels.len() <= wanted {
-            return pixels;
+            return (pixels, true);
         }
         // The light under the kernel, which decides how much a pixel tells:
         // over the image, and within its part of the image, where it may be
@@ -271,7 +282,7 @@ impl System {
                 let rows = y.saturating_sub(m)..(y + m + 1).min(self.shape[0]);
                 let columns = x.saturating_sub(m)..(x + m + 1).min(self.shape[1]);
                 let footprint = reference.slice(s![rows, columns]);
-                w * footprint.iter().map(|v| v * v).sum::<f64>()
+                w * footprint.iter().map(|v| v.value().powi(2)).sum::<f64>()
             })
             .collect();
         let tile =
@@ -299,14 +310,14 @@ impl System {
                 drawn.push((position, w / chance));
             }
         }
-        drawn
+        (drawn, false)
     }
 
-    /// The model for a vector of unknowns.
-    pub fn evaluate(&self, planes: &[Spectrum], x: &[f64]) -> Array2<f64> {
+    /// The kernel that multiplies each plane, for a vector of unknowns.
+    fn kernels(&self, x: &[f64]) -> Vec<Array2<f64>> {
         let side = self.unknowns.side;
         let center = self.unknowns.center();
-        let mut kernels = vec![Array2::<f64>::zeros((side, side)); planes.len()];
+        let mut kernels = vec![Array2::<f64>::zeros((side, side)); self.planes.len()];
         for (i, &value) in x.iter().enumerate() {
             match self.unknowns.get(i) {
                 Unknown::Pixel { term, pixel } => {
@@ -319,6 +330,109 @@ impl System {
                 Unknown::Background { .. } => break,
             }
         }
+        kernels
+    }
+
+    /// The distinct functions of x among the planes, and which of them each
+    /// plane has.
+    fn across(&self) -> (Vec<&[f64]>, Vec<usize>) {
+        let mut distinct: Vec<&[f64]> = Vec::new();
+        let index = self
+            .planes
+            .iter()
+            .map(|plane| {
+                let known = distinct.iter().position(|x| *x == plane.x);
+                known.unwrap_or_else(|| {
+                    distinct.push(&plane.x);
+                    distinct.len() - 1
+                })
+            })
+            .collect();
+        (distinct, index)
+    }
+
+    /// Whether summing over the kernel at every pixel takes less time than the
+    /// transforms.
+    pub fn is_small(&self) -> bool {
+        const PRODUCTS: usize = 600;
+        self.unknowns.side.pow(2) * self.across().0.len() <= PRODUCTS
+    }
+
+    /// [`evaluate`](Self::evaluate) by summing over the kernel at every pixel.
+    pub fn evaluate_directly<P: Pixel>(&self, reference: ArrayView2<P>, x: &[f64]) -> Array2<P> {
+        let kernels = self.kernels(x);
+        let (across, index) = self.across();
+        let side = self.unknowns.side;
+        let m = side / 2;
+        let [ny, nx] = self.shape;
+        let [n0, n1] = [self.fft.n0, self.fft.n1];
+        let mut image = Array2::from_elem((ny, nx), P::from_value(0.0));
+        image
+            .outer_iter_mut()
+            .into_par_iter()
+            .enumerate()
+            .for_each_init(
+                || (vec![0.0; nx + 2 * m], vec![0.0; side], vec![0.0; nx]),
+                |(line, taps, sum), (y, mut out)| {
+                    sum.fill(0.0);
+                    for a in 0..side {
+                        let from = (y + n0 + m - a) % n0;
+                        if from >= ny {
+                            continue;
+                        }
+                        let row = reference.row(from);
+                        for (j, factor) in across.iter().enumerate() {
+                            taps.fill(0.0);
+                            for (plane, kernel) in self
+                                .planes
+                                .iter()
+                                .zip(&kernels)
+                                .zip(&index)
+                                .filter_map(|(pair, i)| (*i == j).then_some(pair))
+                            {
+                                for (tap, k) in taps.iter_mut().zip(kernel.row(a)) {
+                                    *tap += k * plane.y[from];
+                                }
+                            }
+                            for ((v, r), f) in line[m..].iter_mut().zip(row).zip(*factor) {
+                                *v = r.value() * f;
+                            }
+                            // Beyond its edges the grid wraps around.
+                            for i in 0..m {
+                                let at = |x: usize| {
+                                    if x < nx {
+                                        row[x].value() * factor[x]
+                                    } else {
+                                        0.0
+                                    }
+                                };
+                                line[i] = at((i + n1 - m) % n1);
+                                line[m + nx + i] = at((nx + i) % n1);
+                            }
+                            add_convolved(sum, line, taps);
+                        }
+                    }
+                    self.add_background(y, x, sum);
+                    for (out, v) in out.iter_mut().zip(sum) {
+                        *out = P::from_value(*v);
+                    }
+                },
+            );
+        image
+    }
+
+    fn add_background(&self, y: usize, x: &[f64], out: &mut [f64]) {
+        let coefficients = &x[self.unknowns.len() - self.unknowns.background..];
+        for (term, c) in self.background.iter().zip(coefficients) {
+            for (out, x) in out.iter_mut().zip(&term.x) {
+                *out += c * term.y[y] * x;
+            }
+        }
+    }
+
+    /// The model for a vector of unknowns.
+    pub fn evaluate(&self, planes: &[Spectrum], x: &[f64]) -> Array2<f64> {
+        let kernels = self.kernels(x);
         let n0 = self.fft.n0;
         let image = self.fft.inverse(|c, out| {
             let mut column = vec![Complex64::default(); n0];
@@ -332,28 +446,23 @@ impl System {
             }
         });
         let mut image = image.slice_move(s![..self.shape[0], ..self.shape[1]]);
-        let coefficients = &x[self.unknowns.len() - self.unknowns.background..];
         image
             .outer_iter_mut()
             .into_par_iter()
             .enumerate()
             .for_each(|(y, mut row)| {
-                for (term, c) in self.background.iter().zip(coefficients) {
-                    for (out, x) in row.iter_mut().zip(&term.x) {
-                        *out += c * term.y[y] * x;
-                    }
-                }
+                self.add_background(y, x, row.as_slice_mut().expect("rows are contiguous"));
             });
         image
     }
 
     /// The sum over the image of `values` times each term.
-    pub fn project(&self, planes: &[Spectrum], values: ArrayView2<f64>) -> Vec<f64> {
+    pub fn project<P: Pixel>(&self, planes: &[Spectrum], values: ArrayView2<P>) -> Vec<f64> {
         let m = self.half_width();
         let spectrum = self.fft.forward(|y, out| {
             if y < self.shape[0] {
                 for (out, v) in out.iter_mut().zip(values.row(y)) {
-                    *out = *v;
+                    *out = v.value();
                 }
             }
         });
@@ -366,8 +475,14 @@ impl System {
             .par_iter()
             .map(|term| {
                 let rows = values.rows().into_iter().zip(&term.y);
-                rows.map(|(row, y)| y * row.iter().zip(&term.x).map(|(v, x)| v * x).sum::<f64>())
-                    .sum()
+                rows.map(|(row, y)| {
+                    y * row
+                        .iter()
+                        .zip(&term.x)
+                        .map(|(v, x)| v.value() * x)
+                        .sum::<f64>()
+                })
+                .sum()
             })
             .collect();
         let side = self.unknowns.side;
@@ -383,11 +498,52 @@ impl System {
     }
 }
 
+/// Adds `sum_b taps[b] * line[x + taps.len() - 1 - b]` to each `out[x]`.
+fn add_convolved(out: &mut [f64], line: &[f64], taps: &[f64]) {
+    // Several at a time, to load and store `out` less often.
+    let (fours, rest) = taps.as_chunks::<4>();
+    let mut end = taps.len();
+    for taps in fours {
+        add_taps(out, &line[end - 4..], taps);
+        end -= 4;
+    }
+    for tap in rest {
+        add_taps(out, &line[end - 1..], &[*tap]);
+        end -= 1;
+    }
+}
+
+fn add_taps<const N: usize>(out: &mut [f64], line: &[f64], taps: &[f64; N]) {
+    let line = &line[..out.len() + N - 1];
+    for (x, out) in out.iter_mut().enumerate() {
+        let mut sum = 0.0;
+        for (b, tap) in taps.iter().enumerate() {
+            sum += tap * line[x + N - 1 - b];
+        }
+        *out += sum;
+    }
+}
+
+/// The normal equations of a weighted fit.
+pub(crate) struct WeightedNormal {
+    /// The lower triangle, column by column.
+    pub matrix: Vec<f64>,
+    pub right: Vec<f64>,
+    /// False when they are estimates from a sample of the pixels.
+    pub exact: bool,
+}
+
 /// The factors of a symmetric positive matrix, scaled to a unit diagonal.
 pub(crate) struct Factor {
     scale: Vec<f64>,
     factor: Kind,
+    /// Whether the matrix is far enough from singular that its own rounding
+    /// errors do not show in a solution.
+    pub steady: bool,
 }
+
+/// The least diagonal of the triangular factor for that.
+const STEADY: f64 = 1e-3;
 
 enum Kind {
     Cholesky(faer::linalg::solvers::Llt<f64>),
@@ -410,12 +566,20 @@ impl Factor {
                 }
             });
         let matrix = faer::MatRef::from_column_major_slice(&matrix, n, n);
+        let mut steady = false;
         // Rounding can leave a nearly singular matrix slightly indefinite.
         let factor = match matrix.llt(faer::Side::Lower) {
-            Ok(llt) => Kind::Cholesky(llt),
+            Ok(llt) => {
+                steady = (0..n).all(|i| llt.L()[(i, i)] > STEADY);
+                Kind::Cholesky(llt)
+            }
             Err(_) => Kind::Pivoted(matrix.lblt(faer::Side::Lower)),
         };
-        Ok(Factor { scale, factor })
+        Ok(Factor {
+            scale,
+            factor,
+            steady,
+        })
     }
 
     pub fn solve(&self, b: &[f64]) -> Vec<f64> {
@@ -484,10 +648,25 @@ pub(crate) fn conjugate_gradients(
     Ok((x, iterations))
 }
 
+/// The product of a symmetric matrix, given by its lower triangle, and a vector.
+pub(crate) fn symmetric_product(matrix: &[f64], x: &[f64]) -> Vec<f64> {
+    let mut out = vec![0.0; x.len()];
+    for (j, column) in matrix.chunks_exact(x.len()).enumerate() {
+        out[j] += column[j] * x[j];
+        for i in j + 1..x.len() {
+            out[i] += column[i] * x[j];
+            out[j] += column[i] * x[i];
+        }
+    }
+    out
+}
+
 fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(a, b)| a * b).sum()
 }
 
-pub(crate) fn multiply(a: ArrayView2<f64>, b: ArrayView2<f64>) -> Array2<f64> {
-    Zip::from(a).and(b).par_map_collect(|a, b| a * b)
+pub(crate) fn multiply<A: Pixel, B: Pixel>(a: ArrayView2<A>, b: ArrayView2<B>) -> Array2<f64> {
+    Zip::from(a)
+        .and(b)
+        .par_map_collect(|a, b| a.value() * b.value())
 }
