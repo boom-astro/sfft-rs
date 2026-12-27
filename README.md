@@ -9,8 +9,11 @@ A reference image is convolved with a kernel that varies over the field, so that
 - The fit and the subtraction on CPUs. Kernel, flux scale and background each vary as a polynomial or a B-spline; the flux scale can also be constant or follow the kernel.
 - Per-pixel weights. Masked and missing pixels stay out of the fit, instead of entering it as zeros.
 - A penalty on rough kernels, and the error of the flux scale for given noise.
+- Alignment through the sky coordinates of the two images (TAN, TAN-SIP and TPV headers, or any function that maps positions), with bilinear or Lanczos interpolation of the images and the PSFs.
+- Matching of the PSFs by convolving each image with the other's, and removal of the noise correlation that this leaves in the difference, with its variance and its PSF.
+- The flux of a point source and its error at every pixel.
 
-Still to come: aligning images, removing the noise correlation that the subtraction leaves, choosing the pixels to fit, and reading FITS files.
+The PSFs and the noise are taken to be the same over the whole image. Still to come: PSFs that vary over the image, choosing the pixels to fit, and reading FITS files.
 
 ## Use
 
@@ -21,7 +24,7 @@ let model = Model {
     half_width: 4,
     kernel: Basis::Polynomial { degree: 2 },
     scaling: Scaling::Constant,
-    background: Basis::Polynomial { degree: 2 },
+    background: Some(Basis::Polynomial { degree: 2 }),
     regularization: None,
 };
 // Images are [y, x] arrays on the same pixels, NaN where they have no value;
@@ -30,11 +33,24 @@ let d = difference(&model, reference.view(), science.view(), fit_pixels.view())?
 println!("flux scale {}", d.solution.scale_at([512.0, 512.0]));
 ```
 
-`examples/subtract.rs` does the same for images in `.npy` files.
+`subtract_pair` runs the whole chain on two images with their own pixels and PSFs:
+
+```rust
+use sfft::{Exposure, Interpolation, Mapping, Wcs, psf_flux, subtract_pair};
+
+let to_reference = Mapping::between(&science_wcs, &reference_wcs, science.image.dim());
+let d = subtract_pair(&model, &science, &reference, Some(&to_reference), Interpolation::Bilinear)?;
+let psf = d.psf(science.psf)?;
+let (flux, error) = psf_flux(d.image.view(), d.variance.view(), psf.view())?;
+```
+
+`science` and `reference` are `Exposure`s: an image with its variance, its PSF and the pixels its sources cover. Leave saturated stars and their wings out of those pixels, because they bias the flux scale.
+
+`examples/subtract.rs` and `examples/pair.rs` do the same for images in `.npy` and `.npz` files.
 
 ## Tests
 
-`cargo test` compares the fits with the answers of SFFT's own Python engine, stored in `tests/data`.
+`cargo test` compares every step with the answers of SFFT's own Python code, and the sky coordinates with astropy's, stored in `tests/data`. It also runs the whole chain on simulated images and checks a transient's flux and the noise against the truth.
 
 ## Citation and license
 

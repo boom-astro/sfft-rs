@@ -90,7 +90,7 @@ fn model(kernel: Basis, scaling: Scaling, background: Basis) -> Model {
         half_width: 2,
         kernel,
         scaling,
-        background,
+        background: Some(background),
         regularization: None,
     }
 }

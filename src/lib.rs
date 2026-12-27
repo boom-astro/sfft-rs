@@ -6,6 +6,9 @@
 //! background difference come from one linear least-squares fit whose terms are
 //! correlations, computed with FFTs.
 //!
+//! [`difference`] does this for two images on the same pixels. [`subtract_pair`]
+//! also aligns them, matches their PSFs and decorrelates the noise.
+//!
 //! ```
 //! use ndarray::Array2;
 //! use sfft::{Basis, Model, Scaling};
@@ -16,7 +19,7 @@
 //!     half_width: 1,
 //!     kernel: Basis::Polynomial { degree: 0 },
 //!     scaling: Scaling::Constant,
-//!     background: Basis::Polynomial { degree: 0 },
+//!     background: Some(Basis::Polynomial { degree: 0 }),
 //!     regularization: None,
 //! };
 //! let weights = Array2::ones(reference.dim());
@@ -29,16 +32,24 @@
 //! Arrays are `[y, x]`, and positions are `[y, x]` in pixels with the centre of
 //! the first pixel at 0.
 
+mod align;
 mod basis;
+mod decorrelate;
 mod error;
 mod fit;
 mod fourier;
 mod model;
+mod pair;
 mod subtract;
 mod system;
+mod wcs;
 
+pub use align::{Interpolation, Mapping};
 pub use basis::Basis;
+pub use decorrelate::{Decorrelation, NoisePart, compose, convolve, psf_flux};
 pub use error::Error;
 pub use fit::{Noise, Solution};
 pub use model::{Model, Regularization, Scaling};
+pub use pair::{Exposure, PairDifference, subtract_pair};
 pub use subtract::{Difference, difference, near};
+pub use wcs::Wcs;

@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use ndarray::Array2;
+use ndarray::{Array2, ArrayView2};
 use rayon::prelude::*;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 use rustfft::{Fft, FftPlanner, num_complex::Complex64};
@@ -113,6 +113,32 @@ impl Fft2 {
                 },
             );
         Array2::from_shape_vec((self.n0, self.n1), image).expect("the buffer has the grid's size")
+    }
+
+    /// The transform of an image that fits in the grid, zero beyond it.
+    pub fn image(&self, image: ArrayView2<f64>) -> Spectrum {
+        self.forward(|y, row| {
+            if y < image.nrows() {
+                row.iter_mut().zip(image.row(y)).for_each(|(r, v)| *r = *v);
+            }
+        })
+    }
+
+    /// The transform of a small kernel centred on the origin.
+    pub fn kernel(&self, kernel: ArrayView2<f64>) -> Spectrum {
+        let (h0, h1) = (kernel.nrows() / 2, kernel.ncols() / 2);
+        self.forward(|y, row| {
+            let k = (y + h0) % self.n0;
+            if k < kernel.nrows() {
+                for (j, v) in kernel.row(k).iter().enumerate() {
+                    row[(j + self.n1 - h1) % self.n1] = *v;
+                }
+            }
+        })
+    }
+
+    pub fn image_of(&self, spectrum: &Spectrum) -> Array2<f64> {
+        self.inverse(|c, out| out.copy_from_slice(&spectrum[c * self.n0..(c + 1) * self.n0]))
     }
 
     /// The correlation `sum_x a(x + lag) b(x)` for lags up to `m` along each

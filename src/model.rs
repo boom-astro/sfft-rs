@@ -37,7 +37,9 @@ pub struct Model {
     pub half_width: usize,
     pub kernel: Basis,
     pub scaling: Scaling,
-    pub background: Basis,
+    /// `None` when the images have no background left. A fit to sources alone
+    /// cannot tell a background from the wings of their PSFs.
+    pub background: Option<Basis>,
     pub regularization: Option<Regularization>,
 }
 
@@ -51,7 +53,9 @@ impl Model {
         }
         self.kernel.check(shape)?;
         self.scaling_basis().check(shape)?;
-        self.background.check(shape)?;
+        if let Some(background) = &self.background {
+            background.check(shape)?;
+        }
         let Some(r) = &self.regularization else {
             return Ok(());
         };
@@ -86,7 +90,7 @@ impl Model {
             side,
             kernel: self.kernel.n_terms(),
             scaling: self.scaling_basis().n_terms(),
-            background: self.background.n_terms(),
+            background: self.background.as_ref().map_or(0, Basis::n_terms),
         }
     }
 }

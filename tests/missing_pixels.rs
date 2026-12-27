@@ -80,7 +80,7 @@ fn missing_pixels_in_sources_leave_the_kernel_exact() {
             half_width: HALF_WIDTH,
             kernel: Basis::Polynomial { degree },
             scaling: Scaling::Constant,
-            background: Basis::Polynomial { degree: 1 },
+            background: Some(Basis::Polynomial { degree: 1 }),
             regularization: None,
         };
         let d = difference(&model, reference.view(), science.view(), fit_pixels.view()).unwrap();
@@ -114,7 +114,7 @@ fn an_empty_reference_or_mask_is_refused() {
         half_width: 1,
         kernel: Basis::Polynomial { degree: 0 },
         scaling: Scaling::Constant,
-        background: Basis::Polynomial { degree: 0 },
+        background: Some(Basis::Polynomial { degree: 0 }),
         regularization: None,
     };
     let image = Array2::from_shape_fn((32, 32), |(y, x)| ((y * 5 + x * 3) % 7) as f64);

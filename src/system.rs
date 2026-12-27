@@ -45,7 +45,10 @@ impl System {
             fft: Fft2::new(padded),
             planes,
             scaling,
-            background: model.background.terms(shape),
+            background: model
+                .background
+                .as_ref()
+                .map_or_else(Vec::new, |b| b.terms(shape)),
         }
     }
 

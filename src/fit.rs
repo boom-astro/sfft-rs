@@ -357,7 +357,10 @@ impl Solution {
 
     /// The background difference at a position.
     pub fn background_at(&self, position: [f64; 2]) -> f64 {
-        let terms = self.model.background.at(self.shape, position);
+        let Some(background) = &self.model.background else {
+            return 0.0;
+        };
+        let terms = background.at(self.shape, position);
         let first = self.unknowns.len() - terms.len();
         terms
             .iter()
@@ -403,7 +406,7 @@ mod tests {
                 half_width: 2,
                 kernel,
                 scaling: Scaling::Constant,
-                background: Basis::Polynomial { degree: 1 },
+                background: Some(Basis::Polynomial { degree: 1 }),
                 regularization: None,
             };
             let fit = |pixels| {

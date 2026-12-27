@@ -12,6 +12,8 @@ pub enum Error {
     Weights,
     #[error("{0}")]
     Model(String),
+    #[error("the sky coordinates: {0}")]
+    Wcs(String),
     #[error("the fitted pixels do not constrain the kernel, flux scale and background")]
     Singular,
     #[error(

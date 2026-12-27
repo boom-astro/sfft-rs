@@ -92,7 +92,7 @@ pub fn near(mask: ArrayView2<bool>, radius: usize) -> Array2<bool> {
 
 /// Gives missing pixels the mean of their neighbours, up to `depth` pixels from
 /// a good one, and zero beyond.
-fn fill(image: ArrayView2<f64>, depth: usize) -> Array2<f64> {
+pub(crate) fn fill(image: ArrayView2<f64>, depth: usize) -> Array2<f64> {
     let mut out = image.mapv(|v| if v.is_finite() { v } else { f64::NAN });
     let mut missing: Vec<(usize, usize)> = out
         .indexed_iter()

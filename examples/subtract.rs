@@ -24,9 +24,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             degree: kernel.parse()?,
         },
         scaling: Scaling::Constant,
-        background: Basis::Polynomial {
+        background: Some(Basis::Polynomial {
             degree: background.parse()?,
-        },
+        }),
         regularization: None,
     };
     let start = Instant::now();

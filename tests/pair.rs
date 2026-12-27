@@ -1,0 +1,170 @@
+//! The whole chain on simulated images whose truth is known.
+
+use ndarray::{Array2, s};
+use sfft::{
+    Basis, Exposure, Interpolation, Mapping, Model, Scaling, near, psf_flux, subtract_pair,
+};
+
+const SIZE: usize = 400;
+/// `[y, x]` in the science image, and flux.
+const TRANSIENT: ([f64; 2], f64) = ([211.3, 187.6], 400.0);
+
+/// Repeatable noise, by xorshift and Box and Muller's transform.
+struct Random(u64);
+
+impl Random {
+    fn uniform(&mut self) -> f64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    fn normal(&mut self) -> f64 {
+        let radius = (-2.0 * (1.0 - self.uniform()).ln()).sqrt();
+        radius * (std::f64::consts::TAU * self.uniform()).cos()
+    }
+}
+
+/// A Gaussian PSF of unit flux.
+fn star(offset: [f64; 2], sigma: f64) -> f64 {
+    let r2 = offset[0].powi(2) + offset[1].powi(2);
+    (-r2 / 2.0 / sigma.powi(2)).exp() / std::f64::consts::TAU / sigma.powi(2)
+}
+
+fn psf(offset: [f64; 2], sigma: f64) -> Array2<f64> {
+    Array2::from_shape_fn((25, 25), |(y, x)| {
+        star(
+            [y as f64 - 12.0 - offset[0], x as f64 - 12.0 - offset[1]],
+            sigma,
+        )
+    })
+}
+
+struct Image {
+    pixels: Array2<f64>,
+    variance: Array2<f64>,
+    sources: Array2<bool>,
+    psf: Array2<f64>,
+    sigma: f64,
+}
+
+impl Image {
+    fn new(stars: &[([f64; 2], f64)], width: f64, sigma: f64, random: &mut Random) -> Image {
+        let mut clean = Array2::<f64>::zeros((SIZE, SIZE));
+        for (at, flux) in stars {
+            let range = |c: f64| (c as usize).saturating_sub(12)..(c as usize + 14).min(SIZE);
+            for y in range(at[0].max(0.0)) {
+                for x in range(at[1].max(0.0)) {
+                    clean[[y, x]] += flux * star([y as f64 - at[0], x as f64 - at[1]], width);
+                }
+            }
+        }
+        let variance = clean.mapv(|v| sigma * sigma + 0.02 * v);
+        Image {
+            pixels: &clean + &variance.mapv(|v| v.sqrt() * random.normal()),
+            sources: near(clean.mapv(|v| v > 3.0 * sigma).view(), 2),
+            variance,
+            psf: psf([0.0, 0.0], width),
+            sigma,
+        }
+    }
+
+    fn exposure(&self) -> Exposure<'_> {
+        Exposure {
+            image: self.pixels.view(),
+            variance: self.variance.view(),
+            psf: self.psf.view(),
+            sky_sigma: self.sigma,
+            sources: self.sources.view(),
+        }
+    }
+}
+
+#[test]
+fn a_transient_keeps_its_flux_and_the_noise_is_as_predicted() {
+    let mut random = Random(88172645463325252);
+    let (sin, cos) = 0.4_f64.sin_cos();
+    let turn = |[y, x]: [f64; 2]| {
+        let (y, x) = (y - 200.0, x - 200.0);
+        [203.2 + cos * y + sin * x, 198.7 - sin * y + cos * x]
+    };
+    let mut stars: Vec<([f64; 2], f64)> = (0..250)
+        .map(|_| {
+            let at = [random.uniform(), random.uniform()].map(|u| u * SIZE as f64);
+            (at, 10f64.powf(2.0 + 1.5 * random.uniform()))
+        })
+        .collect();
+    let there: Vec<_> = stars.iter().map(|&(at, f)| (turn(at), f / 0.8)).collect();
+    let mut reference = Image::new(&there, 1.3, 1.0, &mut random);
+    stars.push(TRANSIENT);
+    let mut science = Image::new(&stars, 1.5, 1.4, &mut random);
+    let there = turn(TRANSIENT.0);
+    for (image, source) in [(&mut science, TRANSIENT.0), (&mut reference, there)] {
+        for _ in 0..1600 {
+            let at = [random.uniform(), random.uniform()].map(|u| (u * SIZE as f64) as usize);
+            if (0..2).any(|i| (at[i] as f64 - source[i]).abs() > 12.0) {
+                image.pixels[at] = f64::NAN;
+            }
+        }
+    }
+    // The transient's own pixels must not steer the fit.
+    science
+        .sources
+        .slice_mut(s![200..224, 176..200])
+        .fill(false);
+
+    let model = Model {
+        half_width: 2,
+        kernel: Basis::Polynomial { degree: 0 },
+        scaling: Scaling::Constant,
+        background: None,
+        regularization: None,
+    };
+    let map = Mapping::new((SIZE, SIZE), |p| Some(turn(p)));
+    let d = subtract_pair(
+        &model,
+        &science.exposure(),
+        &reference.exposure(),
+        Some(&map),
+        Interpolation::Bilinear,
+    )
+    .unwrap();
+    let scale = d.solution.scale_at([200.0, 200.0]);
+    assert!((scale - 0.8).abs() < 0.01, "flux scale {scale}");
+
+    let ([y, x], flux) = TRANSIENT;
+    let phase = [y - y.round(), x - x.round()];
+    let psf = d.psf(psf(phase, 1.5).view()).unwrap();
+    let (found, error) = psf_flux(d.image.view(), d.variance.view(), psf.view()).unwrap();
+    let at = [y.round() as usize, x.round() as usize];
+    let miss = (found[at] - flux) / error[at];
+    assert!(
+        miss.abs() < 3.0 && error[at] < 15.0,
+        "{miss} sigma, error {}",
+        error[at]
+    );
+
+    // Everywhere else the fluxes scatter around zero as their errors say.
+    let missing = near(d.image.mapv(|v| v.is_nan()).view(), 3);
+    let mut ratios: Vec<f64> = found
+        .indexed_iter()
+        .filter(|((y, x), _)| {
+            let far = y.abs_diff(at[0]).max(x.abs_diff(at[1])) > 12;
+            let inside = |v: &usize| (20..SIZE - 20).contains(v);
+            far && inside(y) && inside(x) && !missing[[*y, *x]]
+        })
+        .map(|(p, v)| v / error[p])
+        .collect();
+    assert!(ratios.len() > 20_000, "{} pixels", ratios.len());
+    ratios.sort_by(f64::total_cmp);
+    let quantile = |q: f64| ratios[(q * ratios.len() as f64) as usize];
+    let (middle, spread) = (quantile(0.5), (quantile(0.841) - quantile(0.159)) / 2.0);
+    println!(
+        "miss {miss:.2} middle {middle:.3} spread {spread:.3} extremes {:.1} {:.1}",
+        ratios[0],
+        ratios[ratios.len() - 1]
+    );
+    assert!(middle.abs() < 0.1, "middle {middle}");
+    assert!((spread - 1.0).abs() < 0.1, "spread {spread}");
+}
