@@ -1,4 +1,5 @@
-use ndarray::{Array2, ArrayView2, Zip};
+use ndarray::{Array2, ArrayView2, Zip, s};
+use rayon::prelude::*;
 
 use crate::{Error, Model, Solution};
 
@@ -94,34 +95,52 @@ pub fn near(mask: ArrayView2<bool>, radius: usize) -> Array2<bool> {
 /// a good one, and zero beyond.
 pub(crate) fn fill(image: ArrayView2<f64>, depth: usize) -> Array2<f64> {
     let mut out = image.mapv(|v| if v.is_finite() { v } else { f64::NAN });
-    let mut missing: Vec<(usize, usize)> = out
-        .indexed_iter()
-        .filter(|(_, v)| v.is_nan())
-        .map(|(p, _)| p)
-        .collect();
     let (ny, nx) = out.dim();
+    let around = |(y, x): (usize, usize)| {
+        let columns = x.saturating_sub(1)..(x + 2).min(nx);
+        (y.saturating_sub(1)..(y + 2).min(ny))
+            .flat_map(move |y| columns.clone().map(move |x| (y, x)))
+    };
+    // The missing pixels that touch one with a value.
+    let mut edge: Vec<(usize, usize)> = (0..ny)
+        .into_par_iter()
+        .flat_map_iter(|y| {
+            let rows = out.slice(s![y.saturating_sub(1)..(y + 2).min(ny), ..]);
+            let lit: Vec<bool> = rows
+                .columns()
+                .into_iter()
+                .map(|column| column.iter().any(|v| !v.is_nan()))
+                .collect();
+            let out = &out;
+            (0..nx).filter_map(move |x| {
+                let touches = || lit[x.saturating_sub(1)..(x + 2).min(nx)].contains(&true);
+                (out[(y, x)].is_nan() && touches()).then_some((y, x))
+            })
+        })
+        .collect();
     for _ in 0..depth {
-        let means: Vec<f64> = missing
+        let means: Vec<f64> = edge
             .iter()
-            .map(|&(y, x)| {
-                let rows = y.saturating_sub(1)..(y + 2).min(ny);
-                let neighbors =
-                    rows.flat_map(|y| (x.saturating_sub(1)..(x + 2).min(nx)).map(move |x| [y, x]));
-                let (sum, n) = neighbors
+            .map(|&p| {
+                let (sum, n) = around(p)
                     .map(|p| out[p])
                     .filter(|v| !v.is_nan())
                     .fold((0.0, 0), |(sum, n), v| (sum + v, n + 1));
                 sum / n as f64
             })
             .collect();
-        for (&p, mean) in missing.iter().zip(means) {
+        for (&p, mean) in edge.iter().zip(means) {
             out[p] = mean;
         }
-        missing.retain(|&p| out[p].is_nan());
+        edge = edge
+            .iter()
+            .flat_map(|&p| around(p))
+            .filter(|&p| out[p].is_nan())
+            .collect();
+        edge.sort_unstable();
+        edge.dedup();
     }
-    for p in missing {
-        out[p] = 0.0;
-    }
+    out.par_mapv_inplace(|v| if v.is_nan() { 0.0 } else { v });
     out
 }
 
