@@ -1,9 +1,11 @@
+use std::cell::LazyCell;
+
 use ndarray::{Array2, ArrayView2, Axis, Zip};
 use rayon::prelude::*;
 
 use crate::fourier::fast_size;
 use crate::model::{Penalty, Unknown};
-use crate::system::{Factor, System, conjugate_gradients, multiply};
+use crate::system::{Factor, System, conjugate_gradients, multiply, symmetric_product};
 use crate::{Error, Model};
 
 /// The noise of the science image, from which the flux scale gets its error.
@@ -74,14 +76,19 @@ impl Model {
         let system = System::new(self, shape, grid);
         let penalty = self.penalty(shape);
 
-        let matrix = system.weighted_normal(
+        let normal = system.weighted_normal(
             reference,
+            science,
             weights,
             pixels.unwrap_or_else(|| system.affordable_pixels()),
         );
-        let near = factor(matrix, total, penalty.as_ref(), &system)?;
-        let planes = system.planes(reference);
+        let matrix = normalized(normal.matrix, total, penalty.as_ref(), &system);
+        let near = Factor::new(matrix.clone(), system.unknowns.len())?;
+        let planes = LazyCell::new(|| system.planes(reference));
         let apply = |x: &[f64]| {
+            if normal.exact && near.steady {
+                return symmetric_product(&matrix, x);
+            }
             let model = system.evaluate(&planes, x);
             let mut out = system.project(&planes, multiply(model.view(), weights).view());
             out.iter_mut().for_each(|v| *v /= total);
@@ -94,7 +101,11 @@ impl Model {
             }
             out
         };
-        let mut b = system.project(&planes, multiply(science, weights).view());
+        let mut b = if normal.exact {
+            normal.right
+        } else {
+            system.project(&planes, multiply(science, weights).view())
+        };
         b.iter_mut().for_each(|v| *v /= total);
         let (unknowns, iterations) = conjugate_gradients(apply, &near, &b)?;
         let scale_covariance = noise
@@ -123,7 +134,8 @@ impl Model {
         let planes = system.planes(reference);
         let total = reference.len() as f64;
         let penalty = self.penalty(shape);
-        let factor = factor(system.normal(&planes), total, penalty.as_ref(), &system)?;
+        let matrix = normalized(system.normal(&planes), total, penalty.as_ref(), &system);
+        let factor = Factor::new(matrix, system.unknowns.len())?;
         let mut b = system.project(&planes, science);
         b.iter_mut().for_each(|v| *v /= total);
         let scale_covariance = noise
@@ -213,12 +225,14 @@ impl Model {
     }
 }
 
-fn factor(
+/// The matrix of the mean squared residual plus the penalty, from sums over the
+/// pixels.
+fn normalized(
     mut matrix: Vec<f64>,
     total: f64,
     penalty: Option<&Penalty>,
     system: &System,
-) -> Result<Factor, Error> {
+) -> Vec<f64> {
     let n = system.unknowns.len();
     matrix
         .par_chunks_mut(n)
@@ -228,7 +242,7 @@ fn factor(
                 *value = *value / total + penalty.map_or(0.0, |p| p.entry(i, j));
             }
         });
-    Factor::new(matrix, n)
+    matrix
 }
 
 /// `sum_x sum_d c(d) a(x) b(x + d)`, over separations `d` around the centre of

@@ -176,32 +176,37 @@ impl System {
         (OPERATIONS / (n * n)).max(PIXELS_PER_UNKNOWN * n)
     }
 
-    /// The same sums over the pixels of nonzero weight, each times its weight.
-    /// With more than `wanted` such pixels they are estimated from a sample,
-    /// drawn more often where the reference is bright.
+    /// The same sums over the pixels of nonzero weight, each times its weight,
+    /// and the sums of the products with the science image. With more than
+    /// `wanted` such pixels they are estimated from a sample, drawn more often
+    /// where the reference is bright.
     pub fn weighted_normal(
         &self,
         reference: ArrayView2<f64>,
+        science: ArrayView2<f64>,
         weights: ArrayView2<f64>,
         wanted: usize,
-    ) -> Vec<f64> {
+    ) -> WeightedNormal {
         const CHUNK: usize = 4096;
 
+        // The science image comes last, as one more image of the system.
         let n = self.unknowns.len();
-        let pixels = self.sample(reference, weights, wanted);
-        let mut matrix = vec![0.0; n * n];
-        let mut rows = vec![0.0; CHUNK.min(pixels.len()) * n];
+        let columns = n + 1;
+        let (pixels, exact) = self.sample(reference, weights, wanted);
+        let mut sums = vec![0.0; columns * columns];
+        let mut rows = vec![0.0; CHUNK.min(pixels.len()) * columns];
         for pixels in pixels.chunks(CHUNK) {
-            let rows = &mut rows[..pixels.len() * n];
-            rows.par_chunks_mut(n)
+            let rows = &mut rows[..pixels.len() * columns];
+            rows.par_chunks_mut(columns)
                 .zip(pixels)
                 .for_each(|(row, &(position, weight))| {
-                    self.row(reference, position, row);
+                    self.row(reference, position, &mut row[..n]);
+                    row[n] = science[position];
                     row.iter_mut().for_each(|v| *v *= weight.sqrt());
                 });
-            let rows = faer::MatRef::from_row_major_slice(rows, pixels.len(), n);
+            let rows = faer::MatRef::from_row_major_slice(rows, pixels.len(), columns);
             triangular::matmul(
-                faer::MatMut::from_column_major_slice_mut(&mut matrix, n, n),
+                faer::MatMut::from_column_major_slice_mut(&mut sums, columns, columns),
                 triangular::BlockStructure::TriangularLower,
                 faer::Accum::Add,
                 rows.transpose(),
@@ -212,7 +217,12 @@ impl System {
                 faer::get_global_parallelism(),
             );
         }
-        matrix
+        let columns = || sums.chunks_exact(columns).take(n);
+        WeightedNormal {
+            matrix: columns().flat_map(|c| &c[..n]).copied().collect(),
+            right: columns().map(|c| c[n]).collect(),
+            exact,
+        }
     }
 
     /// The value of each of the system's images at one pixel.
@@ -248,18 +258,18 @@ impl System {
     }
 
     /// About `wanted` of the pixels of nonzero weight, with their weights
-    /// raised to stand for the pixels left out.
+    /// raised to stand for the pixels left out; whether these are all of them.
     fn sample(
         &self,
         reference: ArrayView2<f64>,
         weights: ArrayView2<f64>,
         wanted: usize,
-    ) -> Vec<([usize; 2], f64)> {
+    ) -> (Vec<([usize; 2], f64)>, bool) {
         const TILES: usize = 8;
         let used = |((y, x), w): ((usize, usize), &f64)| (*w > 0.0).then_some(([y, x], *w));
         let pixels: Vec<_> = weights.indexed_iter().filter_map(used).collect();
         if pixels.len() <= wanted {
-            return pixels;
+            return (pixels, true);
         }
         // The light under the kernel, which decides how much a pixel tells:
         // over the image, and within its part of the image, where it may be
@@ -299,7 +309,7 @@ impl System {
                 drawn.push((position, w / chance));
             }
         }
-        drawn
+        (drawn, false)
     }
 
     /// The model for a vector of unknowns.
@@ -383,11 +393,26 @@ impl System {
     }
 }
 
+/// The normal equations of a weighted fit.
+pub(crate) struct WeightedNormal {
+    /// The lower triangle, column by column.
+    pub matrix: Vec<f64>,
+    pub right: Vec<f64>,
+    /// False when they are estimates from a sample of the pixels.
+    pub exact: bool,
+}
+
 /// The factors of a symmetric positive matrix, scaled to a unit diagonal.
 pub(crate) struct Factor {
     scale: Vec<f64>,
     factor: Kind,
+    /// Whether the matrix is far enough from singular that its own rounding
+    /// errors do not show in a solution.
+    pub steady: bool,
 }
+
+/// The least diagonal of the triangular factor for that.
+const STEADY: f64 = 1e-3;
 
 enum Kind {
     Cholesky(faer::linalg::solvers::Llt<f64>),
@@ -410,12 +435,20 @@ impl Factor {
                 }
             });
         let matrix = faer::MatRef::from_column_major_slice(&matrix, n, n);
+        let mut steady = false;
         // Rounding can leave a nearly singular matrix slightly indefinite.
         let factor = match matrix.llt(faer::Side::Lower) {
-            Ok(llt) => Kind::Cholesky(llt),
+            Ok(llt) => {
+                steady = (0..n).all(|i| llt.L()[(i, i)] > STEADY);
+                Kind::Cholesky(llt)
+            }
             Err(_) => Kind::Pivoted(matrix.lblt(faer::Side::Lower)),
         };
-        Ok(Factor { scale, factor })
+        Ok(Factor {
+            scale,
+            factor,
+            steady,
+        })
     }
 
     pub fn solve(&self, b: &[f64]) -> Vec<f64> {
@@ -482,6 +515,19 @@ pub(crate) fn conjugate_gradients(
         });
     }
     Ok((x, iterations))
+}
+
+/// The product of a symmetric matrix, given by its lower triangle, and a vector.
+pub(crate) fn symmetric_product(matrix: &[f64], x: &[f64]) -> Vec<f64> {
+    let mut out = vec![0.0; x.len()];
+    for (j, column) in matrix.chunks_exact(x.len()).enumerate() {
+        out[j] += column[j] * x[j];
+        for i in j + 1..x.len() {
+            out[i] += column[i] * x[j];
+            out[j] += column[i] * x[i];
+        }
+    }
+    out
 }
 
 fn dot(a: &[f64], b: &[f64]) -> f64 {
