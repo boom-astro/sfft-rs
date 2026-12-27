@@ -312,11 +312,11 @@ impl System {
         (drawn, false)
     }
 
-    /// The model for a vector of unknowns.
-    pub fn evaluate(&self, planes: &[Spectrum], x: &[f64]) -> Array2<f64> {
+    /// The kernel that multiplies each plane, for a vector of unknowns.
+    fn kernels(&self, x: &[f64]) -> Vec<Array2<f64>> {
         let side = self.unknowns.side;
         let center = self.unknowns.center();
-        let mut kernels = vec![Array2::<f64>::zeros((side, side)); planes.len()];
+        let mut kernels = vec![Array2::<f64>::zeros((side, side)); self.planes.len()];
         for (i, &value) in x.iter().enumerate() {
             match self.unknowns.get(i) {
                 Unknown::Pixel { term, pixel } => {
@@ -329,6 +329,100 @@ impl System {
                 Unknown::Background { .. } => break,
             }
         }
+        kernels
+    }
+
+    /// The distinct functions of x among the planes, and which of them each
+    /// plane has.
+    fn across(&self) -> (Vec<&[f64]>, Vec<usize>) {
+        let mut distinct: Vec<&[f64]> = Vec::new();
+        let index = self
+            .planes
+            .iter()
+            .map(|plane| {
+                let known = distinct.iter().position(|x| *x == plane.x);
+                known.unwrap_or_else(|| {
+                    distinct.push(&plane.x);
+                    distinct.len() - 1
+                })
+            })
+            .collect();
+        (distinct, index)
+    }
+
+    /// Whether summing over the kernel at every pixel takes less time than the
+    /// transforms.
+    pub fn is_small(&self) -> bool {
+        const PRODUCTS: usize = 600;
+        self.unknowns.side.pow(2) * self.across().0.len() <= PRODUCTS
+    }
+
+    /// [`evaluate`](Self::evaluate) by summing over the kernel at every pixel.
+    pub fn evaluate_directly(&self, reference: ArrayView2<f64>, x: &[f64]) -> Array2<f64> {
+        let kernels = self.kernels(x);
+        let (across, index) = self.across();
+        let side = self.unknowns.side;
+        let m = side / 2;
+        let [ny, nx] = self.shape;
+        let [n0, n1] = [self.fft.n0, self.fft.n1];
+        let mut image = Array2::zeros((ny, nx));
+        image
+            .outer_iter_mut()
+            .into_par_iter()
+            .enumerate()
+            .for_each_init(
+                || (vec![0.0; nx + 2 * m], vec![0.0; side]),
+                |(line, taps), (y, mut out)| {
+                    let out = out.as_slice_mut().expect("the image is stored row by row");
+                    for a in 0..side {
+                        let from = (y + n0 + m - a) % n0;
+                        if from >= ny {
+                            continue;
+                        }
+                        let row = reference.row(from);
+                        for (j, factor) in across.iter().enumerate() {
+                            taps.fill(0.0);
+                            for (plane, kernel) in self
+                                .planes
+                                .iter()
+                                .zip(&kernels)
+                                .zip(&index)
+                                .filter_map(|(pair, i)| (*i == j).then_some(pair))
+                            {
+                                for (tap, k) in taps.iter_mut().zip(kernel.row(a)) {
+                                    *tap += k * plane.y[from];
+                                }
+                            }
+                            for ((v, r), f) in line[m..].iter_mut().zip(row).zip(*factor) {
+                                *v = r * f;
+                            }
+                            // Beyond its edges the grid wraps around.
+                            for i in 0..m {
+                                let at = |x: usize| if x < nx { row[x] * factor[x] } else { 0.0 };
+                                line[i] = at((i + n1 - m) % n1);
+                                line[m + nx + i] = at((nx + i) % n1);
+                            }
+                            add_convolved(out, line, taps);
+                        }
+                    }
+                    self.add_background(y, x, out);
+                },
+            );
+        image
+    }
+
+    fn add_background(&self, y: usize, x: &[f64], out: &mut [f64]) {
+        let coefficients = &x[self.unknowns.len() - self.unknowns.background..];
+        for (term, c) in self.background.iter().zip(coefficients) {
+            for (out, x) in out.iter_mut().zip(&term.x) {
+                *out += c * term.y[y] * x;
+            }
+        }
+    }
+
+    /// The model for a vector of unknowns.
+    pub fn evaluate(&self, planes: &[Spectrum], x: &[f64]) -> Array2<f64> {
+        let kernels = self.kernels(x);
         let n0 = self.fft.n0;
         let image = self.fft.inverse(|c, out| {
             let mut column = vec![Complex64::default(); n0];
@@ -342,17 +436,12 @@ impl System {
             }
         });
         let mut image = image.slice_move(s![..self.shape[0], ..self.shape[1]]);
-        let coefficients = &x[self.unknowns.len() - self.unknowns.background..];
         image
             .outer_iter_mut()
             .into_par_iter()
             .enumerate()
             .for_each(|(y, mut row)| {
-                for (term, c) in self.background.iter().zip(coefficients) {
-                    for (out, x) in row.iter_mut().zip(&term.x) {
-                        *out += c * term.y[y] * x;
-                    }
-                }
+                self.add_background(y, x, row.as_slice_mut().expect("rows are contiguous"));
             });
         image
     }
@@ -390,6 +479,32 @@ impl System {
                 Unknown::Background { term } => background[term],
             })
             .collect()
+    }
+}
+
+/// Adds `sum_b taps[b] * line[x + taps.len() - 1 - b]` to each `out[x]`.
+fn add_convolved(out: &mut [f64], line: &[f64], taps: &[f64]) {
+    // Several at a time, to load and store `out` less often.
+    let (fours, rest) = taps.as_chunks::<4>();
+    let mut end = taps.len();
+    for taps in fours {
+        add_taps(out, &line[end - 4..], taps);
+        end -= 4;
+    }
+    for tap in rest {
+        add_taps(out, &line[end - 1..], &[*tap]);
+        end -= 1;
+    }
+}
+
+fn add_taps<const N: usize>(out: &mut [f64], line: &[f64], taps: &[f64; N]) {
+    let line = &line[..out.len() + N - 1];
+    for (x, out) in out.iter_mut().enumerate() {
+        let mut sum = 0.0;
+        for (b, tap) in taps.iter().enumerate() {
+            sum += tap * line[x + N - 1 - b];
+        }
+        *out += sum;
     }
 }
 

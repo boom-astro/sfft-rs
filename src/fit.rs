@@ -327,6 +327,9 @@ impl Solution {
         let expected = (self.shape[0], self.shape[1]);
         check_image("the reference image", reference, expected)?;
         let system = System::new(&self.model, self.shape, self.grid);
+        if system.is_small() {
+            return Ok(system.evaluate_directly(reference, &self.unknowns));
+        }
         let planes = system.planes(reference);
         Ok(system.evaluate(&planes, &self.unknowns))
     }
