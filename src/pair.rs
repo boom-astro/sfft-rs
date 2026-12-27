@@ -1,4 +1,5 @@
-use ndarray::{Array2, ArrayView2};
+use ndarray::parallel::prelude::*;
+use ndarray::{Array2, ArrayView2, Axis};
 
 use crate::align::{Interpolation, Mapping};
 use crate::decorrelate::{Decorrelation, NoisePart, compose, convolve_filled, keep_missing};
@@ -84,21 +85,49 @@ pub fn subtract_pair(
             reference.psf.to_owned(),
         ),
     };
-    let unit = |psf: ArrayView2<f64>| &psf / psf.sum();
+    let unit = |psf: ArrayView2<f64>| psf.as_standard_layout().into_owned() / psf.sum();
     let (science_psf, reference_psf) = (unit(science.psf), unit(psf.view()));
 
-    let (matched_science, assumed) = matched(science.image, reference_psf.view())?;
-    let (matched_reference, assumed_reference) = matched(image.view(), science_psf.view())?;
+    let half = |psf: &Array2<f64>| psf.nrows().max(psf.ncols()) / 2;
+    let filled_science = fill(science.image, half(&reference_psf));
+    let filled_reference = fill(image.view(), half(&science_psf));
+    let matched_science = convolve_filled(filled_science.view(), reference_psf.view())?;
+    let matched_reference = convolve_filled(filled_reference.view(), science_psf.view())?;
     let edge = science.psf.nrows().max(science.psf.ncols()) / 2;
-    let fit_pixels = Array2::from_shape_fn(shape, |p| {
-        let inside = |p: usize, n: usize| p >= edge && p + edge < n;
-        inside(p.0, shape.0)
-            && inside(p.1, shape.1)
-            && science.sources[p]
-            && sources[p] >= SOURCE_SHARE
-            && assumed[p] < science.sky_sigma
-            && assumed_reference[p] < reference.sky_sigma
-    });
+    let assumed = [
+        Assumed::new(science.image, &filled_science, &reference_psf),
+        Assumed::new(image.view(), &filled_reference, &science_psf),
+    ];
+    let mut fit_pixels = Array2::from_elem(shape, false);
+    fit_pixels
+        .axis_iter_mut(Axis(0))
+        .into_par_iter()
+        .enumerate()
+        .filter(|(y, _)| *y >= edge && y + edge < shape.0)
+        .for_each_init(
+            || [vec![0.0; shape.1], vec![0.0; shape.1]],
+            |[in_science, in_reference], (y, mut row)| {
+                // One past the last source pixel up to each column.
+                let mut reach = vec![0; shape.1];
+                let mut last = 0;
+                for x in edge..shape.1.saturating_sub(edge) {
+                    row[x] = science.sources[[y, x]] && sources[[y, x]] >= SOURCE_SHARE;
+                    last = if row[x] { x + 1 } else { last };
+                    reach[x] = last;
+                }
+                if last == 0 {
+                    return;
+                }
+                reach[shape.1.saturating_sub(edge)..].fill(last);
+                assumed[0].row(y, &reach, in_science);
+                assumed[1].row(y, &reach, in_reference);
+                for x in edge..last {
+                    row[x] &=
+                        in_science[x] < science.sky_sigma && in_reference[x] < reference.sky_sigma;
+                }
+            },
+        );
+    drop((assumed, filled_science, filled_reference));
     let mut d = difference(
         model,
         matched_reference.view(),
@@ -138,21 +167,53 @@ pub fn subtract_pair(
     })
 }
 
-/// An image convolved with the other's PSF, and how much of each pixel's light
-/// comes from values assumed for missing pixels.
-fn matched(
-    image: ArrayView2<f64>,
-    psf: ArrayView2<f64>,
-) -> Result<(Array2<f64>, Array2<f64>), Error> {
-    let filled = fill(image, psf.nrows().max(psf.ncols()) / 2);
-    let mut assumed = filled.mapv(f64::abs);
-    assumed.zip_mut_with(&image, |a, v| {
-        if v.is_finite() {
-            *a = 0.0;
+/// The light assumed for the missing pixels of an image, which a convolution
+/// then spreads.
+struct Assumed<'a> {
+    /// The place in its row and the size of each value, row by row.
+    values: Vec<Vec<(usize, f64)>>,
+    psf: &'a Array2<f64>,
+}
+
+impl<'a> Assumed<'a> {
+    fn new(image: ArrayView2<f64>, filled: &Array2<f64>, psf: &'a Array2<f64>) -> Self {
+        let rows = image.axis_iter(Axis(0)).into_par_iter();
+        let values = rows
+            .zip(filled.axis_iter(Axis(0)))
+            .map(|(row, filled)| {
+                let assumed = |(x, (v, f)): (usize, (&f64, &f64))| {
+                    (!v.is_finite() && *f != 0.0).then_some((x, f.abs()))
+                };
+                row.iter()
+                    .zip(filled)
+                    .enumerate()
+                    .filter_map(assumed)
+                    .collect()
+            })
+            .collect();
+        Assumed { values, psf }
+    }
+
+    /// How much of the light in row `y` of the convolved image is assumed, at
+    /// the pixels asked for: `reach[x]` is one past the last of them up to `x`.
+    fn row(&self, y: usize, reach: &[usize], out: &mut [f64]) {
+        out.fill(0.0);
+        let (above, left) = (self.psf.nrows() / 2, self.psf.ncols() / 2);
+        for (i, taps) in self.psf.rows().into_iter().enumerate() {
+            let Some(from) = (y + above).checked_sub(i) else {
+                break;
+            };
+            let taps = taps.to_slice().expect("the PSF is stored row by row");
+            for &(x, value) in self.values.get(from).into_iter().flatten() {
+                let first = x.saturating_sub(left);
+                if reach[(x + left).min(out.len() - 1)] <= first {
+                    continue;
+                }
+                let taps = &taps[first + left - x..];
+                for (out, tap) in out[first..].iter_mut().zip(taps) {
+                    *out += value * tap;
+                }
+            }
         }
-    });
-    Ok((
-        convolve_filled(filled.view(), psf)?,
-        convolve_filled(assumed.view(), psf)?,
-    ))
+    }
 }
