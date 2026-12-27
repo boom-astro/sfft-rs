@@ -15,6 +15,13 @@ const ZERO: Complex64 = Complex64::new(0.0, 0.0);
 /// Columns or rows moved together when switching between the two orders.
 const BLOCK: usize = 16;
 
+/// Buffers for the transforms of one thread.
+pub(crate) struct Work {
+    row: Vec<f64>,
+    rows: Vec<Complex64>,
+    scratch: Vec<Complex64>,
+}
+
 pub(crate) struct Fft2 {
     pub n0: usize,
     pub n1: usize,
@@ -113,6 +120,78 @@ impl Fft2 {
                 },
             );
         Array2::from_shape_vec((self.n0, self.n1), image).expect("the buffer has the grid's size")
+    }
+
+    pub fn work(&self) -> Work {
+        let scratch = [
+            self.column_forward.get_inplace_scratch_len(),
+            self.column_inverse.get_inplace_scratch_len(),
+            self.row_forward.get_scratch_len(),
+            self.row_inverse.get_scratch_len(),
+        ];
+        Work {
+            row: vec![0.0; self.n1],
+            rows: vec![ZERO; self.n_columns * BLOCK],
+            scratch: vec![ZERO; scratch.into_iter().max().unwrap_or(0)],
+        }
+    }
+
+    /// [`forward`](Self::forward) on one thread. `fill` writes all of a row, or
+    /// returns false for a row of zeros.
+    pub fn forward_rows(
+        &self,
+        spectrum: &mut Spectrum,
+        work: &mut Work,
+        fill: impl Fn(usize, &mut [f64]) -> bool,
+    ) {
+        let nc = self.n_columns;
+        spectrum.resize(self.n0 * nc, ZERO);
+        for first in (0..self.n0).step_by(BLOCK) {
+            let height = BLOCK.min(self.n0 - first);
+            for (y, out) in work.rows.chunks_exact_mut(nc).take(height).enumerate() {
+                if !fill(first + y, &mut work.row) {
+                    out.fill(ZERO);
+                    continue;
+                }
+                let scratch = &mut work.scratch[..self.row_forward.get_scratch_len()];
+                self.row_forward
+                    .process_with_scratch(&mut work.row, out, scratch)
+                    .expect("row buffers match the plan");
+            }
+            for (c, column) in spectrum.chunks_exact_mut(self.n0).enumerate() {
+                for (r, out) in column[first..first + height].iter_mut().enumerate() {
+                    *out = work.rows[r * nc + c];
+                }
+            }
+        }
+        self.column_forward
+            .process_with_scratch(spectrum, &mut work.scratch);
+    }
+
+    /// Undoes [`forward_rows`](Self::forward_rows) and hands over each row. The
+    /// spectrum is used up.
+    pub fn inverse_rows(
+        &self,
+        spectrum: &mut Spectrum,
+        work: &mut Work,
+        mut take: impl FnMut(usize, &[f64]),
+    ) {
+        let nc = self.n_columns;
+        self.column_inverse
+            .process_with_scratch(spectrum, &mut work.scratch);
+        for first in (0..self.n0).step_by(BLOCK) {
+            let height = BLOCK.min(self.n0 - first);
+            for (c, column) in spectrum.chunks_exact(self.n0).enumerate() {
+                for (r, value) in column[first..first + height].iter().enumerate() {
+                    work.rows[r * nc + c] = *value;
+                }
+            }
+            for (y, row) in work.rows.chunks_exact_mut(nc).take(height).enumerate() {
+                let scratch = &mut work.scratch[..self.row_inverse.get_scratch_len()];
+                self.inverse_row(row, &mut work.row, scratch);
+                take(first + y, &work.row);
+            }
+        }
     }
 
     /// The transform of an image that fits in the grid, zero beyond it.
@@ -228,6 +307,11 @@ pub(crate) fn fast_size(n: usize) -> usize {
             rest == 1
         })
         .expect("a power of two follows every size")
+}
+
+/// [`fast_size`], and even: transforms of rows of odd length take twice as long.
+pub(crate) fn even_fast_size(n: usize) -> usize {
+    2 * fast_size(n.div_ceil(2))
 }
 
 #[cfg(test)]

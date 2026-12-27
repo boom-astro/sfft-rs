@@ -34,6 +34,7 @@
 
 mod align;
 mod basis;
+mod blocks;
 mod decorrelate;
 mod error;
 mod fit;
