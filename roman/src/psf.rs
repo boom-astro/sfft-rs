@@ -360,7 +360,7 @@ impl System {
         let mut out = vec![0.0; v.len()];
         for (node, (out, row)) in out.iter_mut().zip(&self.matrix).enumerate() {
             let (y, x) = (node / NODES, node % NODES);
-            for (dy, row) in row.chunks_exact(7).enumerate() {
+            for (dy, row) in row.as_chunks::<7>().0.iter().enumerate() {
                 let Some(y) = (y + dy).checked_sub(3).filter(|&y| y < NODES) else {
                     continue;
                 };

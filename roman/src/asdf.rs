@@ -314,10 +314,11 @@ fn parse(text: &str) -> Result<Rc<Node>, Error> {
             Event::SequenceEnd | Event::MappingEnd => {
                 let (anchor, tag, is_map, items) = open.pop().expect("the parser pairs these");
                 let value = if is_map {
-                    let pairs = items.chunks_exact(2);
+                    let (pairs, _) = items.as_chunks();
                     Value::Map(
                         pairs
-                            .map(|kv| (kv[0].text().to_string(), kv[1].clone()))
+                            .iter()
+                            .map(|[key, value]| (key.text().to_string(), value.clone()))
                             .collect(),
                     )
                 } else {
