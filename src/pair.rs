@@ -2,8 +2,8 @@ use ndarray::parallel::prelude::*;
 use ndarray::{Array2, ArrayView2, Axis};
 
 use crate::align::{Interpolation, Mapping};
-use crate::decorrelate::{Decorrelation, NoisePart, compose, convolve_filled, keep_missing};
-use crate::subtract::{difference, fill};
+use crate::decorrelate::{Decorrelation, NoisePart, compose, convolve_filled};
+use crate::subtract::{difference_of_filled, fill_in_place, keep_missing};
 use crate::{Error, Model, Solution};
 
 /// The least part of a pixel that a reference source must cover for the fit to
@@ -68,7 +68,7 @@ pub fn subtract_pair(
 ) -> Result<PairDifference, Error> {
     let shape = science.image.dim();
     let center = [shape.0, shape.1].map(|n| (n as f64 - 1.0) / 2.0);
-    let (image, variance, sources) = match to_reference {
+    let (mut filled_reference, variance, sources) = match to_reference {
         Some(map) => map.resample_exposure(
             reference.image,
             reference.variance,
@@ -90,15 +90,18 @@ pub fn subtract_pair(
     let (science_psf, reference_psf) = (unit(science.psf), unit(psf.view()));
 
     let half = |psf: &Array2<f64>| psf.nrows().max(psf.ncols()) / 2;
-    let filled_science = fill(science.image, half(&reference_psf));
-    let filled_reference = fill(image.view(), half(&science_psf));
-    let matched_science = convolve_filled(filled_science.view(), reference_psf.view())?;
-    let matched_reference = convolve_filled(filled_reference.view(), science_psf.view())?;
-    let edge = science.psf.nrows().max(science.psf.ncols()) / 2;
+    let mut filled_science = science.image.to_owned();
+    let missing_science = fill_in_place(&mut filled_science, half(&reference_psf));
+    let missing_reference = fill_in_place(&mut filled_reference, half(&science_psf));
+    let edge = half(&science_psf);
     let assumed = [
-        Assumed::new(science.image, &filled_science, &reference_psf),
-        Assumed::new(image.view(), &filled_reference, &science_psf),
+        Assumed::new(&missing_science, &filled_science, &reference_psf),
+        Assumed::new(&missing_reference, &filled_reference, &science_psf),
     ];
+    let matched_science = convolve_filled(filled_science.view(), reference_psf.view())?;
+    drop(filled_science);
+    let matched_reference = convolve_filled(filled_reference.view(), science_psf.view())?;
+    drop(filled_reference);
     let mut fit_pixels = Array2::from_elem(shape, false);
     fit_pixels
         .axis_iter_mut(Axis(0))
@@ -128,15 +131,15 @@ pub fn subtract_pair(
                 }
             },
         );
-    drop((assumed, filled_science, filled_reference));
-    let mut d = difference(
+    drop((assumed, sources));
+    let mut d = difference_of_filled(
         model,
-        matched_reference.view(),
+        matched_reference.into(),
         matched_science.view(),
-        fit_pixels.view(),
+        fit_pixels,
     )?;
-    keep_missing(&mut d.image, science.image);
-    keep_missing(&mut d.image, image.view());
+    keep_missing(&mut d.image, &missing_science);
+    keep_missing(&mut d.image, &missing_reference);
 
     let kernel = d.solution.kernel_at(center);
     let reference_kernel = compose(science_psf.view(), kernel.view());
@@ -153,14 +156,13 @@ pub fn subtract_pair(
             },
         ],
     )?;
+    let image = decorrelation.decorrelated(d.image.into())?;
+    let mut filtered_science = decorrelation.decorrelated(matched_science.into())?;
+    keep_missing(&mut filtered_science, &missing_science);
     Ok(PairDifference {
-        image: decorrelation.image(d.image.view())?,
-        variance: decorrelation.variance(&[science.variance, variance.view()])?,
-        science: {
-            let mut filtered = decorrelation.image(matched_science.view())?;
-            keep_missing(&mut filtered, science.image);
-            filtered
-        },
+        image,
+        variance: decorrelation.variance_of(vec![science.variance.into(), variance.into()])?,
+        science: filtered_science,
         solution: d.solution,
         fitted: d.fitted,
         reference_psf,
@@ -177,13 +179,13 @@ struct Assumed<'a> {
 }
 
 impl<'a> Assumed<'a> {
-    fn new(image: ArrayView2<f64>, filled: &Array2<f64>, psf: &'a Array2<f64>) -> Self {
-        let rows = image.axis_iter(Axis(0)).into_par_iter();
+    fn new(missing: &Array2<bool>, filled: &Array2<f64>, psf: &'a Array2<f64>) -> Self {
+        let rows = missing.axis_iter(Axis(0)).into_par_iter();
         let values = rows
             .zip(filled.axis_iter(Axis(0)))
             .map(|(row, filled)| {
-                let assumed = |(x, (v, f)): (usize, (&f64, &f64))| {
-                    (!v.is_finite() && *f != 0.0).then_some((x, f.abs()))
+                let assumed = |(x, (missing, f)): (usize, (&bool, &f64))| {
+                    (*missing && *f != 0.0).then_some((x, f.abs()))
                 };
                 row.iter()
                     .zip(filled)

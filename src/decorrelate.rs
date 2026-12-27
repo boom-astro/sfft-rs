@@ -1,10 +1,10 @@
-use ndarray::{Array2, ArrayView2, Zip, s};
+use ndarray::{Array2, ArrayView2, CowArray, Ix2, Zip, s};
 use rayon::prelude::*;
 
 use crate::Error;
 use crate::blocks::Blocks;
 use crate::fourier::{Fft2, Spectrum};
-use crate::subtract::fill;
+use crate::subtract::{fill, fill_in_place, keep_missing};
 
 /// The grid on which the reach of the decorrelating filter is found.
 const PROBE: usize = 256;
@@ -84,10 +84,17 @@ impl Decorrelation {
 
     /// The image with its noise decorrelated. Missing pixels stay missing.
     pub fn image(&self, image: ArrayView2<f64>) -> Result<Array2<f64>, Error> {
+        self.decorrelated(image.into())
+    }
+
+    /// [`image`](Self::image), which uses the memory of an image that it owns.
+    pub(crate) fn decorrelated(&self, image: CowArray<f64, Ix2>) -> Result<Array2<f64>, Error> {
         check_shape("the image to decorrelate", image.dim(), self.shape)?;
-        let filled = fill(image, FILL_DEPTH);
-        let mut out = self.blocks.convolve(&[(filled.view(), &self.filter[..])]);
-        keep_missing(&mut out, image);
+        let (image, missing) = filled(image);
+        let mut out = self.blocks.convolve(&[(image.view(), &self.filter[..])]);
+        if let Some(missing) = missing {
+            keep_missing(&mut out, &missing);
+        }
         Ok(out)
     }
 
@@ -112,6 +119,11 @@ impl Decorrelation {
     /// The variance of the decorrelated image, from the variance of each part
     /// before its convolution, in the order the parts were given.
     pub fn variance(&self, parts: &[ArrayView2<f64>]) -> Result<Array2<f64>, Error> {
+        self.variance_of(parts.iter().map(|v| (*v).into()).collect())
+    }
+
+    /// [`variance`](Self::variance), which uses the memory of images it owns.
+    pub(crate) fn variance_of(&self, parts: Vec<CowArray<f64, Ix2>>) -> Result<Array2<f64>, Error> {
         if parts.len() != self.kernels.len() {
             return Err(Error::Model(format!(
                 "{} variance images for {} parts",
@@ -119,7 +131,7 @@ impl Decorrelation {
                 self.kernels.len()
             )));
         }
-        for variance in parts {
+        for variance in &parts {
             check_shape("a variance image", variance.dim(), self.shape)?;
         }
         let fft = &self.blocks.fft;
@@ -131,18 +143,28 @@ impl Decorrelation {
                 fft.image(kernel.mapv(|v| v * v).view())
             })
             .collect();
-        let filled: Vec<Array2<f64>> = parts.iter().map(|v| fill(*v, FILL_DEPTH)).collect();
-        let pairs: Vec<_> = filled
+        let (parts, missing): (Vec<_>, Vec<_>) = parts.into_iter().map(filled).unzip();
+        let pairs: Vec<_> = parts
             .iter()
             .zip(&squared)
             .map(|(v, k)| (v.view(), &k[..]))
             .collect();
         let mut out = self.blocks.convolve(&pairs);
-        for variance in parts {
-            keep_missing(&mut out, *variance);
+        for missing in missing.iter().flatten() {
+            keep_missing(&mut out, missing);
         }
         Ok(out)
     }
+}
+
+/// An image with values in its missing pixels, and which those are.
+fn filled(image: CowArray<f64, Ix2>) -> (CowArray<f64, Ix2>, Option<Array2<bool>>) {
+    if image.iter().all(|v| v.is_finite()) {
+        return (image, None);
+    }
+    let mut image = image.into_owned();
+    let missing = fill_in_place(&mut image, FILL_DEPTH);
+    (image.into(), Some(missing))
 }
 
 fn kernels(parts: &[NoisePart]) -> Result<Vec<Array2<f64>>, Error> {
@@ -203,12 +225,17 @@ fn reach(filter: &Array2<f64>) -> usize {
 /// An image convolved with a small kernel, such as another image's PSF. The
 /// image counts as zero beyond its edges, and missing pixels stay missing.
 pub fn convolve(image: ArrayView2<f64>, kernel: ArrayView2<f64>) -> Result<Array2<f64>, Error> {
-    let mut out = convolve_filled(image, kernel)?;
-    keep_missing(&mut out, image);
+    let half = kernel.nrows().max(kernel.ncols()) / 2;
+    let mut out = convolve_filled(fill(image, half).view(), kernel)?;
+    Zip::from(&mut out).and(image).par_for_each(|out, v| {
+        if !v.is_finite() {
+            *out = f64::NAN;
+        }
+    });
     Ok(out)
 }
 
-/// [`convolve`], with a value in the missing pixels too.
+/// [`convolve`] for an image without missing pixels.
 pub(crate) fn convolve_filled(
     image: ArrayView2<f64>,
     kernel: ArrayView2<f64>,
@@ -218,16 +245,7 @@ pub(crate) fn convolve_filled(
     check_kernel(kernel, [ny, nx])?;
     let blocks = Blocks::new([ny, nx], half);
     let spectrum = blocks.fft.kernel(kernel);
-    Ok(blocks.convolve(&[(fill(image, half).view(), &spectrum[..])]))
-}
-
-/// Marks as missing the pixels of `out` that `image` misses.
-pub(crate) fn keep_missing(out: &mut Array2<f64>, image: ArrayView2<f64>) {
-    Zip::from(out).and(image).for_each(|out, v| {
-        if !v.is_finite() {
-            *out = f64::NAN;
-        }
-    });
+    Ok(blocks.convolve(&[(image, &spectrum[..])]))
 }
 
 /// The kernel that does the work of two in turn, large enough to hold it all.

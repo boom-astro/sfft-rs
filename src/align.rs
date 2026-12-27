@@ -1,5 +1,5 @@
 use ndarray::parallel::prelude::*;
-use ndarray::{Array2, ArrayView2, ArrayViewMut1, Axis};
+use ndarray::{Array2, ArrayView2, ArrayViewMut1, Axis, CowArray, Ix2};
 
 use crate::Wcs;
 use crate::subtract::fill;
@@ -228,7 +228,7 @@ enum Sampler<'a> {
     Bilinear(ArrayView2<'a, f64>),
     Lanczos3 {
         image: ArrayView2<'a, f64>,
-        filled: Array2<f64>,
+        filled: CowArray<'a, f64, Ix2>,
     },
 }
 
