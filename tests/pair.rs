@@ -168,3 +168,61 @@ fn a_transient_keeps_its_flux_and_the_noise_is_as_predicted() {
     assert!(middle.abs() < 0.1, "middle {middle}");
     assert!((spread - 1.0).abs() < 0.1, "spread {spread}");
 }
+
+#[test]
+fn broad_stars_and_missing_pixels_leave_the_noise_as_predicted_up_to_the_border() {
+    let mut random = Random(2463534242);
+    let stars: Vec<([f64; 2], f64)> = (0..150)
+        .map(|_| {
+            let at = [random.uniform(), random.uniform()].map(|u| u * SIZE as f64);
+            (at, 10f64.powf(2.5 + 1.5 * random.uniform()))
+        })
+        .collect();
+    // A sky level that is not quite zero shows where light is cut off.
+    let mut reference = Image::new(&stars, 1.9, 1.0, &mut random);
+    let mut science = Image::new(&stars, 2.2, 1.4, &mut random);
+    reference.pixels += 1.5;
+    science.pixels += 1.5;
+    reference.pixels.slice_mut(s![.., ..30]).fill(f64::NAN);
+    science
+        .pixels
+        .slice_mut(s![150..153, 60..340])
+        .fill(f64::NAN);
+
+    let model = Model {
+        half_width: 1,
+        kernel: Basis::Polynomial { degree: 0 },
+        scaling: Scaling::Constant,
+        background: Some(Basis::Polynomial { degree: 0 }),
+        regularization: None,
+    };
+    let d = subtract_pair(
+        &model,
+        &science.exposure(),
+        &reference.exposure(),
+        None,
+        Interpolation::Bilinear,
+    )
+    .unwrap();
+
+    let border = 2 * 12 + model.half_width;
+    assert!(d.image[[border - 1, 200]].is_nan() && d.image[[border, 200]].is_finite());
+    let bright = near((&science.sources | &reference.sources).view(), 4);
+    let gone = near(d.image.mapv(|v| v.is_nan()).view(), 12);
+    let spread = |wanted: &dyn Fn(usize, usize) -> bool| {
+        let mut values: Vec<f64> = d
+            .image
+            .indexed_iter()
+            .filter(|((y, x), v)| v.is_finite() && !bright[[*y, *x]] && wanted(*y, *x))
+            .map(|(p, v)| (v / d.variance[p].sqrt()).abs())
+            .collect();
+        assert!(values.len() > 1000, "{} pixels", values.len());
+        values.sort_by(f64::total_cmp);
+        1.4826 * values[values.len() / 2]
+    };
+    let far = spread(&|y, x| !gone[[y, x]]);
+    let close = spread(&|y, x| gone[[y, x]]);
+    println!("spread {far:.3}, near missing pixels {close:.3}");
+    assert!((far - 1.0).abs() < 0.05, "spread {far}");
+    assert!((close - 1.0).abs() < 0.15, "near missing pixels {close}");
+}
