@@ -10,11 +10,11 @@ use crate::{Error, Pixel};
 const PROBE: usize = 256;
 /// A filter that reaches farther than this many pixels is applied to the whole
 /// image at once.
-const MAX_REACH: usize = 96;
+pub(crate) const MAX_REACH: usize = 96;
 /// What the filter may leave out beyond its reach, relative to its centre.
 const NEGLIGIBLE: f64 = 1e-10;
 /// Missing pixels this close to a good one get a value before the filter.
-const FILL_DEPTH: usize = 8;
+pub(crate) const FILL_DEPTH: usize = 8;
 /// The weakest a frequency may be, relative to the noise, before the filter
 /// stops raising it.
 const FLOOR: f64 = 1e-5;

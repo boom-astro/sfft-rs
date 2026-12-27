@@ -52,7 +52,7 @@ pub use decorrelate::{Decorrelation, NoisePart, compose, convolve, psf_flux};
 pub use error::Error;
 pub use fit::{Noise, Solution};
 pub use model::{Model, Regularization, Scaling};
-pub use pair::{Exposure, PairDifference, subtract_pair};
+pub use pair::{Exposure, MatchedPair, PairDifference, match_pair, subtract_pair};
 pub use pixel::Pixel;
 pub use subtract::{Difference, difference, near};
 pub use wcs::Wcs;

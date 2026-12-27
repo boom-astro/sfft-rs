@@ -1,8 +1,12 @@
+use std::ops::Range;
+
 use ndarray::parallel::prelude::*;
-use ndarray::{Array2, ArrayView2, Axis};
+use ndarray::{Array2, ArrayView2, Axis, CowArray, Ix2, s};
 
 use crate::align::{Interpolation, Mapping};
-use crate::decorrelate::{Decorrelation, NoisePart, compose, convolve_filled};
+use crate::decorrelate::{
+    Decorrelation, FILL_DEPTH, MAX_REACH, NoisePart, compose, convolve_filled,
+};
 use crate::subtract::{difference_of_filled, fill_in_place, keep_missing};
 use crate::{Error, Model, Pixel, Solution};
 
@@ -66,6 +70,18 @@ pub fn subtract_pair<P: Pixel>(
     to_reference: Option<&Mapping>,
     interpolation: Interpolation,
 ) -> Result<PairDifference<P>, Error> {
+    match_pair(model, science, reference, to_reference, interpolation)?.decorrelate()
+}
+
+/// The steps of [`subtract_pair`] up to the fit and the subtraction. The noise
+/// can then be decorrelated in a part of the image alone.
+pub fn match_pair<'a, P: Pixel>(
+    model: &Model,
+    science: &Exposure<'a, P>,
+    reference: &Exposure<P>,
+    to_reference: Option<&Mapping>,
+    interpolation: Interpolation,
+) -> Result<MatchedPair<'a, P>, Error> {
     let shape = science.image.dim();
     let center = [shape.0, shape.1].map(|n| (n as f64 - 1.0) / 2.0);
     let (mut filled_reference, variance, sources) = match to_reference {
@@ -143,31 +159,93 @@ pub fn subtract_pair<P: Pixel>(
 
     let kernel = d.solution.kernel_at(center);
     let reference_kernel = compose(science_psf.view(), kernel.view());
-    let decorrelation = Decorrelation::new(
-        shape,
-        &[
-            NoisePart {
-                sigma: science.sky_sigma,
-                kernel: Some(reference_psf.view()),
-            },
-            NoisePart {
-                sigma: reference.sky_sigma,
-                kernel: Some(reference_kernel.view()),
-            },
-        ],
-    )?;
-    let image = decorrelation.decorrelated(d.image.into())?;
-    let mut filtered_science = decorrelation.decorrelated(matched_science.into())?;
-    keep_missing(&mut filtered_science, &missing_science);
-    Ok(PairDifference {
-        image,
-        variance: decorrelation.variance_of(vec![science.variance.into(), variance.into()])?,
-        science: filtered_science,
+    Ok(MatchedPair {
+        image: d.image,
+        variances: [science.variance.into(), variance.into()],
+        science: matched_science,
+        missing_science,
         solution: d.solution,
         fitted: d.fitted,
-        reference_psf,
-        decorrelation,
+        noise: [
+            (science.sky_sigma, reference_psf),
+            (reference.sky_sigma, reference_kernel),
+        ],
     })
+}
+
+/// A pair whose reference is subtracted, before the decorrelation.
+pub struct MatchedPair<'a, P: Pixel> {
+    pub solution: Solution,
+    /// The number of pixels that entered the fit.
+    pub fitted: usize,
+    image: Array2<P>,
+    /// Of the science image and of the aligned reference.
+    variances: [CowArray<'a, P, Ix2>; 2],
+    science: Array2<P>,
+    missing_science: Array2<bool>,
+    /// The noise of each image and the kernel it was convolved with.
+    noise: [(f64, Array2<f64>); 2],
+}
+
+impl<P: Pixel> MatchedPair<'_, P> {
+    fn decorrelation(&self, shape: (usize, usize)) -> Result<Decorrelation, Error> {
+        let parts = self.noise.each_ref().map(|(sigma, kernel)| NoisePart {
+            sigma: *sigma,
+            kernel: Some(kernel.view()),
+        });
+        Decorrelation::new(shape, &parts)
+    }
+
+    pub fn decorrelate(self) -> Result<PairDifference<P>, Error> {
+        let decorrelation = self.decorrelation(self.image.dim())?;
+        let image = decorrelation.decorrelated(self.image.into())?;
+        let mut science = decorrelation.decorrelated(self.science.into())?;
+        keep_missing(&mut science, &self.missing_science);
+        let [(_, reference_psf), _] = self.noise;
+        Ok(PairDifference {
+            image,
+            variance: decorrelation.variance_of(self.variances.into())?,
+            science,
+            solution: self.solution,
+            fitted: self.fitted,
+            reference_psf,
+            decorrelation,
+        })
+    }
+
+    /// The part of [`decorrelate`](Self::decorrelate)'s images on the given rows
+    /// and columns.
+    pub fn decorrelate_part(
+        &self,
+        rows: Range<usize>,
+        columns: Range<usize>,
+    ) -> Result<PairDifference<P>, Error> {
+        let (ny, nx) = self.image.dim();
+        let margin = MAX_REACH + FILL_DEPTH;
+        let wide = |r: &Range<usize>, n| r.start.saturating_sub(margin)..(r.end + margin).min(n);
+        let around = s![wide(&rows, ny), wide(&columns, nx)];
+        let part = s![
+            rows.start - wide(&rows, ny).start..rows.end - wide(&rows, ny).start,
+            columns.start - wide(&columns, nx).start..columns.end - wide(&columns, nx).start
+        ];
+        let image = self.image.slice(around);
+        let decorrelation = self.decorrelation(image.dim())?;
+        let cut = |image: Array2<P>| image.slice(part).to_owned();
+        let image = cut(decorrelation.image(image)?);
+        let variances = self.variances.each_ref().map(|v| v.slice(around));
+        let mut science = cut(decorrelation.image(self.science.slice(around))?);
+        let missing = self.missing_science.slice(s![rows, columns]).to_owned();
+        keep_missing(&mut science, &missing);
+        Ok(PairDifference {
+            image,
+            variance: cut(decorrelation.variance(&variances)?),
+            science,
+            solution: self.solution.clone(),
+            fitted: self.fitted,
+            reference_psf: self.noise[0].1.clone(),
+            decorrelation,
+        })
+    }
 }
 
 /// The light assumed for the missing pixels of an image, which a convolution
