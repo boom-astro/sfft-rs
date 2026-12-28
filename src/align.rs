@@ -4,12 +4,16 @@ use ndarray::parallel::prelude::*;
 use ndarray::{Array2, ArrayView2, ArrayViewMut1, Axis, CowArray, Ix2};
 
 use crate::subtract::fill;
+use crate::wide::with_avx2;
 use crate::{Pixel, Wcs};
 
 /// Pixels between the positions that are projected exactly.
 const STEP: usize = 16;
 /// A share of the light too small for its pixel to matter.
 const NEGLIGIBLE: f64 = 1e-6;
+/// Positions whose weights are found together.
+const BLOCK: usize = 64;
+const HALF_SQRT_3: f64 = 0.866_025_403_784_438_6;
 
 /// How a value between pixels is found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -26,30 +30,59 @@ impl Interpolation {
     fn weights(self, t: f64) -> ([f64; 6], usize, usize) {
         match self {
             Interpolation::Bilinear => ([1.0 - t, t, 0.0, 0.0, 0.0, 0.0], 2, 0),
-            Interpolation::Lanczos3 => {
-                // The nearest pixel's distance is the one whose sine must be exact.
-                let nearest = t.round();
-                let near = t - nearest;
-                let mut weights = [0.0; 6];
-                if near.abs() < f64::EPSILON {
-                    weights[2 + nearest as usize] = 1.0;
-                    return (weights, 6, 2);
-                }
-                // Up to a shared factor, the others' are thirds of a turn away.
-                let (sin, cos) = (near * FRAC_PI_3).sin_cos();
-                let (half, side) = (-0.5 * sin, 0.75f64.sqrt() * cos);
-                let sines = [sin, half - side, half + side];
-                for (i, weight) in weights.iter_mut().enumerate() {
-                    let pixels = 2 + nearest as usize + 3 - i;
-                    let d = near + pixels as f64 - 3.0;
-                    *weight = sines[pixels % 3] / (d * d);
-                }
-                let sum: f64 = weights.iter().sum();
-                weights.iter_mut().for_each(|w| *w /= sum);
-                (weights, 6, 2)
-            }
+            Interpolation::Lanczos3 => (lanczos(&[t]).map(|[weight]| weight), 6, 2),
         }
     }
+}
+
+/// The weights of the six pixels around each position `t` past the third.
+#[inline(always)]
+fn lanczos<const N: usize>(t: &[f64; N]) -> [[f64; N]; 6] {
+    let mut weights = [[0.0; N]; 6];
+    for (p, t) in t.iter().enumerate() {
+        // The nearest pixel's distance is the one whose sine must be exact.
+        let nearest = if *t < 0.5 { 0.0 } else { 1.0 };
+        let near = t - nearest;
+        let near = if near.abs() < f64::EPSILON {
+            f64::EPSILON
+        } else {
+            near
+        };
+        // Up to a shared factor, the others' are thirds of a turn away.
+        let (sin, cos) = sin_cos(near * FRAC_PI_3);
+        let (half, side) = (-0.5 * sin, HALF_SQRT_3 * cos);
+        let sines = if nearest == 0.0 {
+            [half + side, half - side, sin]
+        } else {
+            [sin, half + side, half - side]
+        };
+        let mut sum = 0.0;
+        for i in 0..6 {
+            let d = near + (nearest + 2.0 - i as f64);
+            weights[i][p] = sines[i % 3] / (d * d);
+            sum += weights[i][p];
+        }
+        for weight in &mut weights {
+            weight[p] /= sum;
+        }
+    }
+    weights
+}
+
+/// The sine and cosine of an angle up to a twelfth of a turn, from their series:
+/// unlike the library's, several can be found at once.
+#[inline(always)]
+fn sin_cos(angle: f64) -> (f64, f64) {
+    let square = angle * angle;
+    let series = |first: f64| {
+        let mut sum = 1.0;
+        for i in (0..7).rev() {
+            let n = first + 2.0 * i as f64;
+            sum = 1.0 - square * (1.0 / (n * (n + 1.0))) * sum;
+        }
+        sum
+    };
+    (angle * series(2.0), series(1.0))
 }
 
 /// Where the pixels of one image fall on another.
@@ -125,8 +158,8 @@ impl Mapping {
     ) -> Array2<P> {
         let mut out = Array2::from_elem(self.shape, P::from_value(0.0));
         let sampler = Sampler::new(image, interpolation);
-        self.rows(out.axis_iter_mut(Axis(0)).into_par_iter(), |out, at| {
-            sampler.row(at, out);
+        self.rows(out.axis_iter_mut(Axis(0)).into_par_iter(), |out, places| {
+            sampler.row(places, out);
         });
         out
     }
@@ -155,24 +188,21 @@ impl Mapping {
         );
         self.rows(
             rows.into_par_iter(),
-            |(out, out_variance, mut out_sources), at| {
-                image.row(at, out);
-                variance.row(at, out_variance);
-                for (out, &at) in out_sources.iter_mut().zip(at) {
-                    let light = bilinear(&sources, at, |s| f64::from(u8::from(s)));
-                    *out = light >= share;
-                }
+            |(out, out_variance, mut out_sources), places| {
+                image.row(places, out);
+                variance.row(places, out_variance);
+                find_sources(sources, share, places, contiguous(&mut out_sources));
             },
         );
         (out, out_variance, out_sources)
     }
 
-    /// Calls `each` with every row and the positions of its pixels in the other
+    /// Calls `each` with every row and the places of its pixels in the other
     /// image.
     fn rows<R: Send>(
         &self,
         rows: impl IndexedParallelIterator<Item = R>,
-        each: impl Fn(R, &[[f64; 2]]) + Sync,
+        each: impl Fn(R, &[Place]) + Sync,
     ) {
         let columns: Vec<_> = (0..self.shape.1)
             .map(|x| cubic(x as f64, self.lattice.ncols()))
@@ -181,20 +211,17 @@ impl Mapping {
             || {
                 (
                     vec![[0.0; 2]; self.lattice.ncols()],
-                    vec![[0.0; 2]; columns.len()],
+                    vec![Place::default(); columns.len()],
                 )
             },
-            |(line, positions), (y, row)| {
+            |(line, places), (y, row)| {
                 let (first, wy) = cubic(y as f64, self.lattice.nrows());
                 for (j, node) in line.iter_mut().enumerate() {
                     let at = |i: usize, k: usize| self.lattice[[first + i, j]][k];
                     *node = std::array::from_fn(|k| (0..4).map(|i| wy[i] * at(i, k)).sum());
                 }
-                for (position, (first, wx)) in positions.iter_mut().zip(&columns) {
-                    let nodes = &line[*first..first + 4];
-                    *position = std::array::from_fn(|k| (0..4).map(|j| wx[j] * nodes[j][k]).sum());
-                }
-                each(row, positions);
+                find_places(line, &columns, places);
+                each(row, places);
             },
         );
     }
@@ -254,62 +281,184 @@ impl<'a, P: Pixel> Sampler<'a, P> {
         }
     }
 
-    fn row(&self, positions: &[[f64; 2]], mut out: ArrayViewMut1<P>) {
-        for (out, &at) in out.iter_mut().zip(positions) {
-            *out = P::from_value(match self {
-                Sampler::Bilinear(image) => bilinear(image, at, P::value),
-                Sampler::Lanczos3 { image, filled } => {
-                    if bilinear(image, at, P::value).is_nan() {
-                        f64::NAN
-                    } else {
-                        interpolate(filled, at, Interpolation::Lanczos3, Outside::Edge)
-                    }
-                }
-            });
+    fn row(&self, places: &[Place], mut out: ArrayViewMut1<P>) {
+        let out = contiguous(&mut out);
+        match self {
+            Sampler::Bilinear(image) => bilinear_row(*image, places, out),
+            Sampler::Lanczos3 { image, filled } => {
+                lanczos_row(*image, filled.view(), places, out);
+            }
         }
     }
 }
 
-/// The value at a position between four pixels; NaN if one that matters is
-/// missing or outside.
-fn bilinear<T: Copy>(image: &ArrayView2<T>, [y, x]: [f64; 2], value: impl Fn(T) -> f64) -> f64 {
-    let (top, left) = (y.floor(), x.floor());
-    let (ty, tx) = (y - top, x - left);
-    let weights = [
-        (1.0 - ty) * (1.0 - tx),
-        (1.0 - ty) * tx,
-        ty * (1.0 - tx),
-        ty * tx,
-    ];
-    let (ny, nx) = image.dim();
-    if top >= 0.0 && left >= 0.0 && y < ny as f64 - 1.0 && x < nx as f64 - 1.0 {
-        let (y, x) = (top as usize, left as usize);
-        let sum = weights[0] * value(image[[y, x]])
-            + weights[1] * value(image[[y, x + 1]])
-            + weights[2] * value(image[[y + 1, x]])
-            + weights[3] * value(image[[y + 1, x + 1]]);
-        if sum.is_finite() {
-            return sum;
+fn contiguous<'a, T>(row: &'a mut ArrayViewMut1<T>) -> &'a mut [T] {
+    row.as_slice_mut().expect("images are stored row by row")
+}
+
+with_avx2! {
+/// The place of each pixel of a row, given the lattice nodes along it and the
+/// weights of the four around each pixel.
+fn find_places(line: &[[f64; 2]], columns: &[(usize, [f64; 4])], out: &mut [Place]) {
+    for (out, (first, weights)) in out.iter_mut().zip(columns) {
+        let mut position = [0.0; 2];
+        for (node, w) in line[*first..first + 4].iter().zip(weights) {
+            position[0] += w * node[0];
+            position[1] += w * node[1];
+        }
+        *out = Place::new(position);
+    }
+}
+
+fn find_sources(sources: ArrayView2<bool>, share: f64, places: &[Place], out: &mut [bool]) {
+    for (out, place) in out.iter_mut().zip(places) {
+        *out = place.bilinear(&sources, |s| f64::from(u8::from(s))) >= share;
+    }
+}
+
+fn bilinear_row[P: Pixel](image: ArrayView2<P>, places: &[Place], out: &mut [P]) {
+    for (out, place) in out.iter_mut().zip(places) {
+        *out = P::from_value(place.bilinear(&image, P::value));
+    }
+}
+
+/// NaN where [`bilinear_row`] is; `filled` has values in the missing pixels.
+fn lanczos_row[P: Pixel](
+    image: ArrayView2<P>,
+    filled: ArrayView2<P>,
+    places: &[Place],
+    out: &mut [P],
+) {
+    for (out, places) in out.chunks_mut(BLOCK).zip(places.chunks(BLOCK)) {
+        let mut past = [[0.0; BLOCK]; 2];
+        for (p, place) in places.iter().enumerate() {
+            past[0][p] = place.past[0];
+            past[1][p] = place.past[1];
+        }
+        let weights = [lanczos(&past[0]), lanczos(&past[1])];
+        for (p, (out, place)) in out.iter_mut().zip(places).enumerate() {
+            *out = P::from_value(if place.bilinear(&image, P::value).is_nan() {
+                f64::NAN
+            } else {
+                place.lanczos(&filled, &weights, p)
+            });
         }
     }
-    let (mut sum, mut total) = (0.0, 0.0);
-    for (k, weight) in weights.into_iter().enumerate() {
-        let (y, x) = (top + (k / 2) as f64, left + (k % 2) as f64);
-        let inside = y >= 0.0 && x >= 0.0;
-        let pixel = inside
-            .then(|| image.get([y as usize, x as usize]))
-            .flatten();
-        match pixel.map(|v| value(*v)).filter(|v| v.is_finite()) {
-            Some(v) => {
-                sum += weight * v;
-                total += weight;
+}
+}
+
+/// A position in an image: the pixel at or before it along each axis, and how
+/// far past that one it is.
+#[derive(Clone, Copy, Default)]
+struct Place {
+    corner: [f64; 2],
+    past: [f64; 2],
+}
+
+impl Place {
+    #[inline(always)]
+    fn new([y, x]: [f64; 2]) -> Place {
+        let corner = [y.floor(), x.floor()];
+        Place {
+            corner,
+            past: [y - corner[0], x - corner[1]],
+        }
+    }
+
+    /// The first of `n` pixels along each axis, `before` of them before the
+    /// corner, if the image has them all.
+    #[inline(always)]
+    fn first(&self, (ny, nx): (usize, usize), n: usize, before: usize) -> Option<[usize; 2]> {
+        let (y, x) = (
+            self.corner[0] - before as f64,
+            self.corner[1] - before as f64,
+        );
+        let inside = y >= 0.0 && x >= 0.0 && y + n as f64 <= ny as f64 && x + n as f64 <= nx as f64;
+        inside.then_some([y as usize, x as usize])
+    }
+
+    /// The value between four pixels; NaN if one that matters is missing or
+    /// outside.
+    #[inline(always)]
+    fn bilinear<T: Copy>(&self, image: &ArrayView2<T>, value: impl Fn(T) -> f64) -> f64 {
+        let [ty, tx] = self.past;
+        let weights = [
+            (1.0 - ty) * (1.0 - tx),
+            (1.0 - ty) * tx,
+            ty * (1.0 - tx),
+            ty * tx,
+        ];
+        if let Some([y, x]) = self.first(image.dim(), 2, 0) {
+            let sum = weights[0] * value(image[[y, x]])
+                + weights[1] * value(image[[y, x + 1]])
+                + weights[2] * value(image[[y + 1, x]])
+                + weights[3] * value(image[[y + 1, x + 1]]);
+            if sum.is_finite() {
+                return sum;
             }
-            None if weight <= NEGLIGIBLE => {}
-            // Also where the position is not a number.
-            None => return f64::NAN,
         }
+        self.bilinear_of_some(image, weights, value)
     }
-    sum / total
+
+    #[cold]
+    fn bilinear_of_some<T: Copy>(
+        &self,
+        image: &ArrayView2<T>,
+        weights: [f64; 4],
+        value: impl Fn(T) -> f64,
+    ) -> f64 {
+        let [top, left] = self.corner;
+        let (mut sum, mut total) = (0.0, 0.0);
+        for (k, weight) in weights.into_iter().enumerate() {
+            let (y, x) = (top + (k / 2) as f64, left + (k % 2) as f64);
+            let inside = y >= 0.0 && x >= 0.0;
+            let pixel = inside
+                .then(|| image.get([y as usize, x as usize]))
+                .flatten();
+            match pixel.map(|v| value(*v)).filter(|v| v.is_finite()) {
+                Some(v) => {
+                    sum += weight * v;
+                    total += weight;
+                }
+                None if weight <= NEGLIGIBLE => {}
+                // Also where the position is not a number.
+                None => return f64::NAN,
+            }
+        }
+        sum / total
+    }
+
+    /// The value between 36 pixels, given the weights along each axis of this
+    /// position and others.
+    #[inline(always)]
+    fn lanczos<P: Pixel>(
+        &self,
+        image: &ArrayView2<P>,
+        weights: &[[[f64; BLOCK]; 6]; 2],
+        p: usize,
+    ) -> f64 {
+        let (Some([y, x]), Some(pixels)) = (self.first(image.dim(), 6, 2), image.as_slice()) else {
+            return self.lanczos_at_edge(image);
+        };
+        let mut columns = [0.0; 6];
+        for (i, wy) in weights[0].iter().enumerate() {
+            let row = &pixels[(y + i) * image.ncols() + x..][..6];
+            for (column, v) in columns.iter_mut().zip(row) {
+                *column += wy[p] * v.value();
+            }
+        }
+        let mut sum = 0.0;
+        for (column, wx) in columns.iter().zip(&weights[1]) {
+            sum += column * wx[p];
+        }
+        sum
+    }
+
+    #[cold]
+    fn lanczos_at_edge<P: Pixel>(&self, image: &ArrayView2<P>) -> f64 {
+        let position = [self.corner[0] + self.past[0], self.corner[1] + self.past[1]];
+        interpolate(image, position, Interpolation::Lanczos3, Outside::Edge)
+    }
 }
 
 /// What lies beyond an image's edge.

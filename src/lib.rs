@@ -51,6 +51,7 @@ mod stack;
 mod subtract;
 mod system;
 mod wcs;
+mod wide;
 
 pub use align::{Interpolation, Mapping};
 pub use basis::Basis;

@@ -8,6 +8,7 @@ use crate::model::{Penalty, Unknown};
 #[cfg(feature = "cuda")]
 use crate::system::WeightedNormal;
 use crate::system::{Factor, System, conjugate_gradients, multiply, symmetric_product};
+use crate::wide::with_avx2;
 use crate::{Error, Model, Pixel};
 
 /// The noise of the science image, from which the flux scale gets its error.
@@ -313,10 +314,17 @@ fn check_image<P: Pixel>(
     expected: (usize, usize),
 ) -> Result<(), Error> {
     check_shape(what, image, expected)?;
-    if image.iter().any(|v| !v.value().is_finite()) {
+    if !is_finite(image) {
         return Err(Error::NotFinite(what));
     }
     Ok(())
+}
+
+with_avx2! {
+fn is_finite[P: Pixel](image: ArrayView2<P>) -> bool {
+    // To the end, because stopping early takes looking at one pixel at a time.
+    image.iter().fold(true, |finite, v| finite & v.value().is_finite())
+}
 }
 
 impl Solution {
