@@ -1,0 +1,40 @@
+1006	COM	WFI photometric and astrometric performance
+1007	COM	WFI Bandpass Uniformity
+1008	COM	WFI Photometric Stability
+1018	COM	Crowded Field Time Series
+1020	COM	Backgrounds
+1043	COM	Ice Characterization (Imaging)
+1049	COM	RAPID Implementation
+1053	COM	High-Extinction Guiding Opportunity Activity
+1054	COM	Early GBTDS observations
+1055	COM	Time Series of a Second Crowded Field
+1062	COM	Early Demonstration of HLTDS observation strategy and performance
+1064	CAL	WFI dark current calibration
+1065	CAL	WFI photometric and astrometric performance
+1066	CAL	WFI flat field and linearity calibration
+1067	CAL	WFI Photometric Stability
+1068	CAL	WFI Photometry Spatial Uniformity
+1069	CAL	Flux Calibration
+1070	CAL	CAL Bandpass Variation Characterization
+1071	CAL	Roman WFI Sub-pixel Response Calibration
+1072	CAL	Roman WFI Cross Calibration Program
+1073	CAL	Ice Characterization (Imaging)
+1074	CAL	Ice decontamination and rebaseline
+1075	CAL	Count-rate dependent nonlinearity (Direct)
+1076	CAL	Lamp-On/Lamp-Off (LOLO) Calibration
+1077	CAL	Dispersion Solution - Grism
+1078	CAL	Dispersion Solution - Prism
+1079	CAL	Edge/Trace mapping, Spectral PSF, and Relative flux - Grism
+1080	CAL	Edge/Trace mapping, Spectral PSF, and Relative flux - Prism
+1081	CAL	Absolute flux and spectrophotometric stability - Grism
+1082	CAL	Absolute flux and spectrophotometric stability - Prism
+1083	COM	Ecliptic Plane Moving Object Study
+1400	CCS	Roman High-Latitude Wide-Area Survey
+1410	CCS	Roman High Latitude Time Domain Survey
+1420	CCS	Galactic Bulge Time Domain Survey
+1430	GAS	Roman Galactic Plane Survey
+2000	GAS	The First Complete Census of Stars in Key Globular Clusters
+2001	GAS	Roman eXtreme Deep Field (RXDF): transformative science at Roman's limit
+2002	GAS	A Legacy Survey of Andromeda and Triangulum with Roman
+2003	GAS	GRACE: The Grism Reionization And Cosmic Evolution Survey
+2004	GAS	The Roman-Kepler Legacy Survey

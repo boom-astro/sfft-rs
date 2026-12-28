@@ -7,15 +7,16 @@ use serde::{Deserialize, Serialize};
 use sfft::Stack;
 
 use crate::fakes::{Fake, add_fakes};
+use crate::neighbors::Neighbors;
 use crate::pack::{Cutouts, Header, Pack};
 use crate::subtract::{Subtracted, Subtraction};
-use crate::{Beside, Error, Model, Name, Plate, Shape, find};
+use crate::{Beside, Candidate, Error, Model, Name, Plate, Shape, find};
 
 /// References that are read at the same time.
 const AT_ONCE: usize = 8;
 /// Half the side of a cutout.
 const CUTOUT: isize = 31;
-/// Candidates with a smaller score get no cutouts.
+/// Candidates with a smaller score get no cutouts and no neighbors.
 const UNLIKELY: f64 = 0.02;
 
 /// One new image with the earlier ones to compare it with, best first.
@@ -158,6 +159,17 @@ pub fn examine(
     for candidate in &mut candidates {
         candidate.score = model.map(|model| model.score(&candidate.features));
     }
+    let plate = Plate::new(&science.wcs, science.shape)?;
+    let mut likely: Vec<&mut Candidate> = candidates
+        .iter_mut()
+        .filter(|c| c.score.is_some_and(|score| score >= UNLIKELY))
+        .collect();
+    if !likely.is_empty() {
+        let neighbors = Neighbors::new(subtracted.reference.view(), &shape, &science.stars);
+        likely
+            .par_iter_mut()
+            .for_each(|c| c.near = Some(neighbors.around(c.at, &plate)));
+    }
     let cutouts = candidates
         .par_iter()
         .map(|c| {
@@ -174,7 +186,7 @@ pub fn examine(
         detector: Name::parse(name).map_or(0, |name| name.detector),
         mjd: science.mjd,
         exposure_time: None,
-        plate: Plate::new(&science.wcs, science.shape)?,
+        plate,
         depth: 0.0,
         noise: science.noise,
         references: Vec::new(),

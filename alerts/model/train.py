@@ -4,8 +4,9 @@
 
 JOBS holds the jobs of images with sources added to them, and PACKS what
 `sfft-alerts measure` made of them. Sources that were added are real, and all else is
-false, but counts little if another exposure of the visit has it too. With --test, detectors are left out of the
-training and the shares found in them are printed. Needs numpy and xgboost.
+false, but counts little if another exposure of the visit has it too. With --test,
+detectors are left out of the training and the shares found in them are printed. Needs
+numpy and xgboost.
 """
 
 import argparse
@@ -37,7 +38,7 @@ MOST = 4000
 SEEN = 0.1
 # In units of the depth of an image.
 FLUXES = ((5, 10), (10, 30), (30, math.inf))
-PLACES = ("anywhere", "on light", "on centres")
+PLACES = ("anywhere", "on light", "on centers")
 
 
 def run(*arguments):
@@ -88,10 +89,16 @@ class Measured:
 
     def look(self, other):
         """Notes which candidates another exposure has too."""
-        distance = self.distance(other.sky)
-        k = distance.argmin(axis=1)
-        ratio = other.flux[k] / self.flux
-        self.seen |= (distance.min(axis=1) < 1) & (ratio > 0.6) & (ratio < 1.6)
+        order = other.sky[:, 1].argsort()
+        first, last = np.searchsorted(other.sky[order, 1], self.sky[:, 1] + [[-PIXEL], [PIXEL]])
+        shrink = math.cos(math.radians(self.sky[0, 1]))
+        near, ratio = np.full(len(self.flux), np.inf), np.zeros(len(self.flux))
+        for step in range((last - first).max()):
+            k = order[np.minimum(first + step, len(order) - 1)]
+            away = np.hypot(*((other.sky[k] - self.sky) * [shrink, 1]).T) / PIXEL
+            closer = (first + step < last) & (away < near)
+            near[closer], ratio[closer] = away[closer], (other.flux[k] / self.flux)[closer]
+        self.seen |= (near < 1) & (ratio > 0.6) & (ratio < 1.6)
 
 
 def table(images):
