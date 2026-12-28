@@ -16,7 +16,8 @@ A reference image is convolved with a kernel that varies over the field, so that
 - The flux of a point source and its error at every pixel.
 - Stacks of differences, each weighted by its depth, without the cosmic rays and asteroids of single images. The error counts the noise of the reference, which all layers share.
 - The transients in a difference or a stack, each with a measure of how much of its light does not fit the PSF, which tells stars from cosmic rays, satellite trails and badly subtracted sources.
-- A check of the whole difference: the share of their light that bright sources leave in it.
+- A look at each transient in the two images before the subtraction, which finds those made by cosmic rays and by holes. The convolutions give both the shape of a star.
+- A check of the difference, whole or part by part: the share of their light that bright sources leave in it.
 
 The PSFs and the noise are taken to be the same over the whole image. Still to come: PSFs that vary over the image, and reading FITS files.
 
@@ -62,17 +63,21 @@ let (flux, error) = psf_flux(d.image.view(), d.variance.view(), psf.view())?;
 A `Stack` adds up differences, and finds the transients in one or several:
 
 ```rust
-use sfft::{Layer, Stack, residual};
+use sfft::{Layer, Stack, check_transients, residual, residuals};
 
 let layer = Layer { image: d.image.view(), variance: d.variance.view(), psf: psf.view(), scale: 1.0, from_stack: None, shared: d.reference_share(psf.view())? };
 let layers = [layer]; // the other nights
 let stack = Stack::new(d.image.dim(), &layers, Some(4.0))?;
 let transients = stack.find_transients(&layers, 5.0)?;
-let stars = transients.iter().filter(|t| t.is_like_a_star());
-let left = residual(d.image.view(), d.variance.view(), science.image, science.sources)?;
+let doubts = check_transients(&transients, &science, &reference, Some(&map))?;
+let stars = transients.iter().zip(&doubts).filter(|(t, doubts)| t.is_like_a_star() && !doubts.any());
+let left = residual(d.image.view(), d.variance.view(), d.science.view(), science.sources)?;
+let parts = residuals(d.image.view(), d.variance.view(), d.science.view(), science.sources, 4)?;
 ```
 
-`left` is below 0.1 in good subtractions of images from the ground, and about 0.2 or more when they are three pixels apart.
+`left` is below 0.1 in good subtractions of images from the ground, and about 0.2 or more when they are three pixels apart. `parts` has the same for each of 4 by 4 parts of the image: when a quarter of a ZTF or DECam reference is moved by three pixels, `left` stays below 0.14, and the highest of `parts` is above 0.7.
+
+`check_transients` marks a peak as a hole when the image that the source is missing from is negative there, and as a cosmic ray when one hit the image with the source. In a difference of two DECam images they mark 45 of 63 negative peaks that look like stars, and in five of ZTF 94 of 108; of 2236 simulated transients, 8 were marked as holes, and only those on top of a cosmic ray as one.
 
 The reference must not hold the transient's own light. For type Ia supernovae in ZTF, images from 30 days or more before the peak, or more than 400 days after it, are safe.
 

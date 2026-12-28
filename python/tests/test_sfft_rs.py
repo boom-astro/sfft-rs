@@ -171,6 +171,39 @@ def test_a_failed_subtraction_leaves_the_light_of_bright_sources(pair):
     assert sfft_rs.subtract(science, reference, device="cpu").residual(nothing) is None
 
 
+def test_the_residual_of_a_part_needs_bright_sources(pair):
+    science, reference = pair
+    d = sfft_rs.subtract(science, reference, device="cpu")
+    whole = d.residuals(science.sources, parts=1)
+    assert whole.shape == (1, 1) and whole[0, 0] == d.residual(science.sources)
+    parts = d.residuals(science.sources)
+    assert parts.shape == (4, 4) and np.isnan(parts).any() and not (parts > 0.1).any()
+    with pytest.raises(sfft_rs.InputError):
+        d.residuals(science.sources, parts=0)
+
+
+def test_peaks_from_cosmic_rays_and_holes_are_doubted(pair):
+    science, reference = pair
+    hit, holed = (sfft_rs.Exposure(**{**vars(e), "image": e.image.copy()}) for e in pair)
+    hit.image[230, 90] += 200
+    offsets = np.arange(25) - 12
+    # The reference is shifted by (2.6, -1.3) pixels.
+    holed.image[53 - 12 : 53 + 13, 279 - 12 : 279 + 13] -= np.float32(400) * star(
+        offsets[:, None], offsets[None, :], 1.2
+    )
+    d = sfft_rs.subtract(hit, holed, device="cpu")
+    found = sfft_rs.find_transients(d, science.psf)
+    doubts = sfft_rs.check_transients(found, hit, holed)
+    at = lambda y, x: doubts[np.hypot(found["y"] - y, found["x"] - x) < 2][0]
+    assert not any(at(*TRANSIENT[:2]))
+    assert at(230, 90)["cosmic_ray"] and not at(230, 90)["hole"]
+    hole = found[doubts["hole"]]
+    assert len(hole) == 1 and hole["flux"] > 0
+    mask = sfft_rs.find_cosmic_rays(hit.image, hit.variance, hit.psf)
+    assert mask[230, 90] and mask.sum() < 5
+    assert len(sfft_rs.check_transients(found[:0], hit, holed)) == 0
+
+
 def test_a_stack_goes_deeper_than_its_layers(pair):
     _, reference = pair
     layers = []

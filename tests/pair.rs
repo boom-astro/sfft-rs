@@ -2,7 +2,8 @@
 
 use ndarray::{Array2, s};
 use sfft::{
-    Basis, Changes, Exposure, Interpolation, Mapping, Model, Scaling, match_pair, near, psf_flux,
+    Basis, Changes, Exposure, Interpolation, Layer, Mapping, Model, Scaling, Stack,
+    check_transients, find_cosmic_rays, match_pair, near, psf_flux, residual, residuals,
     subtract_pair,
 };
 
@@ -429,4 +430,171 @@ fn gaps_and_changed_stars_leave_the_flux_scale_right() {
     assert!(fit(&changed, None).0 > 0.02);
     let (error, share) = fit(&changed, changes);
     assert!(error.abs() < 0.004 && share > 0.02 && share < 0.2);
+}
+
+fn random_stars(count: usize, random: &mut Random) -> Vec<([f64; 2], f64)> {
+    let mut star = || {
+        let at = [random.uniform(), random.uniform()].map(|u| u * SIZE as f64);
+        (at, 10f64.powf(2.5 + 2.0 * random.uniform()))
+    };
+    (0..count).map(|_| star()).collect()
+}
+
+const SMALL_KERNEL: Model = Model {
+    half_width: 1,
+    kernel: Basis::Polynomial { degree: 0 },
+    scaling: Scaling::Constant,
+    background: None,
+    regularization: None,
+};
+
+#[test]
+fn a_failure_in_one_part_shows_in_its_residual() {
+    let mut random = Random(1234567);
+    let stars = random_stars(500, &mut random);
+    let quarter = |at: [f64; 2]| at[0] < 200.0 && at[1] < 200.0;
+    let moved = stars.iter().map(|&([y, x], flux)| {
+        let step = if quarter([y, x]) { 3.0 } else { 0.0 };
+        ([y, x + step], flux)
+    });
+    let moved: Vec<_> = moved.collect();
+    let reference = Image::new(&moved, 1.3, 1.0, &mut random);
+    let mut science = Image::new(&stars, 1.5, 1.4, &mut random);
+    // The last part has no sources.
+    science.sources.slice_mut(s![300.., 300..]).fill(false);
+    let (a, b) = (science.exposure(), reference.exposure());
+    // A kernel that varies follows the part that failed, away from the others.
+    let model = Model {
+        kernel: Basis::Polynomial { degree: 2 },
+        ..SMALL_KERNEL
+    };
+    let changes = Changes::default();
+    let d = subtract_pair(
+        &model,
+        &a,
+        &b,
+        None,
+        Interpolation::Bilinear,
+        Some(&changes),
+    )
+    .unwrap();
+    let views = (d.image.view(), d.variance.view(), d.science.view());
+    let whole = residual(views.0, views.1, views.2, a.sources).unwrap();
+    let parts = residuals(views.0, views.1, views.2, a.sources, 4).unwrap();
+    println!("{whole:?} {parts:.3}");
+    assert!(whole.unwrap() < 0.2);
+    for ((y, x), part) in parts.indexed_iter() {
+        if (y, x) == (3, 3) {
+            assert!(part.is_nan());
+        } else if y < 2 && x < 2 {
+            assert!(*part > 0.5, "{y} {x}: {part}");
+        } else {
+            assert!(*part < 0.15, "{y} {x}: {part}");
+        }
+    }
+}
+
+#[test]
+fn cosmic_rays_are_told_from_stars() {
+    let mut random = Random(42);
+    let stars = random_stars(400, &mut random);
+    let mut image = Image::new(&stars, 1.3, 1.0, &mut random);
+    let find = |image: &Image| {
+        find_cosmic_rays(image.pixels.view(), image.variance.view(), image.psf.view()).unwrap()
+    };
+    let hits = find(&image).iter().filter(|hit| **hit).count();
+    assert!(hits <= 2, "{hits} pixels of stars");
+
+    // A track along a line that is not one of the image's, and lone pixels.
+    let track = [[100, 100], [100, 101], [101, 102], [101, 103], [102, 104]];
+    let lone = [[250, 60], [300, 333], [0, 200], [399, 399]];
+    for p in track.iter().chain(&lone) {
+        image.pixels[*p] += 200.0;
+    }
+    image.pixels[[250, 61]] += 12.0;
+    image.pixels[[250, 59]] = f64::NAN;
+    let hits = find(&image);
+    for p in track.iter().chain(&lone[..2]) {
+        assert!(hits[*p], "{p:?}");
+    }
+}
+
+#[test]
+fn peaks_that_holes_and_cosmic_rays_make_are_doubted() {
+    let mut random = Random(987654321);
+    let stars = random_stars(60, &mut random);
+    let source = |at, flux| [stars.clone(), vec![(at, flux)]].concat();
+    let shift = |[y, x]: [f64; 2]| [y + 4.0, x - 3.0];
+    let new = [120.4, 90.7];
+    let gone = [260.2, 310.6];
+    let mut science = Image::new(&source(new, 300.0), 1.5, 1.4, &mut random);
+    let there = source(gone, 300.0);
+    let there: Vec<_> = there.iter().map(|&(at, f)| (shift(at), f)).collect();
+    let mut reference = Image::new(&there, 1.3, 1.0, &mut random);
+    // What makes a peak, where, and in which image.
+    let hits = [([200usize, 200usize], true), ([330, 80], false)];
+    let holes = [([60usize, 300usize], false), ([180, 330], true)];
+    for ([y, x], in_science) in hits {
+        if in_science {
+            science.pixels[[y, x]] += 250.0;
+        } else {
+            reference.pixels[[y + 4, x - 3]] += 250.0;
+        }
+    }
+    for ([y, x], in_science) in holes {
+        let (image, at, width) = if in_science {
+            (&mut science, [y, x], 1.5)
+        } else {
+            (&mut reference, [y + 4, x - 3], 1.3)
+        };
+        for (dy, dx) in (0..25).flat_map(|dy| (0..25).map(move |dx| (dy, dx))) {
+            let off = [dy as f64 - 12.0, dx as f64 - 12.0];
+            image.pixels[[at[0] + dy - 12, at[1] + dx - 12]] -= 300.0 * star(off, width);
+        }
+    }
+    let map = Mapping::new((SIZE, SIZE), |p| Some(shift(p)));
+    let (a, b) = (science.exposure(), reference.exposure());
+    let changes = Changes::default();
+    let d = subtract_pair(
+        &SMALL_KERNEL,
+        &a,
+        &b,
+        Some(&map),
+        Interpolation::Bilinear,
+        Some(&changes),
+    )
+    .unwrap();
+    let psf = d.psf(a.psf).unwrap();
+    let layer = Layer {
+        image: d.image.view(),
+        variance: d.variance.view(),
+        psf: psf.view(),
+        scale: 1.0,
+        from_stack: None,
+        shared: 0.0,
+    };
+    let stack = Stack::new((SIZE, SIZE), &[layer], None).unwrap();
+    let found = stack.find_transients(&[layer], 6.0).unwrap();
+    let doubts = check_transients(&found, &a, &b, Some(&map)).unwrap();
+    let at = |place: [f64; 2]| {
+        let near = |p: [f64; 2]| (p[0] - place[0]).hypot(p[1] - place[1]) < 1.5;
+        let i = found.iter().position(|d| near(d.position));
+        let i = i.unwrap_or_else(|| panic!("nothing at {place:?}"));
+        (found[i].flux > 0.0, doubts[i])
+    };
+    for (place, is_new) in [(new, true), (gone, false)] {
+        let (up, doubts) = at(place);
+        assert!(up == is_new && !doubts.any(), "{place:?}: {doubts:?}");
+    }
+    for (place, in_science) in hits {
+        let (up, doubts) = at(place.map(|v| v as f64));
+        assert!(
+            up == in_science && doubts.cosmic_ray,
+            "{place:?}: {doubts:?}"
+        );
+    }
+    for (place, in_science) in holes {
+        let (up, doubts) = at(place.map(|v| v as f64));
+        assert!(up != in_science && doubts.hole, "{place:?}: {doubts:?}");
+    }
 }

@@ -35,6 +35,7 @@
 mod align;
 mod basis;
 mod blocks;
+mod check;
 #[cfg(feature = "cuda")]
 pub mod cuda;
 mod decorrelate;
@@ -52,12 +53,13 @@ mod wcs;
 
 pub use align::{Interpolation, Mapping};
 pub use basis::Basis;
+pub use check::{Doubts, check_transients, find_cosmic_rays};
 pub use decorrelate::{Decorrelation, NoisePart, compose, convolve, psf_flux};
 pub use error::Error;
 pub use fit::{Noise, Solution};
 pub use model::{Model, Regularization, Scaling};
 pub use pair::{
-    Changes, Exposure, MatchedPair, PairDifference, match_pair, residual, subtract_pair,
+    Changes, Exposure, MatchedPair, PairDifference, match_pair, residual, residuals, subtract_pair,
 };
 pub use pixel::Pixel;
 pub use sources::{Selection, find_sources, grow};

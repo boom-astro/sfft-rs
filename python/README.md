@@ -27,25 +27,33 @@ A GPU is used if there is one. `sfft_rs.set_device("cpu")` or `"gpu"` changes th
 found = sfft_rs.find_transients(difference, psf, threshold=5)
 found[found["like_a_star"]]  # y, x, flux, error and misfit of each
 
+# What the images of the pair show there: cosmic rays, and holes that leave light.
+doubts = sfft_rs.check_transients(found, science, reference)
+found[found["like_a_star"] & ~doubts["hole"] & ~doubts["cosmic_ray"]]
+
 layers = [sfft_rs.Layer(d, psf, header) for d, psf, header in nights]
 stack = sfft_rs.Stack(layers)
 stack.flux, stack.error, stack.used
 stack.find_transients()
 
 difference.residual(sources)  # below 0.1 if the subtraction worked
+difference.residuals(sources, parts=4)  # the same for 4 by 4 parts of the image
 ```
+
+A subtraction can fail in one part of the image alone, which shows in the highest of `residuals`. A part whose bright sources have fewer than 200 pixels has NaN there. `find_cosmic_rays` gives the pixels of an image that cosmic rays hit; it is of little use where stars are less than about two pixels wide.
 
 All differences of a stack need the same reference. `Layer` also takes a `scale`, for images with different zero points.
 
 The errors of the package are `InputError`, `FitError` and `GpuError`, which are all `SfftError`s. `sfft_rs.batch` uses them to work through many images with a log: a run that was stopped goes on where it was, does not repeat images that cannot work, and tries the others again.
 
 ```python
+import numpy as np
 from sfft_rs import batch
 
 
 def work(name):
     ...  # read the images, subtract, save
-    if difference.residual(sources) > 0.2:
+    if np.nanmax(difference.residuals(sources)) > 0.2:
         raise sfft_rs.SfftError("the images do not match")
     return {"found": len(found)}
 

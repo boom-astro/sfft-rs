@@ -25,6 +25,8 @@ if _library.exists():
 
 from ._native import Difference, Gpu, device_count
 from ._native import Stack as _Stack
+from ._native import check_transients as _check_transients
+from ._native import find_cosmic_rays as _find_cosmic_rays
 from ._native import find_sources as _find_sources
 from ._native import subtract as _subtract
 from .errors import FitError, GpuError, InputError, SfftError
@@ -38,7 +40,9 @@ __all__ = [
     "Layer",
     "SfftError",
     "Stack",
+    "check_transients",
     "device_count",
+    "find_cosmic_rays",
     "find_sources",
     "find_transients",
     "get_device",
@@ -132,6 +136,18 @@ def find_sources(image, sky_sigma, psf, *, threshold=5.0, saturation=None, exclu
         threshold,
         saturation,
         exclude[np.isfinite(exclude).all(axis=1)].tolist(),
+    )
+
+
+def find_cosmic_rays(image, variance, psf):
+    """The pixels of an image, before any convolution, that cosmic rays hit.
+
+    They stand out more from the pixels beside them than light that went through
+    the PSF can. With stars less than about two pixels wide, only the strongest are
+    told from stars.
+    """
+    return _find_cosmic_rays(
+        np.asarray(image, np.float32), np.asarray(variance, np.float32), np.asarray(psf, np.float64)
     )
 
 
@@ -259,3 +275,22 @@ class Stack:
 def find_transients(difference, psf, *, threshold=5.0):
     """``Stack.find_transients`` for one difference, whose science image has this PSF."""
     return Stack([Layer(difference, psf)]).find_transients(threshold)
+
+
+#: The columns that ``check_transients`` gives.
+DOUBTS = np.dtype([("hole", bool), ("cosmic_ray", bool)])
+
+
+def check_transients(found, science, reference):
+    """Look for what may have made each transient in the images of the pair.
+
+    ``found`` is what ``find_transients`` gave for the difference of ``science`` and
+    ``reference``. In the array returned, ``hole`` is true where the image that a
+    source is missing from is negative, which leaves light where there is none, and
+    ``cosmic_ray`` where one hit the image with the source. The convolutions of the
+    subtraction give both the shape of a star.
+    """
+    found = np.asarray(found, FOUND)
+    return np.array(
+        _check_transients(found.tolist(), science._native(), reference._native()), DOUBTS
+    )

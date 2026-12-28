@@ -20,6 +20,8 @@ pub(crate) const UNUSUAL: f64 = 3.0;
 
 /// How many times its noise a pixel is at least for [`residual`].
 const BRIGHT: f64 = 20.0;
+/// The fewest such pixels that tell how a part of the image was subtracted.
+const ENOUGH: usize = 200;
 
 /// A fit is not repeated for a change of so few of its pixels.
 pub(crate) fn settled(round: usize, pixels: usize) -> usize {
@@ -134,26 +136,68 @@ pub fn subtract_pair<P: Pixel>(
 /// image, that stand out. `None` if there are none.
 ///
 /// It tells whether a subtraction worked. In images from the ground it is below
-/// 0.1, and about 0.2 or more when they are three pixels apart.
+/// 0.1, and about 0.2 or more when they are three pixels apart. [`residuals`]
+/// tells it for each part of the image.
 pub fn residual<P: Pixel>(
     image: ArrayView2<P>,
     variance: ArrayView2<P>,
     science: ArrayView2<P>,
     sources: ArrayView2<bool>,
 ) -> Result<Option<f64>, Error> {
-    check_shape("the variance", variance.dim(), image.dim())?;
-    check_shape("the science image", science.dim(), image.dim())?;
-    check_shape("a mask of sources", sources.dim(), image.dim())?;
-    let mut shares = Vec::new();
-    let images = Zip::from(image).and(variance).and(science).and(sources);
-    images.for_each(|d, variance, light, source| {
+    let mut shares = shares_left(image, variance, science, sources, 1)?;
+    Ok(median(&mut shares[[0, 0]]))
+}
+
+/// The [`residual`] in each part of the image, cut into `parts` rows of as many
+/// columns; NaN where bright sources have too few pixels to tell.
+///
+/// The highest is above 0.2 when the subtraction failed in one part, which the
+/// median over the whole image does not show.
+pub fn residuals<P: Pixel>(
+    image: ArrayView2<P>,
+    variance: ArrayView2<P>,
+    science: ArrayView2<P>,
+    sources: ArrayView2<bool>,
+    parts: usize,
+) -> Result<Array2<f64>, Error> {
+    let mut shares = shares_left(image, variance, science, sources, parts)?;
+    Ok(shares.map_mut(|shares| {
+        let enough = shares.len() >= ENOUGH;
+        median(shares).filter(|_| enough).unwrap_or(f64::NAN)
+    }))
+}
+
+/// What each bright pixel keeps of its light, for each part of the image.
+fn shares_left<P: Pixel>(
+    image: ArrayView2<P>,
+    variance: ArrayView2<P>,
+    science: ArrayView2<P>,
+    sources: ArrayView2<bool>,
+    parts: usize,
+) -> Result<Array2<Vec<f64>>, Error> {
+    let (ny, nx) = image.dim();
+    check_shape("the variance", variance.dim(), (ny, nx))?;
+    check_shape("the science image", science.dim(), (ny, nx))?;
+    check_shape("a mask of sources", sources.dim(), (ny, nx))?;
+    if parts == 0 || parts > ny.min(nx) {
+        return Err(Error::Model(format!(
+            "an image of {ny} by {nx} pixels has no {parts} parts a side"
+        )));
+    }
+    let mut shares = Array2::from_elem((parts, parts), Vec::new());
+    let images = Zip::indexed(image).and(variance).and(science).and(sources);
+    images.for_each(|(y, x), d, variance, light, source| {
         let (d, light) = (d.value(), light.value());
         if *source && d.is_finite() && light > BRIGHT * variance.value().sqrt() {
-            shares.push((d / light).abs());
+            shares[[y * parts / ny, x * parts / nx]].push((d / light).abs());
         }
     });
-    let middle = shares.len() / 2;
-    Ok((!shares.is_empty()).then(|| *shares.select_nth_unstable_by(middle, f64::total_cmp).1))
+    Ok(shares)
+}
+
+fn median(values: &mut [f64]) -> Option<f64> {
+    let middle = values.len() / 2;
+    (!values.is_empty()).then(|| *values.select_nth_unstable_by(middle, f64::total_cmp).1)
 }
 
 /// The steps of [`subtract_pair`] up to the fit and the subtraction. The noise

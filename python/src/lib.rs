@@ -7,8 +7,8 @@ use numpy::{IntoPyArray, PyArray2, PyArrayMethods, PyReadonlyArray2, ToPyArray};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use sfft::{
-    Basis, Changes, Error, Interpolation, Layer, Mapping, Model, PairDifference, Scaling,
-    Selection, Wcs,
+    Basis, Changes, Detection, Error, Interpolation, Layer, Mapping, Model, PairDifference,
+    Scaling, Selection, Wcs,
 };
 
 pyo3::import_exception!(sfft_rs.errors, FitError);
@@ -113,6 +113,24 @@ impl Difference {
         sfft::residual(views.0, views.1, views.2, sources.as_array()).map_err(to_python)
     }
 
+    /// ``residual`` in each part of the image, cut into rows and columns of so many
+    /// ``parts``: NaN where bright sources have too few pixels to tell. Where the
+    /// subtraction failed in one part, that one is above 0.2 while the ``residual``
+    /// of the whole image may be low.
+    #[pyo3(signature = (sources, parts=4))]
+    fn residuals<'py>(
+        &self,
+        py: Python<'py>,
+        sources: PyReadonlyArray2<bool>,
+        parts: usize,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let [image, variance, science] =
+            [&self.image, &self.variance, &self.science].map(|a| a.bind(py).readonly());
+        let views = (image.as_array(), variance.as_array(), science.as_array());
+        let shares = sfft::residuals(views.0, views.1, views.2, sources.as_array(), parts);
+        Ok(shares.map_err(to_python)?.into_pyarray(py))
+    }
+
     /// How much of the variance of a flux in the difference comes from the noise
     /// of the reference, for a source with this PSF in the science image.
     fn reference_share(&self, psf: PyReadonlyArray2<f64>) -> PyResult<f64> {
@@ -133,6 +151,17 @@ impl Difference {
     /// The fitted kernel at a pixel.
     fn kernel_at<'py>(&self, py: Python<'py>, y: f64, x: f64) -> Bound<'py, PyArray2<f64>> {
         self.rest.solution.kernel_at([y, x]).into_pyarray(py)
+    }
+}
+
+/// The sky coordinates of both images, or `None` if they have the same pixels.
+fn both_wcs(science: &Exposure, reference: &Exposure) -> PyResult<Option<(Wcs, Wcs)>> {
+    match (science.wcs()?, reference.wcs()?) {
+        (Some(from), Some(to)) => Ok(Some((from, to))),
+        (None, None) => Ok(None),
+        _ => Err(PyValueError::new_err(
+            "give the headers of both images, or of neither if they have the same pixels",
+        )),
     }
 }
 
@@ -163,15 +192,7 @@ fn subtract(
     } else {
         Interpolation::Bilinear
     };
-    let mapping = match (science.wcs()?, reference.wcs()?) {
-        (Some(from), Some(to)) => Some((from, to)),
-        (None, None) => None,
-        _ => {
-            return Err(PyValueError::new_err(
-                "give the headers of both images, or of neither if they have the same pixels",
-            ));
-        }
-    };
+    let mapping = both_wcs(&science, &reference)?;
     let changes = changes.map(|(sigma, share)| Changes { sigma, share });
     let (a, b) = (science.view(), reference.view());
     let shape = a.image.dim();
@@ -314,7 +335,7 @@ impl Stack {
     ) -> PyResult<Vec<Found>> {
         let find = |layers: &[Layer<f32>]| self.0.find_transients(layers, threshold);
         let found = with_layers(py, &layers, header, self.0.flux.dim(), find)?;
-        let row = |d: &sfft::Detection| {
+        let row = |d: &Detection| {
             let [y, x] = d.position;
             let star = d.is_like_a_star();
             (y, x, d.flux, d.error, d.misfit, star)
@@ -323,12 +344,53 @@ impl Stack {
     }
 }
 
+#[pyfunction]
+fn check_transients(
+    py: Python<'_>,
+    found: Vec<Found>,
+    science: Exposure<'_>,
+    reference: Exposure<'_>,
+) -> PyResult<Vec<(bool, bool)>> {
+    let mapping = both_wcs(&science, &reference)?;
+    let detections = found
+        .into_iter()
+        .map(|(y, x, flux, error, misfit, _)| Detection {
+            position: [y, x],
+            flux,
+            error,
+            misfit,
+        });
+    let detections: Vec<Detection> = detections.collect();
+    let (a, b) = (science.view(), reference.view());
+    let shape = a.image.dim();
+    let doubts = py.detach(|| {
+        let map = mapping.map(|(from, to)| Mapping::between(&from, &to, shape));
+        sfft::check_transients(&detections, &a, &b, map.as_ref())
+    });
+    let doubts = doubts.map_err(to_python)?;
+    Ok(doubts.iter().map(|d| (d.hole, d.cosmic_ray)).collect())
+}
+
+#[pyfunction]
+fn find_cosmic_rays<'py>(
+    py: Python<'py>,
+    image: PyReadonlyArray2<'py, f32>,
+    variance: PyReadonlyArray2<'py, f32>,
+    psf: PyReadonlyArray2<'py, f64>,
+) -> PyResult<Bound<'py, PyArray2<bool>>> {
+    let views = (image.as_array(), variance.as_array(), psf.as_array());
+    let hits = py.detach(|| sfft::find_cosmic_rays(views.0, views.1, views.2));
+    Ok(hits.map_err(to_python)?.into_pyarray(py))
+}
+
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Gpu>()?;
     m.add_class::<Difference>()?;
     m.add_class::<Stack>()?;
     m.add_function(wrap_pyfunction!(device_count, m)?)?;
+    m.add_function(wrap_pyfunction!(check_transients, m)?)?;
+    m.add_function(wrap_pyfunction!(find_cosmic_rays, m)?)?;
     m.add_function(wrap_pyfunction!(find_sources, m)?)?;
     m.add_function(wrap_pyfunction!(subtract, m)?)
 }

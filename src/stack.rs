@@ -239,9 +239,9 @@ impl Stack {
 }
 
 /// The PSF at a position of a layer, fitted to all pixels that it covers.
-struct Fit {
-    flux: f64,
-    variance: f64,
+pub(crate) struct Fit {
+    pub flux: f64,
+    pub variance: f64,
     /// What it leaves near the centre, how many pixels that are, and the square
     /// of the light in them, relative to their noise.
     chi2: f64,
@@ -301,7 +301,7 @@ impl<P: Pixel> Layer<'_, P> {
         }
     }
 
-    fn fit(&self, at: [f64; 2]) -> Option<Fit> {
+    pub(crate) fn fit(&self, at: [f64; 2]) -> Option<Fit> {
         if !at.iter().all(|v| v.is_finite()) {
             return None;
         }
