@@ -145,7 +145,7 @@ impl Blend {
     pub fn value(&self, scene: &Scene, y: usize, x: usize) -> f64 {
         let shapes = shapes(self.shape, y, x);
         let taps = taps(scene, y, x);
-        let kernel = self.coefficients.chunks_exact(SHAPES);
+        let (kernel, _) = self.coefficients.as_chunks::<SHAPES>();
         let sum = taps.iter().zip(kernel).map(|(tap, c)| {
             f64::from(*tap) * c.iter().zip(&shapes).map(|(c, s)| c * s).sum::<f64>()
         });
@@ -175,7 +175,7 @@ impl Blend {
 fn taps(scene: &Scene, y: usize, x: usize) -> [f32; TAPS] {
     const ACROSS: usize = 2 * HALF + 1;
     let mut out = [0.0; TAPS];
-    for (j, out) in out.chunks_exact_mut(ACROSS).enumerate() {
+    for (j, out) in out.as_chunks_mut::<ACROSS>().0.iter_mut().enumerate() {
         for (k, out) in out.iter_mut().enumerate() {
             *out = scene.light[[FINE * y + j - HALF, FINE * x + k - HALF]];
         }

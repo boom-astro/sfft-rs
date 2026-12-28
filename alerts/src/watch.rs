@@ -204,7 +204,7 @@ impl Survey {
                 files.push((about.modified()?, about.len(), file.path()));
             }
         }
-        files.sort_by(|a, b| b.0.cmp(&a.0));
+        files.sort_by_key(|f| std::cmp::Reverse(f.0));
         let mut sum = 0;
         for (_, size, path) in files {
             sum += size;

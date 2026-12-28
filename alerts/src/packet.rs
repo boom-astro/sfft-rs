@@ -264,7 +264,7 @@ fn statistics(object: &Object, seen: &[&Source], images: usize) -> serde_json::V
         let slopes = of.iter().enumerate().flat_map(|(i, a)| {
             of[i + 1..].iter().filter_map(move |b| {
                 let days = b.image.mjd - a.image.mjd;
-                (days > 0.0).then(|| (b.flux - a.flux) / days)
+                (days > 0.0).then_some((b.flux - a.flux) / days)
             })
         });
         let slope = slopes.max_by(|a, b| a.abs().total_cmp(&b.abs()));
