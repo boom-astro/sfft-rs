@@ -167,6 +167,9 @@ impl Psf {
             }
             psf = psf.refined(&stamps, round > 1);
             let shift = psf.off_center();
+            if !shift.iter().all(|v| v.is_finite()) {
+                return Err(Error::Psf("the stars have no shape in common".into()));
+            }
             for stamp in &mut stamps {
                 stamp.center = std::array::from_fn(|i| stamp.center[i] + shift[i]);
             }
@@ -368,7 +371,8 @@ impl Stamp {
                     (0..3).for_each(|j| a[i][j] += terms[i] * terms[j] / error2);
                 }
             }
-            let Some([flux, dy, dx]) = solve3(a, b) else {
+            let solved = solve3(a, b).filter(|v| v.iter().all(|v| v.is_finite()) && v[0] != 0.0);
+            let Some([flux, dy, dx]) = solved else {
                 self.flux = f64::NAN;
                 return;
             };

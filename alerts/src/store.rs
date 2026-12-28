@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use rayon::prelude::*;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::{Candidate, Error, Header, Name, Pack};
@@ -13,6 +14,9 @@ const ZONE: f64 = 1.0 / 3600.0;
 /// Objects, detections and images are numbered from here, where RAPID's numbers do not
 /// reach and JSON's still do.
 pub(crate) const FIRST: i64 = 8_000_000_000_000_000;
+/// Stores of different parts of the sky number theirs this far apart. Up to 2000 parts
+/// leave room for the numbers of fluxes.
+const PART: i64 = 1_000_000_000;
 /// Exposures up to this many days apart tell whether a detection is real.
 const SOON: f64 = 0.5;
 /// The part of a detection's flux that others may differ by if it is real.
@@ -26,6 +30,8 @@ const MOVED: f64 = 0.12 / 3600.0;
 /// all detections this many degrees around them.
 const HOUR: f64 = 0.05;
 const AROUND: f64 = 12.0 / 3600.0;
+/// The least trust in those.
+const MOVING: f64 = 0.25;
 /// The glare of bright stars that halves the trust in other exposures.
 const GLARE: f64 = -0.2;
 /// What is on a line of light: its least significance, and its least brightness over
@@ -34,6 +40,8 @@ const STREAK: f64 = 5.0;
 const STREAK_SHARE: f64 = 0.1;
 /// The most that one other exposure adds to the evidence.
 const EVIDENCE: f64 = 6.0;
+/// A detector reaches this far from its middle, in degrees.
+const REACH: f64 = 0.1;
 
 const TABLES: &str = "
 CREATE TABLE IF NOT EXISTS images (
@@ -59,6 +67,25 @@ CREATE TABLE IF NOT EXISTS forced (
     flux REAL NOT NULL, error REAL NOT NULL, PRIMARY KEY (object, image)
 ) WITHOUT ROWID;
 ";
+
+/// A part of the sky between two right ascensions and two declinations, in degrees.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Area {
+    pub ra: [f64; 2],
+    pub dec: [f64; 2],
+}
+
+impl Area {
+    /// Whether a position is in the area or at most `more` degrees from it.
+    fn holds(&self, [ra, dec]: [f64; 2], more: f64) -> bool {
+        let half = (self.ra[1] - self.ra[0]).rem_euclid(360.0) / 2.0;
+        let off = (ra - self.ra[0] - half + 540.0).rem_euclid(360.0) - 180.0;
+        let width = half + more / dec.to_radians().cos().max(1e-6);
+        // Areas next to each other share no place.
+        let within = |v: f64, [low, high]: [f64; 2]| low - more <= v && v < high + more;
+        within(off, [-width + more, width - more]) && within(dec, self.dec)
+    }
+}
 
 /// All images, detections and objects so far, in a file.
 pub struct Store {
@@ -121,6 +148,11 @@ impl Store {
         Self::with(Connection::open(path)?)
     }
 
+    /// Makes a new store the one of a part of the sky, whose numbers no other part uses.
+    pub fn part(&self, part: u16) -> Result<(), Error> {
+        Ok(self.db.pragma_update(None, "user_version", part)?)
+    }
+
     fn with(db: Connection) -> Result<Store, Error> {
         db.busy_timeout(std::time::Duration::from_secs(60))?;
         db.pragma_update(None, "journal_mode", "WAL")?;
@@ -133,19 +165,7 @@ impl Store {
     /// objects, and measures every object in every image, old or new, that holds it.
     /// Gives the detections that are new.
     pub fn add(&mut self, packs: &[PathBuf], least: f64) -> Result<Vec<i64>, Error> {
-        let mut new = Vec::new();
-        for path in packs {
-            // Most often the name of the file tells without opening it.
-            let name = path.file_stem().unwrap_or_default().to_string_lossy();
-            if self.image(&name)?.is_some() {
-                continue;
-            }
-            let header = Pack::header(path)?;
-            if self.image(&header.name)?.is_none() {
-                new.push((path.clone(), header));
-            }
-        }
-        new.sort_by(|a, b| a.1.mjd.total_cmp(&b.1.mjd));
+        let new = self.new_ones(packs, |header| header)?;
         let work = self.db.transaction()?;
         let mut images = Vec::new();
         let mut sources = Vec::new();
@@ -153,7 +173,8 @@ impl Store {
             let image = insert_image(&work, path, header)?;
             for (i, candidate) in header.candidates.iter().enumerate() {
                 if candidate.score.is_some_and(|score| score >= least) {
-                    sources.push(link(&work, &image, header, i)?);
+                    let scale = header.plate.scale();
+                    sources.push(link(&work, &image, (i, candidate), scale)?);
                 }
             }
             images.push(image);
@@ -172,21 +193,137 @@ impl Store {
         again.dedup();
         for id in again {
             let source = source(&work, id)?;
-            let stays = evidence(&source, &points(&work, source.object)?);
-            let (moves, motion) = motion(&source, &around(&work, &source)?);
-            let (sum, motion) = if moves > stays.max(0.0) {
-                (moves, motion.map(Some))
-            } else {
-                (stays, [None; 2])
-            };
-            let total = 1.0 / (1.0 + (-logit(source.score) - sum).exp());
-            work.execute(
-                "UPDATE sources SET total = ?1, north = ?2, east = ?3 WHERE id = ?4",
-                params![total, motion[0], motion[1], id],
-            )?;
+            let points = points(&work, source.object)?;
+            let points = points.iter().map(|p| (&p.image, [p.flux, p.error]));
+            conclude(&work, &source, points)?;
         }
         work.commit()?;
         Ok(sources.into_iter().map(|(id, _)| id).collect())
+    }
+
+    /// Those of packs that the store does not have, in the order of time.
+    fn new_ones<T: Send>(
+        &self,
+        packs: &[PathBuf],
+        part: impl Fn(Header) -> T + Sync,
+    ) -> Result<Vec<(PathBuf, T)>, Error> {
+        let mut new = Vec::new();
+        for path in packs {
+            // The name of the file tells without opening it.
+            let name = path.file_stem().unwrap_or_default().to_string_lossy();
+            if self.image(&name)?.is_none() {
+                new.push(path.clone());
+            }
+        }
+        let read = |path: PathBuf| {
+            let header = Pack::header(&path)?;
+            Ok((header.mjd, path, part(header)))
+        };
+        let new = new.into_par_iter().map(read);
+        let mut new = new.collect::<Result<Vec<(f64, PathBuf, T)>, Error>>()?;
+        new.sort_by(|a, b| a.0.total_cmp(&b.0));
+        Ok(new
+            .into_iter()
+            .map(|(_, path, part)| (path, part))
+            .collect())
+    }
+
+    /// Adds measured images, but nothing that they show. With copies of the store, many
+    /// computers can then each `link` an area. Gives how many are new.
+    pub fn register(&mut self, packs: &[PathBuf]) -> Result<usize, Error> {
+        let new = self.new_ones(packs, |mut header| {
+            header.candidates = Vec::new();
+            header
+        })?;
+        let work = self.db.transaction()?;
+        for (path, header) in &new {
+            insert_image(&work, path, header)?;
+        }
+        work.commit()?;
+        Ok(new.len())
+    }
+
+    /// Links what registered images show in an area, as `add` does with new images, and
+    /// keeps the fluxes of objects with a detection of a total score of at least `keep`.
+    /// Gives the number of detections in the area.
+    pub fn link(&mut self, area: &Area, least: f64, keep: f64) -> Result<usize, Error> {
+        let work = self.db.transaction()?;
+        let mut images = images(&work)?;
+        images.retain(|image| area.holds(image.middle, REACH));
+        images.sort_by(|a, b| a.mjd.total_cmp(&b.mjd));
+        // What moves can come from outside, and has its alert there.
+        let show = |image: &Stored| {
+            let header = Pack::header(&image.pack)?;
+            let scale = header.plate.scale();
+            let all = header.candidates.into_iter().enumerate();
+            let here = all.filter(|(_, candidate)| {
+                candidate.score.is_some_and(|score| score >= least)
+                    && area.holds(moved(candidate.sky, image.offset), AROUND)
+            });
+            Ok((scale, here.collect()))
+        };
+        let shown = images.par_iter().map(show);
+        let shown = shown.collect::<Result<Vec<(f64, Vec<(usize, Candidate)>)>, Error>>()?;
+        let mut sources = Vec::new();
+        for (image, (scale, shown)) in images.iter().zip(&shown) {
+            for (i, candidate) in shown {
+                sources.push(link(&work, image, (*i, candidate), *scale)?);
+            }
+        }
+        drop(shown);
+        let objects = places(&work, &sources)?;
+        // The flux of each object, by its place in the list, in each image.
+        let fluxes = |(k, image): (usize, &Stored)| {
+            let here = |at: [f64; 2]| separation(at, image.middle) < REACH;
+            if !objects.iter().any(|(_, at)| here(*at)) {
+                return Ok(Vec::new());
+            }
+            let pack = Pack::read(&image.pack)?;
+            let back = image.offset.map(|v| -v);
+            let of = |(o, (_, at)): (usize, &(i64, [f64; 2]))| {
+                let forced = here(*at).then(|| pack.flux(moved(*at, back)))??;
+                Some((
+                    o as u32,
+                    k as u32,
+                    [forced.flux, forced.error].map(|v| v as f32),
+                ))
+            };
+            Ok(objects.iter().enumerate().filter_map(of).collect())
+        };
+        let fluxes = images.par_iter().enumerate().map(fluxes);
+        let mut fluxes = fluxes
+            .collect::<Result<Vec<Vec<(u32, u32, [f32; 2])>>, Error>>()?
+            .concat();
+        fluxes.par_sort_unstable_by_key(|(object, image, _)| (*object, *image));
+        sources.sort_unstable_by_key(|(id, object)| (*object, *id));
+        let mut here = 0;
+        for of_object in sources.chunk_by(|a, b| a.1 == b.1) {
+            let id = of_object[0].1;
+            let o = objects.partition_point(|(object, _)| *object < id) as u32;
+            let first = fluxes.partition_point(|f| f.0 < o);
+            let number = fluxes[first..].partition_point(|f| f.0 == o);
+            let points = fluxes[first..first + number].iter();
+            let points = points.map(|(_, k, flux)| (&images[*k as usize], flux.map(f64::from)));
+            let mut kept = false;
+            for (id, _) in of_object {
+                let source = source(&work, *id)?;
+                let total = conclude(&work, &source, points.clone())?;
+                if area.holds(source.sky, 0.0) {
+                    here += 1;
+                    kept |= total >= keep;
+                } else {
+                    work.execute("UPDATE sources SET sent = 0 WHERE id = ?1", [id])?;
+                }
+            }
+            if kept {
+                let mut put = work.prepare_cached(FLUX)?;
+                for (image, [flux, error]) in points {
+                    put.execute(params![id, image.id, flux, error])?;
+                }
+            }
+        }
+        work.commit()?;
+        Ok(here)
     }
 
     pub fn image(&self, name: &str) -> Result<Option<Stored>, Error> {
@@ -263,6 +400,7 @@ impl Store {
 
 const IMAGE: &str =
     "i.id, i.name, i.band, i.detector, i.mjd, i.ra, i.dec, i.north, i.east, i.depth, i.pack";
+const FLUX: &str = "INSERT OR REPLACE INTO forced VALUES (?1, ?2, ?3, ?4)";
 const SOURCE: &str = "s.id, s.object, s.candidate, s.ra, s.dec, s.flux, s.error, s.score, coalesce(s.total, s.score), s.trust, s.north, s.east";
 
 type Row<'a> = rusqlite::Row<'a>;
@@ -324,7 +462,10 @@ fn points(db: &Connection, object: i64) -> Result<Vec<Point>, Error> {
 }
 
 fn next(db: &Connection, table: &str) -> Result<i64, Error> {
-    let sql = format!("SELECT coalesce(max(id), {FIRST}) + 1 FROM {table}");
+    let sql = format!(
+        "SELECT coalesce(max(id), {FIRST} + {PART} * (SELECT user_version FROM pragma_user_version))
+         + 1 FROM {table}"
+    );
     Ok(db.prepare_cached(&sql)?.query_row([], |row| row.get(0))?)
 }
 
@@ -387,16 +528,15 @@ fn separation(a: [f64; 2], b: [f64; 2]) -> f64 {
     (east * a[1].to_radians().cos()).hypot(a[1] - b[1])
 }
 
-/// Links a candidate to the nearest object, or to a new one.
+/// Links a candidate, by its place in the image, to the nearest object or to a new one.
+/// `scale` is that of a pixel, in degrees.
 fn link(
     work: &Transaction,
     image: &Stored,
-    header: &Header,
-    i: usize,
+    (i, candidate): (usize, &Candidate),
+    scale: f64,
 ) -> Result<(i64, i64), Error> {
-    let candidate = &header.candidates[i];
     let sky = moved(candidate.sky, image.offset);
-    let scale = header.plate.scale();
     // Positions are never better than a small part of a pixel.
     let error = candidate.at_error[0]
         .hypot(candidate.at_error[1])
@@ -468,24 +608,29 @@ fn link(
     Ok((id, object))
 }
 
+fn images(work: &Transaction) -> Result<Vec<Stored>, Error> {
+    let mut ask = work.prepare(&format!("SELECT {IMAGE} FROM images i"))?;
+    let images = ask.query_map([], |row| stored(row, 0))?;
+    Ok(images.collect::<Result<_, _>>()?)
+}
+
+/// The objects of detections and where they are, by their numbers.
+fn places(work: &Transaction, sources: &[(i64, i64)]) -> Result<Vec<(i64, [f64; 2])>, Error> {
+    let mut objects: Vec<i64> = sources.iter().map(|(_, object)| *object).collect();
+    objects.sort_unstable();
+    objects.dedup();
+    let mut ask = work.prepare("SELECT ra, dec FROM objects WHERE id = ?1")?;
+    let mut place = |id: i64| ask.query_row([id], |row| Ok((id, [row.get(0)?, row.get(1)?])));
+    Ok(objects
+        .into_iter()
+        .map(&mut place)
+        .collect::<Result<_, _>>()?)
+}
+
 /// Measures the objects of new detections in all images, and all objects in new ones.
 fn measure_all(work: &Transaction, new: &[Stored], sources: &[(i64, i64)]) -> Result<(), Error> {
-    let sql = format!("SELECT {IMAGE} FROM images i");
-    let mut ask = work.prepare(&sql)?;
-    let images = ask.query_map([], |row| stored(row, 0))?;
-    let images: Vec<Stored> = images.collect::<Result<_, _>>()?;
-    let mut fresh: Vec<i64> = sources.iter().map(|(_, object)| *object).collect();
-    fresh.sort_unstable();
-    fresh.dedup();
-    let place = |id: &i64| {
-        let sql = "SELECT ra, dec FROM objects WHERE id = ?1";
-        let mut ask = work.prepare_cached(sql)?;
-        ask.query_row([id], |row| Ok((*id, [row.get(0)?, row.get(1)?])))
-    };
-    let fresh: Vec<(i64, [f64; 2])> = fresh.iter().map(place).collect::<Result<_, _>>()?;
-    for image in &images {
-        // A detector reaches this far from its middle.
-        const REACH: f64 = 0.1;
+    let fresh = places(work, sources)?;
+    for image in &images(work)? {
         let near = |at: [f64; 2]| separation(at, image.middle) < REACH;
         let mut here: Vec<(i64, [f64; 2])> =
             fresh.iter().copied().filter(|(_, at)| near(*at)).collect();
@@ -509,8 +654,7 @@ fn measure_all(work: &Transaction, new: &[Stored], sources: &[(i64, i64)]) -> Re
         }
         let pack = Pack::read(&image.pack)?;
         let back = image.offset.map(|v| -v);
-        let sql = "INSERT OR REPLACE INTO forced VALUES (?1, ?2, ?3, ?4)";
-        let mut put = work.prepare_cached(sql)?;
+        let mut put = work.prepare_cached(FLUX)?;
         for (object, at) in here {
             if let Some(forced) = pack.flux(moved(at, back)) {
                 put.execute(params![object, image.id, forced.flux, forced.error])?;
@@ -518,6 +662,30 @@ fn measure_all(work: &Transaction, new: &[Stored], sources: &[(i64, i64)]) -> Re
         }
     }
     Ok(())
+}
+
+/// Notes the total score of a detection, and its motion if it moves. Gives the score.
+fn conclude<'a>(
+    work: &Transaction,
+    source: &Source,
+    points: impl Iterator<Item = (&'a Stored, [f64; 2])>,
+) -> Result<f64, Error> {
+    let stays = evidence(source, points);
+    let (moves, motion) = if can_move(source) {
+        motion(source, &around(work, source)?)
+    } else {
+        (0.0, [0.0; 2])
+    };
+    let (sum, motion) = if moves > stays.max(0.0) {
+        (moves, motion.map(Some))
+    } else {
+        (stays, [None; 2])
+    };
+    let total = 1.0 / (1.0 + (-logit(source.score) - sum).exp());
+    let sql = "UPDATE sources SET total = ?1, north = ?2, east = ?3 WHERE id = ?4";
+    let mut put = work.prepare_cached(sql)?;
+    put.execute(params![total, motion[0], motion[1], source.id])?;
+    Ok(total)
 }
 
 fn logit(score: f64) -> f64 {
@@ -540,13 +708,13 @@ fn trust(candidate: &Candidate) -> f64 {
 
 /// How much other exposures of the same band and time support a detection, as a
 /// logarithm.
-fn evidence(source: &Source, points: &[Point]) -> f64 {
+fn evidence<'a>(source: &Source, points: impl Iterator<Item = (&'a Stored, [f64; 2])>) -> f64 {
     let normal = |x: f64, width: f64| (-0.5 * (x / width).powi(2)).exp() / width;
-    let evidence = |point: &Point| {
-        let expected = source.flux / point.error;
-        let found = point.flux / point.error;
+    let evidence = |(_, [flux, error]): (&Stored, [f64; 2])| {
+        let expected = source.flux / error;
+        let found = flux / error;
         // Of its own noise and that of the detection.
-        let own = (source.error / point.error).hypot(1.0);
+        let own = (source.error / error).hypot(1.0);
         let real = normal(found - expected, own.hypot(STEADY * expected));
         let false_ = 0.9 * normal(found, 1.3) + 0.1 * normal(found, 0.5 * expected.abs() + 3.0);
         let evidence = (real.max(1e-30) / false_.max(1e-30)).ln();
@@ -557,11 +725,15 @@ fn evidence(source: &Source, points: &[Point]) -> f64 {
         }
     };
     points
-        .iter()
-        .filter(|p| p.image.id != source.image.id && p.image.band == source.image.band)
-        .filter(|p| (p.image.mjd - source.image.mjd).abs() < SOON)
+        .filter(|(image, _)| (image.mjd - source.image.mjd).abs() < SOON)
+        .filter(|(image, _)| image.id != source.image.id && image.band == source.image.band)
         .map(evidence)
         .sum()
+}
+
+/// Whether other detections can show that one moves.
+fn can_move(source: &Source) -> bool {
+    source.flux > 0.0 && source.trust > MOVING
 }
 
 /// Detections around one in exposures of the same band and hour, its own included.
@@ -603,7 +775,7 @@ fn motion(source: &Source, around: &[Source]) -> (f64, [f64; 2]) {
     };
     let like = |other: &&Source| {
         let ratio = other.flux / source.flux;
-        source.flux > 0.0 && (0.4..2.5).contains(&ratio) && source.trust.min(other.trust) > 0.25
+        can_move(source) && (0.4..2.5).contains(&ratio) && other.trust > MOVING
     };
     // Another detection counts more if it is likely real and few others are around.
     let support = |other: &Source, radius: f64| {
@@ -694,7 +866,8 @@ mod tests {
             point(2, 100.1, flux),
             point(3, 101.0, 0.0),
         ];
-        evidence(&source(1, 100.0, [0.0; 2], 0.3, trust), &points)
+        let points = points.iter().map(|p| (&p.image, [p.flux, p.error]));
+        evidence(&source(1, 100.0, [0.0; 2], 0.3, trust), points)
     }
 
     #[test]
@@ -730,6 +903,23 @@ mod tests {
         ];
         pair[1].id = 3;
         assert_eq!(motion(&new, &pair).0, 0.0);
+    }
+
+    #[test]
+    fn areas_next_to_each_other_share_no_place() {
+        let west = Area {
+            ra: [359.8, 0.1],
+            dec: [60.0, 60.2],
+        };
+        let east = Area {
+            ra: [0.1, 0.4],
+            ..west
+        };
+        assert!(west.holds([359.9, 60.1], 0.0) && !east.holds([359.9, 60.1], 0.0));
+        assert!(east.holds([0.1001, 60.0], 0.0) && !west.holds([0.1001, 60.0], 0.0));
+        assert!(!west.holds([0.0, 60.2], 0.0) && west.holds([0.0, 60.2], 0.01));
+        // A degree of right ascension is half of one here.
+        assert!(east.holds([0.415, 60.1], 0.01) && !east.holds([0.425, 60.1], 0.01));
     }
 
     #[test]

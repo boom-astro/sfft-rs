@@ -20,8 +20,8 @@ makes alerts for each image of program 1400 that the archive gets from that date
 
 ## How it works
 
-1. **References.** For each new image, up to 16 earlier ones in the same filter are chosen so that as much of it as possible is covered eight times. They are at least half a day older.
-2. **Subtraction.** Roman's pixels are wider than its PSF, so no image can be resampled to another without errors on bright sources. The references are instead solved for the sky between their pixels, on a grid twice as fine, and that sky is convolved with a small kernel that varies over the detector and compared with each pixel of the new image. The new image itself is not touched: its noise stays independent from pixel to pixel, and a new source has its PSF.
+1. **References.** For each new image, up to 16 earlier ones in the same filter, of any program, are chosen so that as much of it as possible is covered eight times. They are at least half a day older. Those that are out of focus are left out, and others take their place.
+2. **Subtraction.** Roman's pixels are wider than its PSF, so no image can be resampled to another without errors on bright sources. The references are instead solved for the sky between their pixels, on a grid twice as fine, and that sky is brought to the PSF of the new image and compared with each of its pixels. Stars are too sharp for any grid, so they are fitted in all references together, taken out, and put back with the new image's own PSF. What its PSF still misses is measured on its stars and galaxies, as it varies over the detector. The new image itself is not touched: its noise stays independent from pixel to pixel, and a new source has its PSF.
 3. **Errors.** The difference has the noise of both sides, measured on blank sky, and an error for bright sources, measured on the sources of the same image. On the light of a galaxy or a star, only larger changes are significant.
 4. **Detection.** Sources at five times their error or more, brighter or fainter than before, are fitted with the PSF.
 5. **Score.** Decision trees give each a score from 0 to 1 from 34 features: its shape in the difference and in the image before anything was done to it, how much light the references have there, streaks and bright stars nearby, flagged pixels, and what the same pixels had in the exposures just before and after, of other parts of the sky. The last ones find hot pixels and the afterglow of bright stars.
@@ -31,22 +31,23 @@ makes alerts for each image of program 1400 that the archive gets from that date
 
 ## How well it works
 
-Sources were added to 107 real images of two programs, 300 to each, and the model was trained on them. These are the results for detectors that it was not trained on, for sources on blank sky. The depth is the error of a flux; the last columns are the shares found with a score above 0.3, by flux in units of the depth.
+300 sources were added to each of 422 real images. The model was trained on 284 of them, and these are results for others, of detectors that it was not trained on. The depth is the error of a flux on blank sky. "False" is the number per image of detections that were not added and that the other exposure of the visit does not have. The last columns are the shares found with a score above 0.3, of sources with a flux of 20–50 times the depth on blank sky, and of more than 50 times on the centres of galaxies and stars.
 
-| Filter | Program | Images | Depth (nJy) | Other detections per image | 10–20 | 20–50 | above 50 |
-|---|---|---|---|---|---|---|---|
-| F062 | 1049, 60 s | 8 | 34 | 12 | 0.92 | 0.92 | 0.93 |
-| F158 | 1049, 60 s | 8 | 62 | 7 | 0.87 | 0.91 | 0.91 |
-| F087 | 1400, 294 s | 5 | 14 | 3 | | 0.97 | 0.96 |
-| F106 | 1400, 294 s | 6 | 16 | 4 | 0.90 | 0.92 | 0.91 |
-| F129 | 1400, 294 s | 3 | 17 | 4 | | 1.00 | 0.98 |
-| F146 | 1400, 294 s | 6 | 9 | 4 | | 0.96 | 0.97 |
-| F213 | 1400, 294 s | 3 | 72 | 3 | 1.00 | 0.92 | 0.97 |
+| Field | Program | Filter | Depth (nJy) | False | On blank sky | On centres |
+|---|---|---|---|---|---|---|
+| Large Magellanic Cloud | 1008 | F062 | 60 | 25 | 0.79 | 0.65 |
+| M13 | 1055 | F158 | 95 | 10 | 0.91 | 0.83 |
+| Kepler field | 1007 | F087 | 39 | 10 | 0.97 | 0.75 |
+| Kepler field | 1043 | F158 | 57 | 14 | 0.91 | 0.98 |
+| COSMOS | 1049 | F062 | 47 | 3 | 0.90 | 0.64 |
+| COSMOS | 1049 | F158 | 82 | 1 | 1.00 | 0.78 |
+| High-latitude survey | 1400 | F129 | 18 | 6 | 0.86 | 0.75 |
+| High-latitude survey | 1400 | F213 | 72 | 4 | 0.95 | 0.70 |
 
-- "Other detections" are all that were not added. Some of them really changed on the sky.
-- Fluxes on blank sky are right to 1.3%.
-- On the light of galaxies and stars less is found: 22–88% at 20–50 times the depth, 57–95% above. The error there comes from the sky between the pixels, and more references make it smaller.
-- One image takes 5 to 7 minutes on one core, or 20 s on 32 with five images at a time, and up to 3.1 GB of memory.
+- Over all 69 combinations of 22 programs and their filters, the median is 4 false detections per image, and the most is 66.
+- Shares count places that no reference covers as not found.
+- What is left of the light of a bright star or galaxy is about 2–4% of it, and its error says so. A new source on a bright nucleus has to be brighter than that.
+- One image takes 5 to 8 minutes on one core, or 20 s on 32 with several images at a time, and up to about 4 GB of memory.
 
 ## One step at a time
 
@@ -60,7 +61,22 @@ sfft-alerts link store.sqlite packs/*.pack                  # link to objects
 sfft-alerts alerts store.sqlite alerts                      # write what was not yet written
 ```
 
-Only `measure` takes long, and its jobs do not depend on each other. [`osg`](osg) runs them on HTCondor. Each needs about 2 GB of images, which it gets from the archive.
+Only `measure` takes long, and its jobs do not depend on each other. [`osg`](osg) runs them on HTCondor. Each needs about 2 GB of images, which it gets from the archive. `batch` measures a list of jobs, several at a time, and goes on where it was if it is started again.
+
+`alerts` with `--each` writes one message per file in a folder for each day, as [BOOM](https://github.com/boom-astro/boom) reads them.
+
+## A large part of the sky
+
+Many computers can link different areas at the same time:
+
+```
+sfft-alerts images all.sqlite --part 1999 packs/*.pack      # every image, but not what changed
+cp all.sqlite 1.sqlite                                      # for each area
+sfft-alerts link 1.sqlite --part 1 --within 149.8,150.1,2.0,2.3
+sfft-alerts alerts 1.sqlite alerts --each
+```
+
+`--within` takes two right ascensions and two declinations. Each area needs a number of its own from 0 to 1999, so that no two objects or detections have the same.
 
 `show` prints what a pack holds as JSON, `flux` gives the flux at any place in it, and `moving` lists what moves slowly.
 
@@ -74,7 +90,7 @@ sfft-alerts measure jobs/NAME.json packs/NAME.pack --model none
 python model/train.py jobs packs model/roman.json --test 7,9
 ```
 
-All exposures of a visit should get the same sources. Everything else that is found in one of them only counts as false.
+All exposures of a visit should get the same sources. Everything else that is found counts as false, but little if it is in more than one of them.
 
 ## The alerts
 
@@ -87,9 +103,8 @@ They follow version 00.10 of RAPID's schemas, which are in [`schema`](schema) wi
 
 ## Limits
 
-- Many alerts are still false, mostly around bright stars. In a run on 99 new images with 530 alerts, about a quarter of 32 that were looked at seemed real.
+- Many alerts are still false, mostly around bright stars.
 - The first image of a place has nothing to be compared with, and makes no alerts.
 - A source that was already there in the references, such as a supernova that lasts longer than the survey, only shows its change.
 - Asteroids leave trails in minutes and get low scores. What moves less than 10″ per hour is found, but its alerts do not say that it moves, as the format has no place for it.
-- References come from the same program.
-- The model was trained on sources of 250 to 25 000 nJy, and on seven filters: not on F184.
+- The model was trained on sources of 250 to 25 000 nJy.

@@ -5,10 +5,11 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use alerts::{
-    Archive, Error, Job, Known, Model, Pack, Packets, Rules, Store, Survey, append, choose,
-    measure, open, plan, read, send,
+    Archive, Area, Error, Job, Known, Model, Pack, Packets, Rules, Store, Survey, append, choose,
+    date, measure, open, plan, read, send, send_each,
 };
 use phot::parse_mjd;
+use rayon::prelude::*;
 
 const USAGE: &str = "usage:
   sfft-alerts watch PROGRAM FOLDER [--since DATE] [--detectors 1,2,...]
@@ -22,9 +23,21 @@ or, one step at a time:
                                               date (MJD) that has earlier ones
   sfft-alerts measure JOB PACK [--images DIR] [--model FILE]
                                               subtracts, and measures what changed
+  sfft-alerts batch FOLDER JOBS [--images DIR] [--together N] [--keep GB] [--model FILE]
+                                              measures those of a list of jobs that the
+                                              packs of a folder do not have yet
   sfft-alerts score [--model FILE] PACK...    scores the candidates again
   sfft-alerts link STORE PACK...              links what changed to objects
-  sfft-alerts alerts STORE FOLDER             writes alerts for what is likely to be real
+  sfft-alerts alerts STORE FOLDER [--each]    writes alerts for what is likely to be real:
+                                              a file for each image, or for each alert, in
+                                              a folder for each day, as BOOM reads them
+to link a large part of the sky on many computers:
+  sfft-alerts images STORE [--part N] PACK... adds images, but not what changed in them
+  sfft-alerts link STORE --part N --within W,E,S,N
+                                              links what changed between two right
+                                              ascensions and two declinations. Give each
+                                              copy of the store an area and a number of its
+                                              own, so that their alerts can be used together
 and to look at the results:
   sfft-alerts show PACK                       prints what was measured as JSON
   sfft-alerts flux PACK [RA DEC]              the flux and its error in nJy at a place, or
@@ -74,14 +87,18 @@ fn run(arguments: &[&str]) -> Result<(), Error> {
             let since = number(since)?;
             std::fs::create_dir_all(jobs)?;
             let new: Vec<&Known> = known.iter().filter(|image| image.filed >= since).collect();
-            let mut written = 0;
-            for image in &new {
-                if let Some(job) = plan(image, &known, &Rules::default()) {
-                    let path = Path::new(jobs).join(format!("{}.json", image.name));
-                    std::fs::write(path, serde_json::to_vec(&job)?)?;
-                    written += 1;
-                }
-            }
+            let write = |image: &&Known| {
+                let Some(job) = plan(image, &known, &Rules::default()) else {
+                    return Ok(0);
+                };
+                let path = Path::new(jobs).join(format!("{}.json", image.name));
+                std::fs::write(path, serde_json::to_vec(&job)?)?;
+                Ok::<usize, Error>(1)
+            };
+            let written = new
+                .par_iter()
+                .map(write)
+                .try_reduce(|| 0, |a, b| Ok(a + b))?;
             say(format!(
                 "{written} of {} images have earlier ones",
                 new.len()
@@ -108,16 +125,46 @@ fn run(arguments: &[&str]) -> Result<(), Error> {
                 pack.write(path)?;
             }
         }
-        ["link", store, packs @ ..] => {
+        [command @ ("images" | "link"), store, rest @ ..] => {
+            let mut store = Store::open(Path::new(store))?;
+            let options = rest.chunks(2).take_while(|v| v[0].starts_with("--"));
+            let (options, packs) = rest.split_at((2 * options.count()).min(rest.len()));
+            let options = Options::read(options, &["--part", "--within"], &[])?;
+            if let Some(part) = options.get("--part") {
+                store.part(number(part)? as u16)?;
+            }
             let packs: Vec<PathBuf> = packs.iter().map(PathBuf::from).collect();
-            let new = Store::open(Path::new(store))?.add(&packs, LEAST)?;
-            say(format!("{} detections", new.len()));
+            if *command == "images" {
+                say(format!("{} images", store.register(&packs)?));
+                return Ok(());
+            }
+            let new = match options.get("--within") {
+                Some(area) => {
+                    let values = area.split(',').map(number).collect::<Result<Vec<_>, _>>()?;
+                    let [west, east, south, north] = values[..] else {
+                        return Err(Error::Input(format!("{area:?} is not W,E,S,N")));
+                    };
+                    let area = Area {
+                        ra: [west, east],
+                        dec: [south, north],
+                    };
+                    store.register(&packs)?;
+                    store.link(&area, LEAST, Model::roman()?.threshold)?
+                }
+                None => store.add(&packs, LEAST)?.len(),
+            };
+            say(format!("{new} detections"));
         }
-        ["alerts", store, folder] => {
+        ["alerts", store, folder, options @ ..] => {
+            let options = Options::read(options, &[], &["--each"])?;
             let model = Model::roman()?;
             let packets = Packets::new(model.threshold, &model.name)?;
             std::fs::create_dir_all(folder)?;
             let mut store = Store::open(Path::new(store))?;
+            let send = match options.get("--each") {
+                Some(_) => send_each,
+                None => send,
+            };
             let sent = send(&mut store, &packets, Path::new(folder), model.threshold)?;
             say(format!("{sent} alerts"));
         }
@@ -125,11 +172,7 @@ fn run(arguments: &[&str]) -> Result<(), Error> {
             let job: Job = serde_json::from_slice(&std::fs::read(job)?)?;
             let options = Options::read(options, &["--images", "--model"], &[])?;
             let archive = Archive::new(options.get("--images").unwrap_or("images"));
-            let model = match options.get("--model") {
-                Some("none") => None,
-                Some(path) => Some(Model::open(Path::new(path))?),
-                None => Some(Model::roman()?),
-            };
+            let model = options.model()?;
             let get = |file: &str| {
                 let path = PathBuf::from(file);
                 if path.exists() {
@@ -141,6 +184,14 @@ fn run(arguments: &[&str]) -> Result<(), Error> {
             let result = measure(&job, model.as_ref(), &get, &say)?;
             result.write(Path::new(pack))?;
             say(result.header.to_string());
+        }
+        ["batch", folder, jobs, options @ ..] => {
+            let options = Options::read(
+                options,
+                &["--images", "--together", "--keep", "--model"],
+                &[],
+            )?;
+            batch(folder, Path::new(jobs), &options, &say)?;
         }
         ["moving", store] => {
             let store = Store::open(Path::new(store))?;
@@ -230,6 +281,49 @@ impl Options {
         let found = self.0.iter().find(|(own, _)| own == name);
         found.map(|(_, value)| value.as_str())
     }
+
+    fn model(&self) -> Result<Option<Model>, Error> {
+        Ok(match self.get("--model") {
+            Some("none") => None,
+            Some(path) => Some(Model::open(Path::new(path))?),
+            None => Some(Model::roman()?),
+        })
+    }
+}
+
+/// Each line of the file is the path of a job.
+fn batch(
+    folder: &str,
+    jobs: &Path,
+    options: &Options,
+    say: &(dyn Fn(String) + Sync),
+) -> Result<(), Error> {
+    let mut survey = Survey::new(folder)?;
+    survey.model = options.model()?;
+    if let Some(images) = options.get("--images") {
+        survey.archive = Archive::new(images);
+    }
+    if let Some(together) = options.get("--together") {
+        survey.together = number(together)? as usize;
+    }
+    let keep = options.get("--keep").map(number).transpose()?;
+    let list = std::fs::read_to_string(jobs)?;
+    let mut waiting = Vec::new();
+    for path in list.lines().map(Path::new) {
+        let name = path.file_stem().unwrap_or_default().to_string_lossy();
+        if !survey.done(&name) {
+            let job: Job = serde_json::from_slice(&std::fs::read(path)?)?;
+            waiting.push((name.into_owned(), job));
+        }
+    }
+    say(format!("{} images", waiting.len()));
+    for some in waiting.chunks(AT_ONCE.max(2 * survey.together)) {
+        say(format!("{:?}", survey.measure(some, say)?));
+        if let Some(keep) = keep {
+            survey.tidy((keep * 1e9) as u64)?;
+        }
+    }
+    Ok(())
 }
 
 fn watch(
@@ -287,44 +381,5 @@ fn watch(
             return Ok(());
         }
         std::thread::sleep(Duration::from_secs(PAUSE));
-    }
-}
-
-/// A date (MJD) as the archive writes it.
-fn date(mjd: f64) -> String {
-    let seconds = (mjd * 86400.0).floor() as i64;
-    let (days, left) = (seconds.div_euclid(86400), seconds.rem_euclid(86400));
-    // Days from 1 March of the year 0, so that leap days end a year.
-    let days = days + 678_881;
-    let era = days.div_euclid(146_097);
-    let day = days.rem_euclid(146_097);
-    let year = (day - day / 1460 + day / 36524 - day / 146_096) / 365;
-    let of_year = day - (365 * year + year / 4 - year / 100);
-    let month = (5 * of_year + 2) / 153;
-    let of_month = of_year - (153 * month + 2) / 5 + 1;
-    let (month, next) = if month < 10 {
-        (month + 3, 0)
-    } else {
-        (month - 9, 1)
-    };
-    let year = year + era * 400 + next;
-    let [h, m, s] = [left / 3600, left / 60 % 60, left % 60];
-    format!("{year:04}-{month:02}-{of_month:02}T{h:02}:{m:02}:{s:02}")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_date_is_written_as_it_is_read() {
-        for text in [
-            "2026-12-28T03:04:05",
-            "2028-02-29T23:59:59",
-            "2027-01-01T00:00:00",
-        ] {
-            let mjd = parse_mjd(text).unwrap();
-            assert_eq!(date(mjd + 1e-6), text);
-        }
     }
 }

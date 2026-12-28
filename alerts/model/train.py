@@ -3,8 +3,8 @@
     python train.py JOBS PACKS MODEL.json [--test 7,9]
 
 JOBS holds the jobs of images with sources added to them, and PACKS what
-`sfft-alerts measure` made of them. Sources that were added are real, and all else that
-no other exposure of the visit has is false. With --test, detectors are left out of the
+`sfft-alerts measure` made of them. Sources that were added are real, and all else is
+false, but counts little if another exposure of the visit has it too. With --test, detectors are left out of the
 training and the shares found in them are printed. Needs numpy and xgboost.
 """
 
@@ -21,16 +21,20 @@ import xgboost as xgb
 PIXEL = 0.11 / 3600  # degrees
 SETTINGS = {
     "objective": "binary:logistic",
-    "max_depth": 5,
-    "eta": 0.06,
+    "max_depth": 6,
+    "eta": 0.08,
     "subsample": 0.7,
     "colsample_bytree": 0.6,
     "min_child_weight": 5,
     "reg_lambda": 2,
     "seed": 1,
 }
-TREES = 300
+TREES = 400
 THRESHOLD = 0.3
+# In a crowded field an image can have very many false candidates.
+MOST = 4000
+# What other exposures have too can be a real change, or the spikes of a star again.
+SEEN = 0.1
 # In units of the depth of an image.
 FLUXES = ((5, 10), (10, 30), (30, math.inf))
 PLACES = ("anywhere", "on light", "on centres")
@@ -91,15 +95,29 @@ class Measured:
 
 
 def table(images):
-    use = [i.real | ~(i.near | i.seen) for i in images]
-    features = np.concatenate([i.features[u] for i, u in zip(images, use)])
-    return features, np.concatenate([i.real[u] for i, u in zip(images, use)])
+    random = np.random.default_rng(1)
+    features, real, weights = [], [], []
+    for image in images:
+        false = ~(image.real | image.near)
+        some = [np.flatnonzero(image.real)]
+        weight = [np.ones(len(some[0]))]
+        for kind, most, each in ((~image.seen, MOST, 1.0), (image.seen, MOST // 4, SEEN)):
+            kind = random.permutation(np.flatnonzero(false & kind))
+            some.append(kind[:most])
+            share = len(kind) / most if each == 1.0 else 1.0
+            weight.append(np.full(len(some[-1]), each * np.clip(share, 1.0, 3.0)))
+        some = np.concatenate(some)
+        features.append(image.features[some])
+        real.append(image.real[some])
+        weights.append(np.concatenate(weight))
+    return [np.concatenate(part) for part in (features, real, weights)]
 
 
 def fit(images, names):
-    features, real = table(images)
+    features, real, weights = table(images)
     print(f"{len(images)} images, {len(real)} candidates, {real.sum()} of them added")
-    return xgb.train(SETTINGS, xgb.DMatrix(features, real, feature_names=names), TREES)
+    data = xgb.DMatrix(features, real, weight=weights, feature_names=names)
+    return xgb.train(SETTINGS, data, TREES)
 
 
 def test(model, images, names):

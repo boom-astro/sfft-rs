@@ -1,20 +1,26 @@
 use ndarray::{Array2, ArrayView2, Axis, Zip, s};
-use phot::{Exposure, Tie};
+use phot::{Exposure, Tie, Wcs};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sfft::Mapping;
 
-use crate::Error;
 use crate::blend::Blend;
+use crate::points::{self, Change, Frame};
+use crate::polish::polish;
 use crate::scene::{Earlier, Likeness, Scene};
+use crate::{Error, Shape};
 
 /// Images show the same sky when they share this many stars, and this part of those
 /// they should.
 const STARS: usize = 8;
-const STARS_SHARE: f64 = 0.5;
+const STARS_SHARE: f64 = 0.75;
 /// The largest error in the flux scale of a reference, and how many stars tell it.
 const SCALE: f64 = 0.2;
 const SCALE_STARS: usize = 5;
+/// With this many stars in both images, some must tell the scale if both are sharp.
+const MANY: usize = 25;
+/// The median of the square of a normal value.
+const MEDIAN: f32 = 0.454_936;
 
 /// How well a reference matched the new image.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -41,12 +47,50 @@ pub enum Unused {
     Stars { expected: usize, found: usize },
     #[error("its flux scale differs by a factor of {0:.2}")]
     Scale(f64),
+    #[error("{0} stars are in both but none has the same shape")]
+    Blurred(usize),
 }
 
 /// A new image and the references that match it.
 pub struct Subtraction<'a> {
     science: &'a Exposure,
     references: Vec<Earlier>,
+    origins: Vec<Origin>,
+}
+
+/// What is known of a reference besides its pixels.
+struct Origin {
+    /// What a star looks like in it.
+    shape: Shape,
+    wcs: Wcs,
+    /// Where it has the stars, less where its coordinates place them.
+    shift: [f64; 2],
+}
+
+impl Origin {
+    /// Where the pixels of the new image are on the reference and the other way, if the
+    /// new image has everything this far from where its coordinates place it.
+    fn mappings(
+        &self,
+        science: &Exposure,
+        size: (usize, usize),
+        moved: impl Fn([f64; 2]) -> [f64; 2] + Sync,
+    ) -> [Mapping; 2] {
+        let shift = self.shift;
+        let back = Mapping::new(science.image.dim(), |at| {
+            let moved = moved(at);
+            let at = [at[0] - moved[0], at[1] - moved[1]];
+            let q = self.wcs.locate(science.wcs.direction(at))?;
+            Some([q[0] + shift[0], q[1] + shift[1]])
+        });
+        let there = Mapping::new(size, |q| {
+            let q = [q[0] - shift[0], q[1] - shift[1]];
+            let at = science.wcs.locate(self.wcs.direction(q))?;
+            let moved = moved(at);
+            Some([at[0] + moved[0], at[1] + moved[1]])
+        });
+        [back, there]
+    }
 }
 
 /// A new image less its references.
@@ -75,6 +119,7 @@ impl<'a> Subtraction<'a> {
         Subtraction {
             science,
             references: Vec::new(),
+            origins: Vec::new(),
         }
     }
 
@@ -84,30 +129,34 @@ impl<'a> Subtraction<'a> {
         let tie = Tie::between(science, &reference).filter(|tie| tie.expected >= STARS);
         let tie = tie.ok_or(Unused::Elsewhere)?;
         let (expected, found) = (tie.expected, tie.found);
-        if found < STARS || (found as f64) < STARS_SHARE * expected as f64 {
+        // Of a few stars, more may be missing by chance.
+        let least = STARS_SHARE * expected as f64;
+        if found < STARS || (found as f64) < least - (least * (1.0 - STARS_SHARE)).sqrt() {
             return Err(Unused::Stars { expected, found });
         }
         let ratio = tie.ratio.filter(|(_, stars)| *stars >= SCALE_STARS);
+        if ratio.is_none() && found >= MANY {
+            return Err(Unused::Blurred(found));
+        }
         let scale = ratio.map_or(1.0, |(ratio, _)| 1.0 / ratio);
         if (scale - 1.0).abs() > SCALE {
             return Err(Unused::Scale(scale));
         }
         let shift = tie.shift;
-        let back = Mapping::new(science.image.dim(), |at| {
-            let q = reference.wcs.locate(science.wcs.direction(at))?;
-            Some([q[0] + shift[0], q[1] + shift[1]])
-        });
-        let there = Mapping::new(reference.image.dim(), |q| {
-            let at = [q[0] - shift[0], q[1] - shift[1]];
-            science.wcs.locate(reference.wcs.direction(at))
-        });
         let offset = offset(science, &reference, shift).unwrap_or_default();
+        let origin = Origin {
+            shape: Shape::new(&reference.psf),
+            wcs: reference.wcs,
+            shift,
+        };
+        let [back, there] = origin.mappings(science, reference.image.dim(), |_| [0.0; 2]);
         self.references.push(Earlier {
             image: reference.image.mapv_into(|v| v * scale as f32),
             variance: reference.error.mapv_into(|e| (e * scale as f32).powi(2)),
             there,
             back,
         });
+        self.origins.push(origin);
         Ok(Quality {
             expected,
             found,
@@ -131,13 +180,11 @@ impl<'a> Subtraction<'a> {
             return Err(Error::Input("no reference matches the image".into()));
         }
         let science = self.science;
-        let likeness = Likeness::new(|offset| science.psf.stamp(offset));
-        let scene = Scene::new(science.image.dim(), &mut self.references, &likeness);
-        drop(self.references);
         let own = science.error.mapv(|e| e * e);
-        let blend = Blend::fit(science.image.view(), own.view(), science.fit.view(), &scene)?;
-        let reference = blend.apply(&scene);
-        let image = &science.image - &reference;
+        let shape = Shape::new(&science.psf);
+        let reference = self.reference(&shape, own.view());
+        let image = &science.image - &reference.light;
+        let (scene, reference) = (reference.scene, reference.light);
         let change = change(reference.view());
         let mut variance = own;
         // The noise of the references is known up to a factor, as neighbours share it.
@@ -146,14 +193,16 @@ impl<'a> Subtraction<'a> {
             .and(&scene.weight)
             .par_for_each(|v, weight| *v += shared / weight);
         let inexact = inexact(&image, &variance, &change, science.fit.view());
-        let mut doubt = change;
+        let mut doubt = change.mapv_into(|change| (inexact * change).powi(2));
+        let more = alike(science, &shape, &image, &variance, &doubt);
         Zip::from(&mut variance)
             .and(&mut doubt)
             .par_for_each(|v, doubt| {
-                let own = (inexact * *doubt).powi(2);
+                let own = more * *doubt;
                 *v += own;
                 *doubt = own / *v;
             });
+        let inexact = inexact * more.sqrt();
         Ok(Subtracted {
             image,
             variance,
@@ -163,6 +212,86 @@ impl<'a> Subtraction<'a> {
             disagreement: scene.misfit,
             inexact: f64::from(inexact),
         })
+    }
+}
+
+/// The sky of the references.
+struct Reference {
+    scene: Scene,
+    /// As the new image would show it.
+    light: Array2<f32>,
+}
+
+impl Subtraction<'_> {
+    fn reference(&mut self, shape: &Shape, variance: ArrayView2<f32>) -> Reference {
+        let science = self.science;
+        let together = self.references.iter().zip(&self.origins);
+        let frames: Vec<Frame> = together.map(|(e, origin)| frame(e, origin)).collect();
+        let mut points = points::fit(&science.sources, &frames);
+        let stars = points::render(&points, &frames);
+        let turns: Vec<[[f64; 2]; 2]> = {
+            let middle = [science.image.nrows(), science.image.ncols()].map(|n| n as f64 / 2.0);
+            let turns = self.references.iter().map(|e| e.back.jacobian(middle));
+            turns.collect()
+        };
+        let new = Frame {
+            image: science.image.view(),
+            variance,
+            shape,
+            back: None,
+        };
+        let change = Change::between(&points, &new);
+        self.references
+            .par_iter_mut()
+            .zip(&self.origins)
+            .zip(stars)
+            .for_each(|((e, origin), stars)| {
+                let size = e.image.dim();
+                [e.back, e.there] = origin.mappings(science, size, |at| change.shift(at));
+                Zip::from(&mut e.image)
+                    .and(&mut e.variance)
+                    .and(&stars)
+                    .for_each(|v, variance, star| {
+                        *v -= star;
+                        *variance += (points::INEXACT as f32 * star).powi(2);
+                    });
+            });
+        for point in &mut points {
+            let moved = change.shift(point.at);
+            point.flux *= change.scale(point.at);
+            point.at = [point.at[0] + moved[0], point.at[1] + moved[1]];
+        }
+        let likeness = Likeness::new(|offset| science.psf.stamp(offset));
+        let scene = Scene::new(science.image.dim(), &mut self.references, &likeness);
+        let old = |at: [f64; 2]| {
+            let light = self.origins.iter().zip(&turns).map(|(origin, turn)| {
+                let along = |i: usize| turn[i][0] * at[0] + turn[i][1] * at[1];
+                origin.shape.away([along(0), along(1)])
+            });
+            light.sum::<f64>() / turns.len() as f64
+        };
+        let blend = Blend::between(old, |at| shape.away(at));
+        let mut light = blend.apply(&scene);
+        Zip::indexed(&mut light).par_for_each(|(y, x), v| {
+            *v *= change.scale([y as f64, x as f64]) as f32;
+        });
+        let mut stars = points::render(&points, std::slice::from_ref(&new)).remove(0);
+        let left = &science.image - &light - &stars;
+        polish(&mut stars, left.view(), variance, 1.0);
+        // That of galaxies has noise, so only where they are bright.
+        let left = &science.image - &light - &stars;
+        polish(&mut light, left.view(), variance, 20.0);
+        light += &stars;
+        Reference { scene, light }
+    }
+}
+
+fn frame<'a>(of: &'a Earlier, origin: &'a Origin) -> Frame<'a> {
+    Frame {
+        image: of.image.view(),
+        variance: of.variance.view(),
+        shape: &origin.shape,
+        back: Some(&of.back),
     }
 }
 
@@ -204,7 +333,6 @@ fn shared(
         return 1.0;
     }
     // The factor that makes half of the squares less than their median should be.
-    const MEDIAN: f32 = 0.454_936;
     let (mut low, mut high) = (0.0, 10.0);
     for _ in 0..20 {
         let factor = (low + high) / 2.0;
@@ -237,7 +365,6 @@ fn inexact(
         return 0.1;
     }
     left.truncate(1_000_000);
-    const MEDIAN: f32 = 0.454_936;
     let (mut low, mut high) = (0.0_f32, 1.0);
     for _ in 0..20 {
         let share = (low + high) / 2.0;
@@ -251,6 +378,54 @@ fn inexact(
         }
     }
     (low + high) / 2.0
+}
+
+/// How many times larger the variance from bright sources must be for their fluxes to
+/// vary by it, as what is left of one has a like sign in all of its pixels.
+fn alike(
+    science: &Exposure,
+    shape: &Shape,
+    image: &Array2<f32>,
+    variance: &Array2<f32>,
+    doubt: &Array2<f32>,
+) -> f32 {
+    const MOST: usize = 5000;
+    const ENOUGH: usize = 30;
+    const USUAL: f32 = 4.0;
+    let bright: Vec<[f64; 2]> = science
+        .sources
+        .iter()
+        .filter(|at| {
+            let p = at.map(|v| v.round() as usize);
+            let value = |of: &Array2<f32>| of.get(p).copied().unwrap_or(f32::NAN);
+            value(doubt) > value(variance)
+        })
+        .copied()
+        .collect();
+    let left: Vec<(f32, f32, f32)> = bright
+        .par_iter()
+        .step_by(bright.len().div_ceil(MOST).max(1))
+        .filter_map(|&at| {
+            let fit = |variance: &Array2<f32>| shape.fit(image.view(), variance.view(), at, false);
+            let (own, bright) = (fit(variance)?, fit(doubt)?);
+            Some([own.flux, own.error, bright.error].map(|v| v.powi(2) as f32))
+        })
+        .map(|[flux, own, bright]| (flux, own, bright))
+        .collect();
+    if left.len() < ENOUGH {
+        return USUAL;
+    }
+    let (mut low, mut high) = (1.0, 1000.0_f32);
+    for _ in 0..20 {
+        let more = (low * high).sqrt();
+        let small = |(flux, own, bright): &&(f32, f32, f32)| *flux < MEDIAN * (own + more * bright);
+        if 2 * left.iter().filter(small).count() < left.len() {
+            low = more;
+        } else {
+            high = more;
+        }
+    }
+    (low * high).sqrt()
 }
 
 fn offset(science: &Exposure, reference: &Exposure, shift: [f64; 2]) -> Option<[f64; 2]> {

@@ -1,17 +1,21 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
+use std::rc::Rc;
 
 use apache_avro::types::Value;
-use apache_avro::{Codec, DeflateSettings, Schema, Writer};
+use apache_avro::{Codec, DeflateSettings, Schema, Writer, to_avro_datum};
 use serde_json::{Map, json};
 
 use crate::healpix::cell;
 use crate::pack::Cutouts;
-use crate::store::{FIRST, Object, Point, Source, Store};
+use crate::store::{FIRST, Object, Point, Source, Store, Stored};
 use crate::{Error, Header, Name, Pack};
 
 /// The version of RAPID's packets that these are.
 const VERSION: &str = "00.10";
+/// Its number in RAPID's stream.
+const SCHEMA: u32 = 10;
 const BANDS: [&str; 8] = [
     "F062", "F087", "F106", "F129", "F146", "F158", "F184", "F213",
 ];
@@ -19,12 +23,16 @@ const BANDS: [&str; 8] = [
 const ZERO_POINT: f64 = 31.4;
 /// The most detections and points of an object's history.
 const HISTORY: usize = 200;
+/// The most headers of images in memory, of a few megabytes each.
+const HEADERS: usize = 1000;
 
 /// Writes alerts in the format of RAPID, so that brokers read both.
 pub struct Packets {
     schemas: Vec<Schema>,
     threshold: f64,
     model: String,
+    /// Of images with earlier detections, as many alerts have the same.
+    headers: RefCell<HashMap<i64, Rc<Header>>>,
 }
 
 impl Packets {
@@ -57,6 +65,7 @@ impl Packets {
             schemas: vec![Schema::parse(&whole)?],
             threshold,
             model: model.into(),
+            headers: RefCell::default(),
         })
     }
 
@@ -72,7 +81,6 @@ impl Packets {
         pack: &Pack,
         now: f64,
     ) -> Result<Value, Error> {
-        let mut headers: HashMap<i64, Header> = HashMap::new();
         let object = store.object(source.object)?;
         let detections = store.sources(source.object)?;
         let points = store.points(source.object)?;
@@ -82,15 +90,10 @@ impl Packets {
             .filter(|s| s.id != source.id && past(s.image.mjd))
             .collect();
         before.drain(..before.len().saturating_sub(HISTORY));
-        for s in &before {
-            if let std::collections::hash_map::Entry::Vacant(new) = headers.entry(s.image.id) {
-                new.insert(Pack::header(&s.image.pack)?);
-            }
-        }
-        let history: Vec<serde_json::Value> = before
+        let history = before
             .iter()
-            .filter_map(|s| Some(self.detection(s, headers.get(&s.image.id)?, now)))
-            .collect();
+            .map(|s| Ok(self.detection(s, &*self.header(&s.image)?, now)))
+            .collect::<Result<Vec<serde_json::Value>, Error>>()?;
         let seen: Vec<&Source> = detections.iter().filter(|s| past(s.image.mjd)).collect();
         let points: Vec<&Point> = points.iter().filter(|p| past(p.image.mjd)).collect();
         let recent = &points[points.len().saturating_sub(HISTORY)..];
@@ -119,6 +122,27 @@ impl Packets {
             }
         }
         Ok(Value::Map(alert).resolve(self.schema())?)
+    }
+
+    fn header(&self, image: &Stored) -> Result<Rc<Header>, Error> {
+        let mut headers = self.headers.borrow_mut();
+        if let Some(header) = headers.get(&image.id) {
+            return Ok(header.clone());
+        }
+        if headers.len() >= HEADERS {
+            headers.clear();
+        }
+        let header = Rc::new(Pack::header(&image.pack)?);
+        headers.insert(image.id, header.clone());
+        Ok(header)
+    }
+
+    /// An alert as RAPID's stream sends it: the number of the schema, then the values.
+    pub fn message(&self, alert: Value) -> Result<Vec<u8>, Error> {
+        let mut message = vec![0];
+        message.extend(SCHEMA.to_be_bytes());
+        message.extend(to_avro_datum(self.schema(), alert)?);
+        Ok(message)
     }
 
     /// A file of alerts.
@@ -290,8 +314,8 @@ fn statistics(object: &Object, seen: &[&Source], images: usize) -> serde_json::V
 
 fn forced(point: &Point, object: &Object, now: f64) -> serde_json::Value {
     json!({
-        // One object has at most one in each image, of up to four million.
-        "diaForcedSourceId": (object.id - FIRST) << 22 | (point.image.id - FIRST),
+        // One object has at most one in each image, of up to four million in a store.
+        "diaForcedSourceId": ((object.id - FIRST) << 22) | ((point.image.id - FIRST) % (1 << 22)),
         "expId": point.image.id,
         "detector": point.image.detector,
         "ra": object.sky[0],

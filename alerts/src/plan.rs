@@ -36,6 +36,8 @@ pub struct Rules {
     /// References for each place, and files at the most.
     pub deep: usize,
     pub files: usize,
+    /// More files, for those that turn out not to match.
+    pub spare: usize,
     /// The least part of the new image that references must cover.
     pub covered: f64,
     /// Images that the detector took before and after the new one, within some days.
@@ -49,6 +51,7 @@ impl Default for Rules {
             gap: 0.5,
             deep: 8,
             files: 16,
+            spare: 8,
             covered: 0.05,
             beside: [2, 1],
             soon: 0.1,
@@ -132,6 +135,10 @@ pub fn plan(new: &Known, known: &[Known], rules: &Rules) -> Option<Job> {
         .iter()
         .filter(|old| old.band == new.band && new.start - old.start >= rules.gap)
         .filter(|old| {
+            // Most are elsewhere, and this is quick to see.
+            (old.corners[0][1] - new.corners[0][1]).abs() < 2.0 * NEAR
+        })
+        .filter(|old| {
             let v = old.middle();
             v[0] * middle[0] + v[1] * middle[1] + v[2] * middle[2] > least
         })
@@ -146,11 +153,18 @@ pub fn plan(new: &Known, known: &[Known], rules: &Rules) -> Option<Job> {
         .collect();
     let mut depth = vec![0; points.len()];
     let mut references = Vec::new();
-    while references.len() < rules.files {
+    let (mut most, mut deep) = (None, rules.deep);
+    loop {
+        if references.len() == most.map_or(rules.files, |most: usize| most + rules.spare) {
+            if most.is_some() {
+                break;
+            }
+            (most, deep) = (Some(references.len()), rules.deep + rules.spare);
+        }
         // The next reference helps a place less the more it has.
         let gain = |(_, weight, on): &(&Known, f64, Vec<usize>)| {
             let gains = on.iter().map(|&i| match depth[i] {
-                n if n >= rules.deep => 0.0,
+                n if n >= deep => 0.0,
                 n => 1.0 / (n * n + n + 1) as f64,
             });
             weight * gains.sum::<f64>()
@@ -161,7 +175,11 @@ pub fn plan(new: &Known, known: &[Known], rules: &Rules) -> Option<Job> {
         };
         // Not worth reading a file for.
         if gain < 0.01 * points.len() as f64 / (rules.deep * rules.deep) as f64 {
-            break;
+            if most.is_some() {
+                break;
+            }
+            (most, deep) = (Some(references.len()), rules.deep + rules.spare);
+            continue;
         }
         let (old, _, on) = choices.swap_remove(best);
         on.iter().for_each(|&i| depth[i] += 1);
@@ -170,7 +188,7 @@ pub fn plan(new: &Known, known: &[Known], rules: &Rules) -> Option<Job> {
     let covered = depth.iter().filter(|n| **n > 0).count() as f64 / points.len() as f64;
     (covered >= rules.covered).then(|| Job {
         science: new.name.clone(),
-        most: references.len(),
+        most: most.unwrap_or(references.len()),
         references,
         beside: beside(new, known, rules),
         exposure_time: new.exposure_time,
@@ -252,7 +270,11 @@ mod tests {
             files: 1,
             ..Rules::default()
         };
-        assert_eq!(plan(&new, &known, &strict).unwrap().references, ["all"]);
+        let job = plan(&new, &known, &strict).unwrap();
+        assert_eq!(
+            (job.most, job.references),
+            (1, vec!["all".into(), "half".into()])
+        );
         assert!(plan(&new, &known[2..], &Rules::default()).is_none());
     }
 

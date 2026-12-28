@@ -74,6 +74,55 @@ impl Shape {
         row(i) * (1.0 - v) + row(i + 1) * v
     }
 
+    /// The light this far from a source's centre, along both axes.
+    pub fn away(&self, distance: [f64; 2]) -> f64 {
+        let pixel = distance.map(f64::round);
+        let offset = [pixel[0] - distance[0], pixel[1] - distance[1]];
+        self.light(pixel.map(|v| v as isize), offset)
+    }
+
+    /// The pixels around the one that a source is in, with their light and how it changes
+    /// as the source moves along both axes.
+    pub fn core(&self, offset: [f64; 2]) -> impl Iterator<Item = ([isize; 2], f64, [f64; 2])> {
+        const SMALL: f64 = 0.05;
+        let half = (FIT * self.scale).round() as isize;
+        let steps = (-half..=half).flat_map(move |y| (-half..=half).map(move |x| [y, x]));
+        steps.map(move |step| {
+            let slope = [0, 1].map(|i| {
+                let mut ends = [offset, offset];
+                ends[0][i] -= SMALL;
+                ends[1][i] += SMALL;
+                (self.light(step, ends[1]) - self.light(step, ends[0])) / (2.0 * SMALL)
+            });
+            (step, self.light(step, offset), slope)
+        })
+    }
+
+    /// Adds a source to an image. Its light fades out before the end of the stamp, so
+    /// that it is the same whichever way the image is turned.
+    pub fn add(&self, image: &mut Array2<f32>, at: [f64; 2], flux: f64) {
+        let near = at.map(|v| v.round() as isize);
+        let offset = [at[0] - near[0] as f64, at[1] - near[1] as f64];
+        let reach = self.reach as isize;
+        let end = self.reach as f64;
+        let (ny, nx) = image.dim();
+        let on = |middle: isize, n: usize| {
+            let clamp = |v: isize| v.clamp(0, n as isize) as usize;
+            clamp(middle - reach)..clamp(middle + reach + 1)
+        };
+        for y in on(near[0], ny) {
+            for x in on(near[1], nx) {
+                let step = [y as isize - near[0], x as isize - near[1]];
+                let r = (step[0] as f64 - offset[0]).hypot(step[1] as f64 - offset[1]);
+                let share = (2.0 * (1.0 - r / end)).clamp(0.0, 1.0);
+                if share > 0.0 {
+                    let share = share * share * (3.0 - 2.0 * share);
+                    image[[y, x]] += (flux * share * self.light(step, offset)) as f32;
+                }
+            }
+        }
+    }
+
     /// The flux that the centred shape gives a source of flux 1 this far from the
     /// centre of a pixel.
     pub fn response(&self, offset: [f64; 2]) -> f64 {

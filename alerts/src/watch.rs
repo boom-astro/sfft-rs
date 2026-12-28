@@ -7,9 +7,12 @@ use std::sync::Mutex;
 use std::sync::mpsc::channel;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use apache_avro::types::Value;
 use phot::{separation, unit_vector};
 
-use crate::{Archive, Error, Job, Known, Model, Pack, Packets, Rules, Store, measure, plan};
+use crate::{
+    Archive, Error, Job, Known, Model, Pack, Packets, Rules, Source, Store, measure, plan,
+};
 
 /// Unix time in days, as MJD.
 pub fn now() -> f64 {
@@ -17,12 +20,35 @@ pub fn now() -> f64 {
     40587.0 + since.map_or(0.0, |t| t.as_secs_f64()) / 86400.0
 }
 
+/// A date (MJD) as the archive writes it.
+pub fn date(mjd: f64) -> String {
+    let seconds = (mjd * 86400.0).floor() as i64;
+    let (days, left) = (seconds.div_euclid(86400), seconds.rem_euclid(86400));
+    // Days from 1 March of the year 0, so that leap days end a year.
+    let days = days + 678_881;
+    let era = days.div_euclid(146_097);
+    let day = days.rem_euclid(146_097);
+    let year = (day - day / 1460 + day / 36524 - day / 146_096) / 365;
+    let of_year = day - (365 * year + year / 4 - year / 100);
+    let month = (5 * of_year + 2) / 153;
+    let of_month = of_year - (153 * month + 2) / 5 + 1;
+    let (month, next) = if month < 10 {
+        (month + 3, 0)
+    } else {
+        (month - 9, 1)
+    };
+    let year = year + era * 400 + next;
+    let [h, m, s] = [left / 3600, left / 60 % 60, left % 60];
+    format!("{year:04}-{month:02}-{of_month:02}T{h:02}:{m:02}:{s:02}")
+}
+
 /// A folder that holds a survey: what the archive has, what was measured, and the
 /// alerts.
 pub struct Survey {
     pub folder: PathBuf,
     pub archive: Archive,
-    pub model: Model,
+    /// Without it there are no scores.
+    pub model: Option<Model>,
     pub rules: Rules,
     /// Only these, to share a survey between computers.
     pub detectors: Option<Vec<i32>>,
@@ -54,7 +80,7 @@ impl Survey {
         Ok(Survey {
             archive: Archive::new(folder.join("images")),
             folder,
-            model: Model::roman()?,
+            model: Some(Model::roman()?),
             rules: Rules::default(),
             detectors: None,
             near: None,
@@ -76,7 +102,8 @@ impl Survey {
         self.pack(name).with_extension("failed")
     }
 
-    fn done(&self, name: &str) -> bool {
+    /// Whether an image was measured, or cannot be.
+    pub fn done(&self, name: &str) -> bool {
         self.pack(name).exists() || self.failure(name).exists()
     }
 
@@ -119,11 +146,38 @@ impl Survey {
     /// what they show and writes the alerts.
     pub fn round(&self, jobs: &[(String, Job)], say: Say) -> Result<Round, Error> {
         let mut store = Store::open(&self.folder.join("store.sqlite"))?;
-        let packets = Packets::new(self.model.threshold, &self.model.name)?;
+        let Some(model) = &self.model else {
+            return Err(Error::Input("alerts need a model".into()));
+        };
+        let packets = Packets::new(model.threshold, &model.name)?;
         let mut visits: HashMap<(&str, &str), usize> = HashMap::new();
         for (name, _) in jobs {
             *visits.entry(visit(name)).or_insert(0) += 1;
         }
+        self.each(jobs, say, |round, name| {
+            let left = visits.entry(visit(name)).or_default();
+            *left -= 1;
+            if *left == 0 {
+                store.add(&ready(self.packs()?, &visits), self.least)?;
+                let folder = self.folder.join("alerts");
+                round.alerts += send(&mut store, &packets, &folder, model.threshold)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Measures images and nothing else, so that many computers can share a folder.
+    pub fn measure(&self, jobs: &[(String, Job)], say: Say) -> Result<Round, Error> {
+        self.each(jobs, say, |_, _| Ok(()))
+    }
+
+    /// Measures images, some at the same time, and calls `after` when one is done.
+    fn each<'j>(
+        &self,
+        jobs: &'j [(String, Job)],
+        say: Say,
+        mut after: impl FnMut(&mut Round, &'j str) -> Result<(), Error>,
+    ) -> Result<Round, Error> {
         let mut round = Round::default();
         let queue = Mutex::new(jobs.iter());
         let (send_done, done) = channel();
@@ -148,13 +202,7 @@ impl Survey {
                 } else {
                     round.failed += 1;
                 }
-                let left = visits.entry(visit(name)).or_default();
-                *left -= 1;
-                if *left == 0 {
-                    store.add(&ready(self.packs()?, &visits), self.least)?;
-                    let folder = self.folder.join("alerts");
-                    round.alerts += send(&mut store, &packets, &folder, self.model.threshold)?;
-                }
+                after(&mut round, name)?;
             }
             Ok(round)
         })
@@ -164,7 +212,7 @@ impl Survey {
     fn one(&self, name: &str, job: &Job, say: Say) -> bool {
         let get = |file: &str| self.archive.get(file);
         let work = || {
-            let pack = measure(job, Some(&self.model), &get, &|_| {})?;
+            let pack = measure(job, self.model.as_ref(), &get, &|_| {})?;
             pack.write(&self.pack(name)).map(|()| pack.header)
         };
         // A panic in one image must not stop the survey.
@@ -199,8 +247,11 @@ impl Survey {
         let mut files = Vec::new();
         for file in read_dir(&self.archive.images)? {
             let file = file?;
-            let about = file.metadata()?;
-            if file.file_name().to_string_lossy().ends_with("_cal.asdf") {
+            if !file.file_name().to_string_lossy().ends_with("_cal.asdf") {
+                continue;
+            }
+            // Others can use the folder, and have removed it.
+            if let Ok(about) = file.metadata() {
                 files.push((about.modified()?, about.len(), file.path()));
             }
         }
@@ -209,7 +260,7 @@ impl Survey {
         for (_, size, path) in files {
             sum += size;
             if sum > most {
-                std::fs::remove_file(path)?;
+                std::fs::remove_file(path).ok();
             }
         }
         Ok(())
@@ -239,6 +290,48 @@ pub fn send(
     folder: &Path,
     threshold: f64,
 ) -> Result<usize, Error> {
+    let write = |image: &str, _: &[Source], alerts| {
+        // More may follow when later exposures confirm others of its detections.
+        let mut path = folder.join(format!("{image}.avro"));
+        let mut more = 1;
+        while path.exists() {
+            more += 1;
+            path = folder.join(format!("{image}.{more}.avro"));
+        }
+        packets.write(&path, alerts)
+    };
+    send_with(store, packets, threshold, write)
+}
+
+/// Writes each alert as a message in a file of its own, in a folder for each day (UTC),
+/// as brokers read them that take a file for a message.
+pub fn send_each(
+    store: &mut Store,
+    packets: &Packets,
+    folder: &Path,
+    threshold: f64,
+) -> Result<usize, Error> {
+    let write = |_: &str, sources: &[Source], alerts: Vec<Value>| {
+        let day = date(sources[0].image.mjd)[..10].replace('-', "");
+        let folder = folder.join(day);
+        create_dir_all(&folder)?;
+        for (source, alert) in sources.iter().zip(alerts) {
+            let path = folder.join(format!("{}.avro", source.id));
+            std::fs::write(path, packets.message(alert)?)?;
+        }
+        Ok(())
+    };
+    send_with(store, packets, threshold, write)
+}
+
+/// Makes the alerts of each image, and calls `write` with its name, detections and
+/// alerts.
+fn send_with(
+    store: &mut Store,
+    packets: &Packets,
+    threshold: f64,
+    write: impl Fn(&str, &[Source], Vec<Value>) -> Result<(), Error>,
+) -> Result<usize, Error> {
     let when = now();
     let waiting = store.unsent(threshold)?;
     for of_image in waiting.chunk_by(|a, b| a.image.id == b.image.id) {
@@ -248,14 +341,7 @@ pub fn send(
             .iter()
             .map(|s| packets.alert(store, s, &pack, when));
         let alerts = alerts.collect::<Result<Vec<_>, _>>()?;
-        // More may follow when later exposures confirm others of its detections.
-        let mut path = folder.join(format!("{}.avro", image.name));
-        let mut more = 1;
-        while path.exists() {
-            more += 1;
-            path = folder.join(format!("{}.{more}.avro", image.name));
-        }
-        packets.write(&path, alerts)?;
+        write(&image.name, of_image, alerts)?;
         let ids: Vec<i64> = of_image.iter().map(|s| s.id).collect();
         store.sent(&ids, when)?;
     }
@@ -289,7 +375,21 @@ pub fn append(path: &Path, found: Vec<Known>) -> Result<usize, Error> {
 
 #[cfg(test)]
 mod tests {
+    use phot::parse_mjd;
+
     use super::*;
+
+    #[test]
+    fn a_date_is_written_as_it_is_read() {
+        for text in [
+            "2026-12-28T03:04:05",
+            "2028-02-29T23:59:59",
+            "2027-01-01T00:00:00",
+        ] {
+            let mjd = parse_mjd(text).unwrap();
+            assert_eq!(date(mjd + 1e-6), text);
+        }
+    }
 
     #[test]
     fn a_visit_waits_for_its_exposures() {

@@ -3,7 +3,7 @@
 #[path = "../../phot/tests/common/mod.rs"]
 mod common;
 
-use alerts::{Pack, Packets, Store, Subtraction, examine};
+use alerts::{Area, Pack, Packets, Store, Subtraction, examine};
 use apache_avro::types::Value;
 use common::Random;
 use ndarray::Array2;
@@ -170,9 +170,35 @@ fn a_new_source_becomes_an_alert() {
     assert_eq!(first.object, last.object);
     assert!(first.image.mjd < last.image.mjd);
 
+    // Parts of the sky that are linked on their own show the same.
+    let mut part = Store::open(&folder.join("part.sqlite")).unwrap();
+    assert_eq!(part.register(&paths).unwrap(), 2);
+    part.part(7).unwrap();
+    let area = Area {
+        ra: [sky[0] - 0.2, sky[0] + 0.2],
+        dec: [sky[1] - 0.2, sky[1] + 0.2],
+    };
+    part.link(&area, 0.5, 0.5).unwrap();
+    let all = |sources: &[alerts::Source]| {
+        let about = |s: &alerts::Source| {
+            let total = (1e6 * s.total).round();
+            (s.image.name.clone(), s.candidate, s.sky, total)
+        };
+        sources.iter().map(about).collect::<Vec<_>>()
+    };
+    let own = part.unsent(0.5).unwrap();
+    assert_eq!(all(&own), all(&sources));
+    assert!(own.iter().all(|s| s.object - first.object >= 6_999_000_000));
+    let points = |store: &Store, s: &alerts::Source| store.points(s.object).unwrap().len();
+    assert_eq!(points(&part, &own[0]), points(&store, &sources[0]));
+
     let packets = Packets::new(0.5, "test").unwrap();
     let pack = Pack::read(&last.image.pack).unwrap();
     let alert = packets.alert(&store, last, &pack, 61_376.0).unwrap();
+    let message = packets.message(alert.clone()).unwrap();
+    assert_eq!(message[..5], [0, 0, 0, 0, 10]);
+    let datum = apache_avro::from_avro_datum(packets.schema(), &mut &message[5..], None);
+    assert_eq!(datum.unwrap(), alert);
     let file = folder.join("alerts.avro");
     packets.write(&file, vec![alert]).unwrap();
     let from = std::fs::File::open(&file).unwrap();

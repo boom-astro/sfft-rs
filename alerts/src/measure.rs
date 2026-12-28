@@ -107,7 +107,7 @@ pub fn measure(
     let subtracted = subtraction.finish()?;
 
     say(format!(
-        "bright sources are {:.1}% inexact",
+        "{name}: bright sources are {:.1}% inexact",
         100.0 * subtracted.inexact
     ));
     let beside = job.beside.iter().filter_map(|file| {
