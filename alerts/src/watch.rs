@@ -1,49 +1,33 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{File, create_dir_all, read_dir};
 use std::io::{BufRead, BufReader, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::mpsc::channel;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use apache_avro::types::Value;
 use phot::{separation, unit_vector};
 use rayon::prelude::*;
 
 use crate::{
-    Archive, Error, Job, Known, Model, Pack, Packets, Rules, Source, Store, measure, plan,
+    Archive, Error, Job, Known, Model, Pack, Packets, Rules, Source, Store, Topic, measure, plan,
 };
 
 /// Images whose alerts are made at the same time.
 const AT_ONCE: usize = 16;
+const PAUSE: Duration = Duration::from_secs(60);
+/// Images can enter the archive's list up to this many days late.
+const OVERLAP: f64 = 0.5;
+/// Looks after which an image that the archive does not give is left out.
+const TRIES: u32 = 20;
+const BEGINNING: f64 = 61_041.0;
 
 /// Unix time in days, as MJD.
 pub fn now() -> f64 {
     let since = SystemTime::now().duration_since(UNIX_EPOCH);
     40587.0 + since.map_or(0.0, |t| t.as_secs_f64()) / 86400.0
-}
-
-/// A date (MJD) as the archive writes it.
-pub fn date(mjd: f64) -> String {
-    let seconds = (mjd * 86400.0).floor() as i64;
-    let (days, left) = (seconds.div_euclid(86400), seconds.rem_euclid(86400));
-    // Days from 1 March of the year 0, so that leap days end a year.
-    let days = days + 678_881;
-    let era = days.div_euclid(146_097);
-    let day = days.rem_euclid(146_097);
-    let year = (day - day / 1460 + day / 36524 - day / 146_096) / 365;
-    let of_year = day - (365 * year + year / 4 - year / 100);
-    let month = (5 * of_year + 2) / 153;
-    let of_month = of_year - (153 * month + 2) / 5 + 1;
-    let (month, next) = if month < 10 {
-        (month + 3, 0)
-    } else {
-        (month - 9, 1)
-    };
-    let year = year + era * 400 + next;
-    let [h, m, s] = [left / 3600, left / 60 % 60, left % 60];
-    format!("{year:04}-{month:02}-{of_month:02}T{h:02}:{m:02}:{s:02}")
 }
 
 /// A folder that holds a survey: what the archive has, what was measured, and the
@@ -54,26 +38,79 @@ pub struct Survey {
     /// Without it there are no scores.
     pub model: Option<Model>,
     pub rules: Rules,
+    pub program: Option<i32>,
+    /// Only images that the archive got since a date (MJD).
+    pub since: f64,
     /// Only these, to share a survey between computers.
     pub detectors: Option<Vec<i32>>,
     /// Only images with their middle this close to a place, all in degrees.
     pub near: Option<([f64; 2], f64)>,
     /// Images measured at the same time.
     pub together: usize,
+    /// The most bytes of images to keep.
+    pub keep: u64,
     /// Detections with a smaller score are not linked. A low score can still turn into
     /// an alert when other exposures have the source too.
     pub least: f64,
-}
-
-/// What a round of work did.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct Round {
-    pub measured: usize,
-    pub failed: usize,
-    pub alerts: usize,
+    pub topic: Option<Topic>,
 }
 
 type Say<'a> = &'a (dyn Fn(String) + Sync);
+
+/// The images that a detector took in a visit, as their names have it.
+type Visit = (String, String);
+
+#[derive(Default)]
+struct Work {
+    known: Vec<Known>,
+    names: HashSet<String>,
+    /// Milliseconds and places among those known, so that the oldest comes first.
+    waiting: BTreeSet<(i64, usize)>,
+    /// To be tried again after the next look at the archive, which did not give them.
+    later: Vec<usize>,
+    refused: HashMap<usize, u32>,
+    /// The visits with images still to be measured: how many, and when the archive had
+    /// the last one (MJD).
+    open: HashMap<Visit, (usize, f64)>,
+    last: bool,
+}
+
+impl Work {
+    fn add(&mut self, image: Known, wanted: bool) {
+        if !self.names.insert(image.name.clone()) {
+            return;
+        }
+        self.known.push(image);
+        if wanted {
+            self.wait_for(self.known.len() - 1);
+        }
+    }
+
+    fn wait_for(&mut self, i: usize) {
+        let image = &self.known[i];
+        let open = self.open.entry(visit(&image.name)).or_default();
+        *open = (open.0 + 1, open.1.max(image.filed));
+        self.waiting
+            .insert(((image.start * 86_400_000.0) as i64, i));
+    }
+
+    /// Notes that an image is done, and tells when the archive had the last one of its
+    /// visit if no other is still to be measured.
+    fn close(&mut self, visit: &Visit) -> Option<f64> {
+        let (left, filed) = self.open.get_mut(visit)?;
+        *left -= 1;
+        let filed = (*left == 0).then_some(*filed);
+        if filed.is_some() {
+            self.open.remove(visit);
+        }
+        filed
+    }
+}
+
+struct Done {
+    visit: Visit,
+    pack: Option<PathBuf>,
+}
 
 impl Survey {
     pub fn new(folder: impl Into<PathBuf>) -> Result<Survey, Error> {
@@ -86,14 +123,18 @@ impl Survey {
             folder,
             model: Some(Model::roman()?),
             rules: Rules::default(),
+            program: None,
+            since: now(),
             detectors: None,
             near: None,
             together: 2,
+            keep: 500_000_000_000,
             least: 0.02,
+            topic: None,
         })
     }
 
-    pub fn catalog(&self) -> PathBuf {
+    fn catalog(&self) -> PathBuf {
         self.folder.join("catalog.jsonl")
     }
 
@@ -111,131 +152,219 @@ impl Survey {
         self.pack(name).exists() || self.failure(name).exists()
     }
 
-    /// Asks the archive for what it got after the last image of the catalog, or after
-    /// a date. Gives how many are new.
-    pub fn search(&self, program: i32, since: &str) -> Result<usize, Error> {
-        append(&self.catalog(), self.archive.search(program, since)?)
-    }
-
-    /// The images filed since a date (MJD) that have earlier ones and are not measured,
-    /// in the order that they were taken.
-    pub fn waiting(&self, program: i32, since: f64) -> Result<Vec<(String, Job)>, Error> {
-        let known: Vec<Known> = read(&self.catalog())?;
-        let new = known.iter().filter(|image| {
-            image.program == program
-                && image.filed >= since
-                && self
-                    .detectors
-                    .as_ref()
-                    .is_none_or(|own| own.contains(&image.detector))
-                && self.near.is_none_or(|(place, radius)| {
-                    separation(unit_vector(place), image.middle()) <= 3600.0 * radius
-                })
-                && !self.done(&image.name)
-        });
-        let mut jobs: Vec<(f64, String, Job)> = new
-            .filter_map(|image| {
-                Some((
-                    image.start,
-                    image.name.clone(),
-                    plan(image, &known, &self.rules)?,
-                ))
+    fn wants(&self, image: &Known) -> bool {
+        self.program.is_none_or(|program| image.program == program)
+            && image.filed >= self.since
+            && self
+                .detectors
+                .as_ref()
+                .is_none_or(|own| own.contains(&image.detector))
+            && self.near.is_none_or(|(place, radius)| {
+                separation(unit_vector(place), image.middle()) <= 3600.0 * radius
             })
-            .collect();
-        jobs.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        Ok(jobs.into_iter().map(|(_, name, job)| (name, job)).collect())
+            && !self.done(&image.name)
     }
 
-    /// Measures images. When all of a detector's exposures of a visit are done, links
-    /// what they show and writes the alerts.
-    pub fn round(&self, jobs: &[(String, Job)], say: Say) -> Result<Round, Error> {
+    /// Measures the images that the archive has and, unless this is done only `once`,
+    /// those that it gets, each as soon as it is there. When all of a detector's
+    /// exposures of a visit are measured, links what they show and sends the alerts.
+    pub fn run(&self, once: bool, say: Say) -> Result<(), Error> {
+        let mut work = Work::default();
+        for image in read(&self.catalog())? {
+            let wanted = self.wants(&image);
+            work.add(image, wanted);
+        }
         let mut store = Store::open(&self.folder.join("store.sqlite"))?;
         let Some(model) = &self.model else {
             return Err(Error::Input("alerts need a model".into()));
         };
         let packets = Packets::new(model.threshold, &model.name)?;
-        let mut visits: HashMap<(&str, &str), usize> = HashMap::new();
-        for (name, _) in jobs {
-            *visits.entry(visit(name)).or_insert(0) += 1;
-        }
-        self.each(jobs, say, |round, name| {
-            let left = visits.entry(visit(name)).or_default();
-            *left -= 1;
-            if *left == 0 {
-                store.add(&ready(self.packs()?, &visits), self.least)?;
-                let folder = self.folder.join("alerts");
-                round.alerts += send(&mut store, &packets, &folder, model.threshold)?;
+        let mut packs: HashMap<Visit, Vec<PathBuf>> = HashMap::new();
+        for path in self.packs()? {
+            let name = path.file_stem().unwrap_or_default().to_string_lossy();
+            if store.image(&name)?.is_none() {
+                packs.entry(visit(&name)).or_default().push(path);
             }
-            Ok(())
-        })
-    }
+        }
+        let whole: Vec<Visit> = packs.keys().cloned().collect();
+        let whole = whole.iter().filter(|visit| !work.open.contains_key(visit));
+        let whole: Vec<PathBuf> = whole.filter_map(|v| packs.remove(v)).flatten().collect();
+        store.add(&whole, self.least)?;
 
-    /// Measures images and nothing else, so that many computers can share a folder.
-    pub fn measure(&self, jobs: &[(String, Job)], say: Say) -> Result<Round, Error> {
-        self.each(jobs, say, |_, _| Ok(()))
-    }
-
-    /// Measures images, some at the same time, and calls `after` when one is done.
-    fn each<'j>(
-        &self,
-        jobs: &'j [(String, Job)],
-        say: Say,
-        mut after: impl FnMut(&mut Round, &'j str) -> Result<(), Error>,
-    ) -> Result<Round, Error> {
-        let mut round = Round::default();
-        let queue = Mutex::new(jobs.iter());
-        let (send_done, done) = channel();
+        let (work, more) = (Mutex::new(work), Condvar::new());
         std::thread::scope(|scope| {
+            let (send_done, done) = channel();
             for _ in 0..self.together.max(1) {
                 let send_done = send_done.clone();
-                let queue = &queue;
-                scope.spawn(move || {
-                    loop {
-                        let next = queue.lock().ok().and_then(|mut queue| queue.next());
-                        let Some((name, job)) = next else { break };
-                        if send_done.send((name, self.one(name, job, say))).is_err() {
-                            break;
-                        }
-                    }
-                });
+                scope.spawn(|| self.work(&work, &more, send_done, say));
             }
             drop(send_done);
-            for (name, good) in done {
-                if good {
-                    round.measured += 1;
-                } else {
-                    round.failed += 1;
+            scope.spawn(|| self.look(&work, &more, once, say));
+            let result = (|| {
+                loop {
+                    match done.recv_timeout(PAUSE) {
+                        Ok(Done { visit, pack }) => {
+                            packs.entry(visit.clone()).or_default().extend(pack);
+                            let Some(filed) = lock(&work).close(&visit) else {
+                                continue;
+                            };
+                            let packs = packs.remove(&visit).unwrap_or_default();
+                            store.add(&packs, self.least)?;
+                            let sent = self.send(&mut store, &packets, say)?;
+                            if !packs.is_empty() {
+                                let minutes = 1440.0 * (now() - filed);
+                                let (visit, left) = (visit.0, lock(&work).waiting.len());
+                                say(format!(
+                                    "{visit}: {sent} alerts {minutes:.1} minutes after the archive had it, {left} images left"
+                                ));
+                            }
+                            self.tidy(self.keep)?;
+                        }
+                        Err(RecvTimeoutError::Timeout) => {
+                            _ = self.send(&mut store, &packets, say)?
+                        }
+                        Err(RecvTimeoutError::Disconnected) => return Ok(()),
+                    }
                 }
-                after(&mut round, name)?;
-            }
-            Ok(round)
+            })();
+            let mut work = lock(&work);
+            work.last = true;
+            work.waiting.clear();
+            more.notify_all();
+            result
         })
     }
 
-    /// Measures an image and says whether that worked.
-    fn one(&self, name: &str, job: &Job, say: Say) -> bool {
+    /// Sends what was not sent yet. Without an answer from the brokers it is kept for
+    /// later, as they may come back.
+    fn send(&self, store: &mut Store, packets: &Packets, say: Say) -> Result<usize, Error> {
+        let (folder, topic) = (self.folder.join("alerts"), self.topic.as_ref());
+        match send(store, packets, &folder, topic, packets.threshold) {
+            Err(Error::Kafka(why)) => {
+                say(format!("alerts are kept until Kafka takes them: {why}"));
+                Ok(0)
+            }
+            sent => sent,
+        }
+    }
+
+    fn look(&self, work: &Mutex<Work>, more: &Condvar, once: bool, say: Say) {
+        loop {
+            let filed = |work: &Work| work.known.iter().map(|i| i.filed).fold(0.0, f64::max);
+            let last = filed(&lock(work));
+            let from = BEGINNING.max(last - OVERLAP);
+            match self.archive.search(self.program, &date(from)) {
+                Ok(found) => {
+                    match append(&self.catalog(), &found) {
+                        Ok(0) => {}
+                        Ok(new) => say(format!("{new} new images")),
+                        Err(why) => say(format!("the catalog could not be written: {why}")),
+                    }
+                    let found = found.into_iter().map(|image| (self.wants(&image), image));
+                    let found: Vec<(bool, Known)> = found.collect();
+                    let mut work = lock(work);
+                    for (wanted, image) in found {
+                        work.add(image, wanted);
+                    }
+                }
+                Err(why) => say(format!("no answer from the archive: {why}")),
+            }
+            let mut work = lock(work);
+            for i in std::mem::take(&mut work.later) {
+                work.wait_for(i);
+            }
+            work.last |= once;
+            more.notify_all();
+            let wait = |work: MutexGuard<'_, Work>| -> bool {
+                let ended = more.wait_timeout_while(work, PAUSE, |work| !work.last);
+                ended.map_or(true, |(work, _)| work.last)
+            };
+            if wait(work) {
+                return;
+            }
+        }
+    }
+
+    fn work(&self, work: &Mutex<Work>, more: &Condvar, done: Sender<Done>, say: Say) {
+        loop {
+            let (i, image, job) = {
+                let nothing = |work: &mut Work| work.waiting.is_empty() && !work.last;
+                let waited = more.wait_while(lock(work), nothing);
+                let mut work = waited.unwrap_or_else(PoisonError::into_inner);
+                let Some((_, i)) = work.waiting.pop_first() else {
+                    return;
+                };
+                let image = work.known[i].clone();
+                let job = plan(&image, &work.known, &self.rules);
+                (i, image, job)
+            };
+            let pack = job.and_then(|job| match self.one(&image.name, &job, say) {
+                Ok(pack) => Some(pack),
+                Err(Error::Archive(_) | Error::Io(_)) => {
+                    let mut work = lock(work);
+                    let times = work.refused.entry(i).or_default();
+                    *times += 1;
+                    if *times < TRIES {
+                        work.later.push(i);
+                    }
+                    None
+                }
+                Err(_) => None,
+            });
+            let visit = visit(&image.name);
+            if done.send(Done { visit, pack }).is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Measures images and nothing else, so that many computers can share a folder. Gives
+    /// how many were measured and how many failed.
+    pub fn measure(&self, jobs: &[(String, Job)], say: Say) -> [usize; 2] {
+        let queue = Mutex::new(jobs.iter());
+        let next = || queue.lock().unwrap_or_else(PoisonError::into_inner).next();
+        let work = || {
+            let mut done = [0; 2];
+            while let Some((name, job)) = next() {
+                done[usize::from(self.one(name, job, say).is_err())] += 1;
+            }
+            done
+        };
+        std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..self.together.max(1))
+                .map(|_| scope.spawn(work))
+                .collect();
+            let done = threads.into_iter().filter_map(|thread| thread.join().ok());
+            done.fold([0; 2], |a, b| [a[0] + b[0], a[1] + b[1]])
+        })
+    }
+
+    fn one(&self, name: &str, job: &Job, say: Say) -> Result<PathBuf, Error> {
         let get = |file: &str| self.archive.get(file);
+        let path = self.pack(name);
         let work = || {
             let pack = measure(job, self.model.as_ref(), &get, &|_| {})?;
-            pack.write(&self.pack(name)).map(|()| pack.header)
+            pack.write(&path).map(|()| pack.header)
         };
         // A panic in one image must not stop the survey.
         let done = catch_unwind(AssertUnwindSafe(work))
             .unwrap_or_else(|_| Err(Error::Input("the program panicked".into())));
-        match &done {
-            Ok(header) => say(header.to_string()),
+        match done {
+            Ok(header) => {
+                say(header.to_string());
+                Ok(path)
+            }
             Err(why) => {
                 say(format!("{name} failed: {why}"));
                 // The archive may answer later.
                 if !matches!(why, Error::Archive(_) | Error::Io(_)) {
                     std::fs::write(self.failure(name), why.to_string()).ok();
                 }
+                Err(why)
             }
         }
-        done.is_ok()
     }
 
-    /// All that was measured, by this run or one that was stopped before it linked them.
     fn packs(&self) -> Result<Vec<PathBuf>, Error> {
         let files = read_dir(self.folder.join("packs"))?;
         let mut packs = files
@@ -271,30 +400,32 @@ impl Survey {
     }
 }
 
+fn lock(work: &Mutex<Work>) -> MutexGuard<'_, Work> {
+    work.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// The part of an image's name that its visit, detector and filter share with it.
-fn visit(name: &str) -> (&str, &str) {
+fn visit(name: &str) -> Visit {
     let (visit, rest) = name.split_once('_').unwrap_or((name, ""));
-    (visit, rest.split_once('_').map_or("", |(_, rest)| rest))
+    let rest = rest.split_once('_').map_or("", |(_, rest)| rest);
+    (visit.into(), rest.into())
 }
 
-/// Those of visits that no exposure is still to come of.
-fn ready(mut packs: Vec<PathBuf>, left: &HashMap<(&str, &str), usize>) -> Vec<PathBuf> {
-    packs.retain(|path| {
-        let name = path.file_stem().unwrap_or_default().to_string_lossy();
-        left.get(&visit(&name)).is_none_or(|left| *left == 0)
-    });
-    packs
-}
-
-/// Writes a file of alerts for each image with detections that none was written for.
-/// Gives their number.
+/// Sends alerts for the detections that none was sent for, to a topic if there is one,
+/// and writes a file of them for each image. Gives their number.
 pub fn send(
     store: &mut Store,
     packets: &Packets,
     folder: &Path,
+    topic: Option<&Topic>,
     threshold: f64,
 ) -> Result<usize, Error> {
-    let write = |image: &str, _: &[Source], alerts| {
+    let write = |image: &str, sources: &[Source], alerts: Vec<Value>| {
+        if let Some(topic) = topic {
+            let all = sources.par_iter().zip(&alerts);
+            let messages = all.map(|(s, alert)| Ok((s.object, packets.message(alert.clone())?)));
+            topic.send(&messages.collect::<Result<Vec<_>, Error>>()?)?;
+        }
         // More may follow when later exposures confirm others of its detections.
         let mut path = folder.join(format!("{image}.avro"));
         let mut more = 1;
@@ -373,17 +504,39 @@ pub fn read(path: &Path) -> Result<Vec<Known>, Error> {
 }
 
 /// Adds images to a catalog and gives how many it did not have.
-pub fn append(path: &Path, found: Vec<Known>) -> Result<usize, Error> {
+pub fn append(path: &Path, found: &[Known]) -> Result<usize, Error> {
     let mut names: HashSet<String> = read(path)?.into_iter().map(|image| image.name).collect();
     let mut file = File::options().create(true).append(true).open(path)?;
     let mut new = 0;
     for image in found {
         if names.insert(image.name.clone()) {
-            file.write_all(format!("{}\n", serde_json::to_string(&image)?).as_bytes())?;
+            file.write_all(format!("{}\n", serde_json::to_string(image)?).as_bytes())?;
             new += 1;
         }
     }
     Ok(new)
+}
+
+/// A date (MJD) as the archive writes it.
+pub fn date(mjd: f64) -> String {
+    let seconds = (mjd * 86400.0).floor() as i64;
+    let (days, left) = (seconds.div_euclid(86400), seconds.rem_euclid(86400));
+    // Days from 1 March of the year 0, so that leap days end a year.
+    let days = days + 678_881;
+    let era = days.div_euclid(146_097);
+    let day = days.rem_euclid(146_097);
+    let year = (day - day / 1460 + day / 36524 - day / 146_096) / 365;
+    let of_year = day - (365 * year + year / 4 - year / 100);
+    let month = (5 * of_year + 2) / 153;
+    let of_month = of_year - (153 * month + 2) / 5 + 1;
+    let (month, next) = if month < 10 {
+        (month + 3, 0)
+    } else {
+        (month - 9, 1)
+    };
+    let year = year + era * 400 + next;
+    let [h, m, s] = [left / 3600, left / 60 % 60, left % 60];
+    format!("{year:04}-{month:02}-{of_month:02}T{h:02}:{m:02}:{s:02}")
 }
 
 #[cfg(test)]
@@ -406,14 +559,32 @@ mod tests {
 
     #[test]
     fn a_visit_waits_for_its_exposures() {
-        let pack = |name: &str| PathBuf::from(format!("packs/{name}.pack"));
-        let first = pack("r0140001063001001014_0001_wfi07_f146");
-        let other = pack("r0140001063001001014_0001_wfi08_f146");
-        let packs = vec![first.clone(), other.clone()];
-        let second = "r0140001063001001014_0002_wfi07_f146";
-        let mut left = HashMap::from([(visit(second), 1)]);
-        assert_eq!(ready(packs.clone(), &left), [other]);
-        left.insert(visit(second), 0);
-        assert_eq!(ready(packs.clone(), &left), packs);
+        let image = |name: &str, start: f64| Known {
+            name: name.into(),
+            program: 1400,
+            detector: 7,
+            band: "F146".into(),
+            start,
+            filed: start + 0.1,
+            exposure_time: None,
+            corners: Vec::new(),
+        };
+        let first = image("r0140001063001001014_0001_wfi07_f146", 100.0);
+        let second = image("r0140001063001001014_0002_wfi07_f146", 100.01);
+        let other = image("r0140001063001001014_0001_wfi08_f146", 99.0);
+        let mut work = Work::default();
+        for image in [&second, &first, &first, &other] {
+            work.add(image.clone(), true);
+        }
+        let order: Vec<&str> = work
+            .waiting
+            .iter()
+            .map(|(_, i)| work.known[*i].name.as_str())
+            .collect();
+        assert_eq!(order, [&other.name, &first.name, &second.name]);
+        assert_eq!(work.close(&visit(&first.name)), None);
+        assert_eq!(work.close(&visit(&other.name)), Some(other.filed));
+        assert_eq!(work.close(&visit(&second.name)), Some(second.filed));
+        assert!(work.open.is_empty());
     }
 }

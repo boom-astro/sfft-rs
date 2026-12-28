@@ -3,10 +3,10 @@
 Alerts for what changed on the sky, from the calibrated images of the Roman Space Telescope that enter the public archive at [MAST](https://archive.stsci.edu). It looks for new images, subtracts earlier ones of the same sky, scores what is left, links it to objects and writes alerts in the format of [RAPID](https://github.com/Caltech-IPAC/rapid), so that brokers that read RAPID's alerts read these too. It runs on CPUs and needs nothing but the images.
 
 ```
-sfft-alerts watch 1400 survey --since 2026-12-28T00:00:00
+sfft-alerts watch all survey --since 2026-12-28T00:00:00 --kafka kafka.properties
 ```
 
-makes alerts for each image of program 1400 that the archive gets from that date on, until it is stopped. If it is started again, it goes on where it was. The folder `survey` then holds
+makes alerts for each image that the archive gets from that date on, until it is stopped, and sends them to Kafka. If it is started again, it goes on where it was. The number of a program in place of `all` takes only its images. The folder `survey` then holds
 
 | | |
 |---|---|
@@ -17,6 +17,15 @@ makes alerts for each image of program 1400 that the archive gets from that date
 | `images/` | images from the archive, up to 500 GB of them (`--keep`) |
 
 `--detectors 1,2,3` takes some of the 18 detectors, to share a survey between computers, and `--near 36.5,-4.6,0.5` takes a part of the sky, here within half a degree.
+
+## Kafka
+
+`--kafka` takes a client properties file, the same as RAPID gives to those who read its alerts, with at least `bootstrap.servers=HOST:PORT`. `--topic` names the topic, `roman_alerts` if it is left out.
+
+- Each alert is a message of its own, in the same form as RAPID's: a zero byte, the number of the schema (10) in four bytes, and the alert in Avro without its schema. A consumer of RAPID's alerts reads them as they are.
+- The key is the number of the object, so the alerts of one object stay in order.
+- An alert counts as sent once the brokers have it. If they do not answer, the images go on being measured, and what waits is sent when they are back. If the program is stopped between the two, some alerts can come twice, with the same `diaSourceId`.
+- Images are measured side by side as they come, the oldest first, and the alerts of a visit are sent when a detector's last exposure of it is measured. The archive is asked for new images every minute.
 
 ## How it works
 
@@ -94,11 +103,11 @@ All exposures of a visit should get the same sources. Everything else that is fo
 
 ## The alerts
 
-They follow version 00.10 of RAPID's schemas, which are in [`schema`](schema) with their licence. Fluxes are in nanojanskys. What differs:
+They follow version 00.10 of RAPID's schemas, which are in [`schema`](schema) with their license. Fluxes are in nanojanskys. What differs:
 
 - Numbers of objects and detections start at 8 000 000 000 000 000, so that they cannot be mistaken for RAPID's.
 - `pipelineVersion` starts with `sfft-alerts`, and `reliabilityVersion` names the model.
-- Matches with catalogues of stars, galaxies and solar system objects are left empty.
+- Matches with catalogs of stars, galaxies and solar system objects are left empty.
 - `prvDiaForcedSources` has the flux of the object in every image before the alert.
 
 ## Limits

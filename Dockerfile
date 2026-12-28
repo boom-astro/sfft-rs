@@ -3,6 +3,7 @@
 # package sfft_rs, and `gpu` adds the library that sfft_rs needs to use a GPU: docker build --target cpu|gpu .
 FROM rust:1.91-slim-bookworm AS build
 COPY --from=ghcr.io/astral-sh/uv:0.11 /uv /usr/local/bin/
+RUN apt-get update && apt-get install -y --no-install-recommends g++ make perl && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY . .
 RUN cargo build --release --locked -p forced-phot -p sfft-alerts

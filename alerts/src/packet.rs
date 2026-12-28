@@ -28,15 +28,15 @@ const HEADERS: usize = 1000;
 /// Writes alerts in the format of RAPID, so that brokers read both.
 pub struct Packets {
     schemas: Vec<Schema>,
-    threshold: f64,
+    /// The least score of a real detection.
+    pub threshold: f64,
     model: String,
     /// Of images with earlier detections, as many alerts have the same.
     headers: Mutex<HashMap<i64, Arc<Header>>>,
 }
 
 impl Packets {
-    /// `threshold` is the least score of a real detection, and `model` names what gave
-    /// the scores.
+    /// `model` names what gave the scores.
     pub fn new(threshold: f64, model: &str) -> Result<Packets, Error> {
         let parts = [
             include_str!("../schema/diaSource.avsc"),
