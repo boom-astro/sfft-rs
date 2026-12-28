@@ -41,7 +41,7 @@ pub struct Quality {
 /// Why a reference was not used.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum Unused {
-    #[error("too little of the same sky")]
+    #[error("too little of the same sky, or too few stars in it")]
     Elsewhere,
     #[error("{found} of {expected} stars are where they should be")]
     Stars { expected: usize, found: usize },

@@ -143,6 +143,14 @@ pub struct Point {
     pub error: f64,
 }
 
+/// All that is known of an object, in the order of time.
+#[derive(Debug, Clone, PartialEq)]
+pub struct History {
+    pub object: Object,
+    pub sources: Vec<Source>,
+    pub points: Vec<Point>,
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Store, Error> {
         Self::with(Connection::open(path)?)
@@ -356,6 +364,14 @@ impl Store {
         let mut ask = self.db.prepare_cached(&sql)?;
         let rows = ask.query_map([object], as_source)?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn history(&self, object: i64) -> Result<History, Error> {
+        Ok(History {
+            object: self.object(object)?,
+            sources: self.sources(object)?,
+            points: self.points(object)?,
+        })
     }
 
     /// The flux of an object in every image, in the order of time.

@@ -194,7 +194,10 @@ fn a_new_source_becomes_an_alert() {
 
     let packets = Packets::new(0.5, "test").unwrap();
     let pack = Pack::read(&last.image.pack).unwrap();
-    let alert = packets.alert(&store, last, &pack, 61_376.0).unwrap();
+    let shown = Pack::shown(&last.image.pack, &[last.candidate]).unwrap();
+    assert_eq!(shown.1[last.candidate], pack.cutouts[last.candidate]);
+    let history = store.history(last.object).unwrap();
+    let alert = packets.alert(last, &history, &shown, 61_376.0).unwrap();
     let message = packets.message(alert.clone()).unwrap();
     assert_eq!(message[..5], [0, 0, 0, 0, 10]);
     let datum = apache_avro::from_avro_datum(packets.schema(), &mut &message[5..], None);

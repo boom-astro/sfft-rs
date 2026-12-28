@@ -1,7 +1,6 @@
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use apache_avro::types::Value;
 use apache_avro::{Codec, DeflateSettings, Schema, Writer, to_avro_datum};
@@ -9,7 +8,7 @@ use serde_json::{Map, json};
 
 use crate::healpix::cell;
 use crate::pack::Cutouts;
-use crate::store::{FIRST, Object, Point, Source, Store, Stored};
+use crate::store::{FIRST, History, Object, Point, Source, Stored};
 use crate::{Error, Header, Name, Pack};
 
 /// The version of RAPID's packets that these are.
@@ -32,7 +31,7 @@ pub struct Packets {
     threshold: f64,
     model: String,
     /// Of images with earlier detections, as many alerts have the same.
-    headers: RefCell<HashMap<i64, Rc<Header>>>,
+    headers: Mutex<HashMap<i64, Arc<Header>>>,
 }
 
 impl Packets {
@@ -65,7 +64,7 @@ impl Packets {
             schemas: vec![Schema::parse(&whole)?],
             threshold,
             model: model.into(),
-            headers: RefCell::default(),
+            headers: Mutex::default(),
         })
     }
 
@@ -73,17 +72,20 @@ impl Packets {
         &self.schemas[0]
     }
 
-    /// The alert for a detection. `now` is the time (MJD).
+    /// The alert for a detection, with the history of its object and what [`Pack::shown`]
+    /// gives for its image. `now` is the time (MJD).
     pub fn alert(
         &self,
-        store: &Store,
         source: &Source,
-        pack: &Pack,
+        history: &History,
+        (header, cutouts): &(Header, Vec<Cutouts>),
         now: f64,
     ) -> Result<Value, Error> {
-        let object = store.object(source.object)?;
-        let detections = store.sources(source.object)?;
-        let points = store.points(source.object)?;
+        let History {
+            object,
+            sources: detections,
+            points,
+        } = history;
         let past = |mjd: f64| mjd <= source.image.mjd;
         let mut before: Vec<&Source> = detections
             .iter()
@@ -102,17 +104,17 @@ impl Packets {
             "pipelineVersion": concat!("sfft-alerts ", env!("CARGO_PKG_VERSION")),
             "timeProcessedMjd": now,
             "diaSourceId": source.id,
-            "diaSource": self.detection(source, &pack.header, now),
+            "diaSource": self.detection(source, header, now),
             "prvDiaSources": history,
-            "diaObject": statistics(&object, &seen, points.len()),
-            "prvDiaForcedSources": recent.iter().map(|p| forced(p, &object, now)).collect::<Vec<_>>(),
+            "diaObject": statistics(object, &seen, points.len()),
+            "prvDiaForcedSources": recent.iter().map(|p| forced(p, object, now)).collect::<Vec<_>>(),
         });
         let Value::Map(mut alert) = Value::from(alert) else {
             return Err(Error::Input("an alert is no record".into()));
         };
-        let cutouts = pack.cutouts.get(source.candidate);
+        let cutouts = cutouts.get(source.candidate);
         if let Some(cutouts) = cutouts.filter(|cutouts| cutouts.side > 0) {
-            let [science, reference, difference] = fits(cutouts, source, &pack.header);
+            let [science, reference, difference] = fits(cutouts, source, header);
             for (key, file) in [
                 ("cutoutScience", science),
                 ("cutoutReference", reference),
@@ -124,15 +126,16 @@ impl Packets {
         Ok(Value::Map(alert).resolve(self.schema())?)
     }
 
-    fn header(&self, image: &Stored) -> Result<Rc<Header>, Error> {
-        let mut headers = self.headers.borrow_mut();
-        if let Some(header) = headers.get(&image.id) {
+    fn header(&self, image: &Stored) -> Result<Arc<Header>, Error> {
+        let headers = || self.headers.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(header) = headers().get(&image.id) {
             return Ok(header.clone());
         }
+        let header = Arc::new(Pack::header(&image.pack)?);
+        let mut headers = headers();
         if headers.len() >= HEADERS {
             headers.clear();
         }
-        let header = Rc::new(Pack::header(&image.pack)?);
         headers.insert(image.id, header.clone());
         Ok(header)
     }

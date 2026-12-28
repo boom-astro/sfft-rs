@@ -262,6 +262,20 @@ impl Pack {
         read_json(&mut opened(path)?)
     }
 
+    /// What a file says about its image, with the cutouts of some candidates. Those of
+    /// others are empty.
+    pub fn shown(path: &Path, some: &[usize]) -> Result<(Header, Vec<Cutouts>), Error> {
+        let mut from = opened(path)?;
+        let header: Header = read_json(&mut from)?;
+        for _ in 0..4 {
+            let mut length = [0; 8];
+            from.read_exact(&mut length)?;
+            from.seek_relative(u64::from_le_bytes(length) as i64)?;
+        }
+        let cutouts = cutouts(&block(&mut from)?, header.noise, |i| some.contains(&i))?;
+        Ok((header, cutouts))
+    }
+
     pub fn read(path: &Path) -> Result<Pack, Error> {
         let mut from = opened(path)?;
         let header: Header = read_json(&mut from)?;
@@ -278,28 +292,7 @@ impl Pack {
         let ratio = ndarray::Zip::from(&low)
             .and(&high)
             .par_map_collect(|low, high| i16::from_le_bytes([*low, *high]));
-        let noise = header.noise as f32;
-        let mut cutouts = Vec::new();
-        let bytes = inflated(&block(&mut from)?)?;
-        let mut rest = &bytes[..];
-        while let Some((side, after)) = rest.split_first_chunk::<4>() {
-            let side = u32::from_le_bytes(*side) as usize;
-            let short = || Error::Input("a cutout is cut short".into());
-            let (values, after) = after.split_at_checked(6 * side * side).ok_or_else(short)?;
-            let values = values
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|b| match i16::from_le_bytes(*b) {
-                    i16::MIN => f32::NAN,
-                    v => (f32::from(v) / FINE).sinh() * noise,
-                });
-            cutouts.push(Cutouts {
-                side,
-                values: values.collect(),
-            });
-            rest = after;
-        }
+        let cutouts = cutouts(&block(&mut from)?, header.noise, |_| true)?;
         Ok(Pack {
             header,
             ratio,
@@ -308,6 +301,36 @@ impl Pack {
             cutouts,
         })
     }
+}
+
+fn cutouts(
+    block: &[u8],
+    noise: f64,
+    wanted: impl Fn(usize) -> bool,
+) -> Result<Vec<Cutouts>, Error> {
+    let bytes = inflated(block)?;
+    let mut rest = &bytes[..];
+    let mut cutouts = Vec::new();
+    while let Some((side, after)) = rest.split_first_chunk::<4>() {
+        let side = u32::from_le_bytes(*side) as usize;
+        let short = || Error::Input("a cutout is cut short".into());
+        let (values, after) = after.split_at_checked(6 * side * side).ok_or_else(short)?;
+        rest = after;
+        if !wanted(cutouts.len()) {
+            cutouts.push(Cutouts::default());
+            continue;
+        }
+        let steps = values.as_chunks::<2>().0.iter();
+        let values = steps.map(|b| match i16::from_le_bytes(*b) {
+            i16::MIN => f32::NAN,
+            v => (f32::from(v) / FINE).sinh() * noise as f32,
+        });
+        cutouts.push(Cutouts {
+            side,
+            values: values.collect(),
+        });
+    }
+    Ok(cutouts)
 }
 
 fn opened(path: &Path) -> Result<BufReader<File>, Error> {

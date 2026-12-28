@@ -9,10 +9,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use apache_avro::types::Value;
 use phot::{separation, unit_vector};
+use rayon::prelude::*;
 
 use crate::{
     Archive, Error, Job, Known, Model, Pack, Packets, Rules, Source, Store, measure, plan,
 };
+
+/// Images whose alerts are made at the same time.
+const AT_ONCE: usize = 16;
 
 /// Unix time in days, as MJD.
 pub fn now() -> f64 {
@@ -315,11 +319,11 @@ pub fn send_each(
         let day = date(sources[0].image.mjd)[..10].replace('-', "");
         let folder = folder.join(day);
         create_dir_all(&folder)?;
-        for (source, alert) in sources.iter().zip(alerts) {
+        let all = sources.par_iter().zip(alerts);
+        all.try_for_each(|(source, alert)| {
             let path = folder.join(format!("{}.avro", source.id));
-            std::fs::write(path, packets.message(alert)?)?;
-        }
-        Ok(())
+            Ok(std::fs::write(path, packets.message(alert)?)?)
+        })
     };
     send_with(store, packets, threshold, write)
 }
@@ -334,16 +338,25 @@ fn send_with(
 ) -> Result<usize, Error> {
     let when = now();
     let waiting = store.unsent(threshold)?;
-    for of_image in waiting.chunk_by(|a, b| a.image.id == b.image.id) {
-        let image = &of_image[0].image;
-        let pack = Pack::read(&image.pack)?;
-        let alerts = of_image
-            .iter()
-            .map(|s| packets.alert(store, s, &pack, when));
-        let alerts = alerts.collect::<Result<Vec<_>, _>>()?;
-        write(&image.name, of_image, alerts)?;
-        let ids: Vec<i64> = of_image.iter().map(|s| s.id).collect();
-        store.sent(&ids, when)?;
+    let images: Vec<&[Source]> = waiting.chunk_by(|a, b| a.image.id == b.image.id).collect();
+    for some in images.chunks(AT_ONCE) {
+        let shown = some.par_iter().map(|of_image| {
+            let candidates: Vec<usize> = of_image.iter().map(|s| s.candidate).collect();
+            Pack::shown(&of_image[0].image.pack, &candidates)
+        });
+        let shown = shown.collect::<Result<Vec<_>, _>>()?;
+        for (of_image, shown) in some.iter().zip(&shown) {
+            let histories = of_image.iter().map(|s| store.history(s.object));
+            let histories = histories.collect::<Result<Vec<_>, _>>()?;
+            let alerts = of_image
+                .par_iter()
+                .zip(&histories)
+                .map(|(s, history)| packets.alert(s, history, shown, when))
+                .collect::<Result<Vec<_>, _>>()?;
+            write(&of_image[0].image.name, of_image, alerts)?;
+            let ids: Vec<i64> = of_image.iter().map(|s| s.id).collect();
+            store.sent(&ids, when)?;
+        }
     }
     Ok(waiting.len())
 }

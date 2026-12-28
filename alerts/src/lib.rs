@@ -43,6 +43,6 @@ pub use plan::{Known, Rules, plan};
 pub use plate::Plate;
 pub use score::Model;
 pub use shape::{Fitted, Shape};
-pub use store::{Area, Object, Point, Source, Store, Stored};
+pub use store::{Area, History, Object, Point, Source, Store, Stored};
 pub use subtract::{Quality, Subtracted, Subtraction, Unused};
 pub use watch::{Round, Survey, append, date, now, read, send, send_each};
