@@ -8,6 +8,9 @@ use crate::sky::median;
 /// units of the sky noise if it is as sharp as `SHARP`.
 const DETECTED: f64 = 5.0;
 const BRIGHT: f64 = 50.0;
+/// Where fewer stars than this are bright, their peaks may be this low.
+const ENOUGH: usize = 50;
+const DIM: f64 = 10.0;
 // Lengths are in pixels, for a PSF whose scale is 1.
 /// The distance to another source of more than this share of a star's brightness,
 /// and to a bad pixel.
@@ -45,7 +48,7 @@ pub fn find(image: ArrayView2<f32>, noise: f64, sources: &[Source], width: f64) 
     let (reach, clean) = (reach(scale), (CLEAN * scale).round() as usize);
     let peak_share = PEAK_SHARE * (SHARP / width).powi(2);
     // A wider star is as well measured with a lower peak.
-    let bright = BRIGHT * (SHARP / width);
+    let least = |peak: f64| peak * (SHARP / width) * noise;
     let (ny, nx) = image.dim();
     let mut candidates: Vec<(Star, f64)> = sources
         .iter()
@@ -60,23 +63,23 @@ pub fn find(image: ArrayView2<f32>, noise: f64, sources: &[Source], width: f64) 
             let box_of = |r: usize| image.slice(ndarray::s![y - r..=y + r, x - r..=x + r]);
             let peak = f64::from(box_of(1).iter().copied().fold(f32::MIN, f32::max));
             let clean = !box_of(clean).iter().any(|v| v.is_nan());
-            (clean && peak > bright * noise).then(|| {
+            (clean && peak > least(DIM)).then(|| {
                 let flux = peak / peak_share;
                 (Star { at, flux }, core_share(box_of(reach), at, scale))
             })
         })
         .collect();
     candidates.sort_by(|a, b| b.0.flux.total_cmp(&a.0.flux));
-    let skipped = (BRIGHTEST * candidates.len() as f64) as usize;
+    let bright = |c: &(Star, f64)| c.0.flux * peak_share > least(BRIGHT);
+    let first = candidates.partition_point(bright).max(ENOUGH);
+    let skipped = (BRIGHTEST * first.min(candidates.len()) as f64) as usize;
     candidates.drain(..skipped);
-    let Some(typical) = commonest(candidates.iter().map(|c| c.1)) else {
+    let Some(typical) = commonest(candidates.iter().take(first).map(|c| c.1)) else {
         return Vec::new();
     };
-    candidates
-        .into_iter()
-        .filter(|(_, share)| (share - typical).abs() < 0.05)
-        .map(|(star, _)| star)
-        .collect()
+    candidates.retain(|(_, share)| (share - typical).abs() < 0.05);
+    candidates.truncate(candidates.partition_point(bright).max(ENOUGH));
+    candidates.into_iter().map(|(star, _)| star).collect()
 }
 
 /// The width of the stars in an image without its sky, as the standard deviation of
@@ -215,14 +218,37 @@ fn core_share(stamp: ArrayView2<f32>, at: [f64; 2], scale: f64) -> f64 {
     if total > 0.0 { light(1.5) / total } else { 0.0 }
 }
 
-/// The commonest core share: galaxies fall below the stars' and hot pixels above.
+/// The core share of the stars: galaxies fall below it and hot pixels above. Deep images
+/// have more galaxies than stars, but spread over many values, so the stars are where
+/// most stand out from the shares on both sides.
 fn commonest(shares: impl Iterator<Item = f64> + Clone) -> Option<f64> {
-    let count = |center: f64| shares.clone().filter(|s| (s - center).abs() < 0.03).count();
-    (0..90)
+    let count = |center: f64| shares.clone().filter(|s| (s - center).abs() < 0.03).count() as f64;
+    (0..110)
         .map(|i| 0.45 + 0.005 * f64::from(i))
-        .map(|center| (count(center), center))
+        .map(|center| {
+            let [below, here, above] = [-0.06, 0.0, 0.06].map(|d| count(center + d));
+            let excess = 2.0 * here - below - above;
+            (
+                excess / (4.0 * here + below + above).max(1.0).sqrt(),
+                center,
+            )
+        })
         .rev()
-        .max_by_key(|c| c.0)
-        .filter(|c| c.0 > 0)
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .filter(|c| c.0 > 0.0)
         .map(|c| c.1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// As many deep Roman images: stars at 0.68, five times as many galaxies below.
+    #[test]
+    fn stars_are_found_among_more_galaxies() {
+        let galaxies = (0..400).map(|i| 0.25 + 0.35 * f64::from(i) / 400.0);
+        let stars = (0..80).map(|i| 0.65 + 0.06 * f64::from(i) / 80.0);
+        let share = commonest(galaxies.chain(stars)).unwrap();
+        assert!((share - 0.68).abs() < 0.02, "{share}");
+    }
 }

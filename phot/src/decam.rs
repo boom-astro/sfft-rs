@@ -30,7 +30,12 @@ pub fn open(path: &Path, mut fits: Fits, position: [f64; 2]) -> Result<Image, Er
     let first = &fits.headers()[0];
     let band = first.text("FILTER")?.split(' ').next().unwrap_or("").into();
     let mjd = first.number("MJD-OBS")? + first.number("EXPTIME")? / 86_400.0 / 2.0;
-    let njy = njy(first.number("MAGZERO")?);
+    let zero_point = first.number("MAGZERO").map_err(|_| {
+        let why = "it has no zero point (MAGZERO), as files for the Legacy Surveys (_ls9, _ls10); \
+                   take the _v1, _v2 or _vx version";
+        Error::Input(why.into())
+    })?;
+    let njy = njy(zero_point);
     let (part, header, wcs) = detector(&fits, position)?;
     let mut data = fits.image(part)?;
 

@@ -16,7 +16,8 @@ const MARGIN: usize = 4;
 /// where the scale is 1.
 const REACH: f64 = 12.0;
 
-const LEAST_STARS: usize = 25;
+/// So many give fluxes within 1% of those with all stars of an image.
+const LEAST_STARS: usize = 12;
 const MOST_STARS: usize = 300;
 const ROUNDS: usize = 8;
 /// How far stars differ from one PSF, as a share of it.

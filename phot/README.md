@@ -25,7 +25,7 @@ Each command takes a line and is answered with a line of JSON, so that a program
 ## How a flux is measured
 
 1. **Sky.** Each image's sky is measured in cells over the whole detector and subtracted. For ZTF and DECam its scatter is the noise, with the noise of the sources' own light from the gain; Roman's files have the noise of each pixel.
-2. **PSF.** Bright, isolated stars of the detector give its PSF, as a smooth curve on a grid finer than the pixels. ZTF and DECam use the 100 stars nearest to the source, because stars change across their detectors. It takes 25 stars.
+2. **PSF.** Bright, isolated stars of the detector give its PSF, as a smooth curve on a grid finer than the pixels. ZTF and DECam use the 100 stars nearest to the source, because stars change across their detectors. It takes 12 stars, which give fluxes within 1% of those with 50 or 150; where few are bright, fainter ones count too.
 3. **Same sky.** The same stars tell whether another image shows the same place, by how much their coordinates differ, and whether their zero points agree. A template that does not match is not used, and pointing errors are taken out.
 4. **Subtraction.** The part of the image around the source is aligned, matched and subtracted with a small kernel that varies over the field. It is fitted to sources without saturated stars, and not to the transient itself.
 5. **Flux.** The PSF is fitted at the position in the difference. If a source is detected there with a signal-to-noise ratio of 10 or more, all images are measured at its centre. Fluxes against several templates are averaged, and so are their errors, because they share the exposure's noise.
@@ -38,9 +38,9 @@ If no exposure is left, because the templates have a bad pixel there or do not m
 
 A zero point holds for a certain part of a star's light, and the PSF is scaled to that part:
 
-- **Roman**: all of it. The share within 10 pixels is that of the [STPSF](https://stpsf.readthedocs.io) model in the image's filter.
+- **Roman**: all of it. The share within 10 pixels is that of the [STPSF](https://stpsf.readthedocs.io) model in the image's filter. The same stars in 99 images of all 18 detectors agree to 0.025 mag.
 - **ZTF**: the flux of IPAC's PSF fits, which the header compares with the light within 7 pixels.
-- **DECam**: all of it. NOIRLab does not say so, so compare fluxes with a catalogue before you rely on them to better than a few percent.
+- **DECam**: all of it. NOIRLab does not say so, and it is not quite right: in one r-band image, 464 stars on ten detectors came out 0.059 mag brighter than in DES DR2, by the same amount at every brightness and colour and with a scatter of 0.013 mag between detectors. Compare fluxes with a catalogue before you rely on them to better than this. The versions for the Legacy Surveys (`_ls9`, `_ls10`) have no zero point and are refused; take `_v1`, `_v2` or `_vx`.
 
 The fluxes have no colour corrections.
 
