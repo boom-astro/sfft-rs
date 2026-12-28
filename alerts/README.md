@@ -54,6 +54,7 @@ makes alerts for each image that the archive gets from that date on, until it is
 | High-latitude survey | 1400 | F213 | 72 | 4 | 0.95 | 0.70 |
 
 - Over all 69 combinations of 22 programs and their filters, the median is 4 false detections per image, and the most is 66.
+- The table is for the model `roman-2`. The one used, `roman-3`, is the mean of it and of a model trained on 166 images of programs 1007, 1008, 1049 and 1400. On other detectors it has a third fewer false detections in the last two programs, about as many in the first two, and the same shares found.
 - Shares count places that no reference covers as not found.
 - What is left of the light of a bright star or galaxy is about 2–4% of it, and its error says so. A new source on a bright nucleus has to be brighter than that.
 - An image with 8 references takes 100 s on one core, or 12 s on 32, and about 3 GB of memory. With several at a time, 64 cores finish one every 4 s.
@@ -96,8 +97,10 @@ The model is in [`model`](model), with the script that trains it. It needs jobs 
 ```
 sfft-alerts fakes images/NAME_cal.asdf 300 250 25000        # the "fakes" of a job
 sfft-alerts measure jobs/NAME.json packs/NAME.pack --model none
-python model/train.py jobs packs model/roman.json --test 7,9
+python model/train.py jobs packs model/roman-4.json --test 7,9 --with model/roman.json
 ```
+
+`--with` takes the mean with an earlier model, which keeps what that one learned from other fields.
 
 All exposures of a visit should get the same sources. Everything else that is found counts as false, but little if it is in more than one of them.
 

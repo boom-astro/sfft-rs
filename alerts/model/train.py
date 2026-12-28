@@ -5,8 +5,9 @@
 JOBS holds the jobs of images with sources added to them, and PACKS what
 `sfft-alerts measure` made of them. Sources that were added are real, and all else is
 false, but counts little if another exposure of the visit has it too. With --test,
-detectors are left out of the training and the shares found in them are printed. Needs
-numpy and xgboost.
+detectors are left out of the training and the shares found in them are printed. With
+--with, the result is the mean with an earlier model, which keeps what that one learned
+from other fields. Needs numpy and xgboost.
 """
 
 import argparse
@@ -147,7 +148,7 @@ def test(model, images, names):
             print(f"  {label}: {', '.join(shares)}")
 
 
-def save(model, names, path):
+def save(model, names, path, earlier=None):
     learner = json.loads(model.save_raw("json"))["learner"]
     base = float(learner["learner_model_param"]["base_score"].strip("[]"))
     trees = []
@@ -170,6 +171,13 @@ def save(model, names, path):
         "base": math.log(base / (1 - base)),
         "trees": trees,
     }
+    if earlier:
+        assert earlier["features"] == names
+        both = model["trees"] + earlier["trees"]
+        for tree in both:
+            leaves = zip(tree["value"], tree["feature"])
+            tree["value"] = [v / 2 if f < 0 else v for v, f in leaves]
+        model |= {"base": (model["base"] + earlier["base"]) / 2, "trees": both}
     path.write_text(json.dumps(model, separators=(",", ":")))
 
 
@@ -179,6 +187,7 @@ def main():
     parser.add_argument("packs", type=Path)
     parser.add_argument("model", type=Path)
     parser.add_argument("--test", default="", help="detectors, such as 7,9")
+    parser.add_argument("--with", type=Path, dest="earlier", help="an earlier model")
     options = parser.parse_args()
 
     names = run("features").decode().split()
@@ -199,7 +208,8 @@ def main():
     if held:
         train = [i for i in images if int(i.detector) not in held]
         test(fit(train, names), [i for i in images if int(i.detector) in held], names)
-    save(fit(images, names), names, options.model)
+    earlier = json.loads(options.earlier.read_text()) if options.earlier else None
+    save(fit(images, names), names, options.model, earlier)
 
 
 if __name__ == "__main__":
