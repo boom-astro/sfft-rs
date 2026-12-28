@@ -88,12 +88,13 @@ impl Decorrelation {
         parts: &[NoisePart],
         kernels: Vec<Array2<f64>>,
     ) -> Result<Self, Error> {
+        let sigmas = sigmas(parts);
         Ok(Decorrelation {
             shape,
-            filter: filter(&blocks.fft, parts, &kernels)?,
+            filter: filter(&blocks.fft, &sigmas, &kernels)?,
             blocks,
             kernels,
-            sigmas: parts.iter().map(|p| p.sigma).collect(),
+            sigmas,
         })
     }
 
@@ -175,24 +176,25 @@ impl Decorrelation {
         for variance in &parts {
             check_shape("a variance image", variance.dim(), self.shape)?;
         }
-        let (fft, shape) = (&self.blocks.fft, self.shape);
-        let squared: Vec<Array2<f64>> = self
-            .kernels
-            .iter()
-            .map(|k| filtered(fft, &fft.kernel(k.view()), &self.filter).mapv(|v| v * v))
-            .collect();
+        let shape = self.shape;
+        let (squared, reach) = self.squares()?;
         // Squares reach less far, so that smaller blocks do.
-        let reach = squared.iter().map(reach).max().unwrap_or(0);
         let own;
-        let (blocks, squared): (_, Vec<Spectrum>) =
-            if self.blocks.is_periodic() || 4 * reach > shape.0.min(shape.1) {
-                let spectra = squared.iter().map(|k| fft.image(k.view()));
-                (&self.blocks, spectra.collect())
+        let blocks = if self.blocks.is_periodic() || 4 * reach > shape.0.min(shape.1) {
+            &self.blocks
+        } else {
+            own = Blocks::new([shape.0, shape.1], reach);
+            &own
+        };
+        let fft = &blocks.fft;
+        let spectrum = |k: &Array2<f64>| {
+            if k.dim() == (fft.n0, fft.n1) {
+                fft.image(k.view())
             } else {
-                own = Blocks::new([shape.0, shape.1], reach);
-                let stamps = squared.iter().map(|k| stamp(k, 2 * reach + 1));
-                (&own, stamps.map(|k| own.fft.kernel(k.view())).collect())
-            };
+                fft.kernel(stamp(k, 2 * reach + 1).view())
+            }
+        };
+        let squared: Vec<Spectrum> = squared.iter().map(spectrum).collect();
         let (parts, missing): (Vec<_>, Vec<_>) = parts.into_iter().map(filled).unzip();
         let pairs: Vec<_> = parts
             .iter()
@@ -204,6 +206,29 @@ impl Decorrelation {
             keep_missing(&mut out, missing);
         }
         Ok(out)
+    }
+
+    /// The squares of what the filter turns each kernel into, on a periodic grid,
+    /// and how far they reach.
+    fn squares(&self) -> Result<(Vec<Array2<f64>>, usize), Error> {
+        let on = |fft: &Fft2, filter: &[f64]| {
+            let square =
+                |k: &Array2<f64>| filtered(fft, &fft.kernel(k.view()), filter).mapv(|v| v * v);
+            let squares: Vec<Array2<f64>> = self.kernels.iter().map(square).collect();
+            let reach = squares.iter().map(reach).max().unwrap_or(0);
+            (squares, reach)
+        };
+        let whole = &self.blocks.fft;
+        let mut side = (2 * widest(&self.kernels)).next_power_of_two().max(PROBE);
+        while side < whole.n0.min(whole.n1) && !self.blocks.is_periodic() {
+            let fft = Fft2::new([side; 2]);
+            let (squares, reach) = on(&fft, &filter(&fft, &self.sigmas, &self.kernels)?);
+            if 4 * reach <= side {
+                return Ok((squares, reach));
+            }
+            side *= 2;
+        }
+        Ok(on(whole, &self.filter))
     }
 }
 
@@ -230,6 +255,16 @@ fn kernels(parts: &[NoisePart]) -> Result<Vec<Array2<f64>>, Error> {
         .collect())
 }
 
+fn sigmas(parts: &[NoisePart]) -> Vec<f64> {
+    parts.iter().map(|p| p.sigma).collect()
+}
+
+/// The longest side of any of the kernels.
+fn widest(kernels: &[Array2<f64>]) -> usize {
+    let sides = kernels.iter().map(|k| k.nrows().max(k.ncols()));
+    sides.max().unwrap_or(0)
+}
+
 /// A few sizes for all reaches, so that a grid serves many images.
 fn room(reach: usize) -> usize {
     if reach <= MAX_REACH {
@@ -241,28 +276,28 @@ fn room(reach: usize) -> usize {
 
 /// How far the filter that decorrelates the noise of `parts` reaches.
 fn filter_reach(parts: &[NoisePart], kernels: &[Array2<f64>]) -> Result<usize, Error> {
-    let widest = kernels.iter().map(|k| k.nrows().max(k.ncols())).max();
-    if widest.is_none_or(|w| w >= PROBE / 2) {
+    if widest(kernels) >= PROBE / 2 {
         return Ok(PROBE);
     }
     let fft = Fft2::new([PROBE, PROBE]);
-    let filter = filter(&fft, parts, kernels)?;
+    let filter = filter(&fft, &sigmas(parts), kernels)?;
     let ones = vec![1.0.into(); filter.len()];
     Ok(reach(&filtered(&fft, &ones, &filter)))
 }
 
-/// The transform of the filter that decorrelates the noise of `parts`.
-fn filter(fft: &Fft2, parts: &[NoisePart], kernels: &[Array2<f64>]) -> Result<Vec<f64>, Error> {
+/// The transform of the filter that decorrelates white noise of each of `sigmas`
+/// after its kernel.
+fn filter(fft: &Fft2, sigmas: &[f64], kernels: &[Array2<f64>]) -> Result<Vec<f64>, Error> {
     let mut power = vec![0.0; fft.n0 * (fft.n1 / 2 + 1)];
     let mut total = 0.0;
-    for (part, kernel) in parts.iter().zip(kernels) {
+    for (sigma, kernel) in sigmas.iter().zip(kernels) {
         check_kernel(kernel.view(), [fft.n0, fft.n1])?;
         let spectrum = fft.kernel(kernel.view());
         power
             .par_iter_mut()
             .zip(&spectrum)
-            .for_each(|(p, k)| *p += part.sigma.powi(2) * k.norm_sqr());
-        total += part.sigma;
+            .for_each(|(p, k)| *p += sigma.powi(2) * k.norm_sqr());
+        total += sigma;
     }
     let floor = (FLOOR * total).powi(2);
     let zero = (power[0] + floor).sqrt();
