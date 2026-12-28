@@ -1,0 +1,205 @@
+//! From simulated images, whose pixels are wider than the PSF, to an alert.
+
+#[path = "../../phot/tests/common/mod.rs"]
+mod common;
+
+use alerts::{Pack, Packets, Store, Subtraction, examine};
+use apache_avro::types::Value;
+use common::Random;
+use ndarray::Array2;
+use phot::{Camera, Exposure, Image, Light, Noise, Wcs};
+use sfft::{Header, Interpolation};
+
+const SIDE: usize = 640;
+const NOISE: f64 = 10.0;
+const WIDTH: f64 = 0.55;
+/// Degrees.
+const PIXEL: f64 = 0.11 / 3600.0;
+
+/// The part of the light of a source in a pixel this far from it along one axis.
+fn part(d: f64, width: f64) -> f64 {
+    const STEPS: usize = 12;
+    let at = |i: usize| (d - 0.5 + (i as f64 + 0.5) / STEPS as f64) / width;
+    let sum: f64 = (0..STEPS).map(|i| (-0.5 * at(i).powi(2)).exp()).sum();
+    sum / STEPS as f64 / (width * std::f64::consts::TAU.sqrt())
+}
+
+/// Position on the first image, flux and width.
+type Source = ([f64; 2], f64, f64);
+
+fn field() -> Vec<Source> {
+    let mut random = Random(3);
+    let mut sources = Vec::new();
+    for i in 0..13 * 13 {
+        let mut place = |k: usize| (k * 48) as f64 + 24.0 + 10.0 * random.uniform();
+        let at = [place(i / 13), place(i % 13)];
+        // One in three is a galaxy.
+        let width = if i % 3 == 2 { 2.5 } else { WIDTH };
+        sources.push((at, 3000.0 * 20_f64.powf(random.uniform()), width));
+    }
+    sources
+}
+
+fn exposure(sources: &[Source], shift: [f64; 2], mjd: f64, seed: u64) -> Exposure {
+    let mut random = Random(seed);
+    let mut light = Array2::<f64>::zeros((SIDE, SIDE));
+    for (at, flux, width) in sources {
+        let at = [at[0] + shift[0], at[1] + shift[1]];
+        let near = |at: f64| {
+            let middle = at.round() as i64;
+            (middle - 12..middle + 13).filter(|p| (0..SIDE as i64).contains(p))
+        };
+        for y in near(at[0]) {
+            for x in near(at[1]) {
+                light[[y as usize, x as usize]] +=
+                    flux * part(y as f64 - at[0], *width) * part(x as f64 - at[1], *width);
+            }
+        }
+    }
+    let variance = light.mapv(|v| NOISE * NOISE + v);
+    let header = format!(
+        "CTYPE1  = 'RA---TAN'\nCTYPE2  = 'DEC--TAN'\nCRVAL1  = 150.0\nCRVAL2  = 2.0\n\
+         CRPIX1  = {}\nCRPIX2  = {}\nCD1_1   = -{PIXEL}\nCD2_2   = {PIXEL}\n",
+        321.0 + shift[1],
+        321.0 + shift[0]
+    );
+    let image = Image {
+        data: Array2::from_shape_fn((SIDE, SIDE), |p| {
+            (light[p] + variance[p].sqrt() * random.normal()) as f32
+        }),
+        suspect: None,
+        noise: Noise::Error(variance.mapv(|v| v.sqrt() as f32)),
+        wcs: Wcs::Fits(Box::new(
+            sfft::Wcs::from_header(&Header::new(&header)).unwrap(),
+        )),
+        camera: Camera {
+            width: Some(0.64),
+            nearest: None,
+            sky_cell: 64,
+            cutout: 1024,
+            half_width: 2,
+            interpolation: Interpolation::Bilinear,
+            farthest: 5.5,
+        },
+        band: "F158".into(),
+        mjd,
+        njy: 1.0,
+        nominal_area: None,
+        linear: 1e6,
+        light: Light::All,
+    };
+    Exposure::whole(image).unwrap()
+}
+
+/// Subtracts four earlier images from a new one and measures it.
+fn pack(science: &Exposure, earlier: &[Source], name: &str) -> Pack {
+    let mut subtraction = Subtraction::new(science);
+    let shifts = [[0.3, 0.1], [2.62, -1.4], [-3.17, 4.83], [5.9, 3.55]];
+    for (i, shift) in shifts.into_iter().enumerate() {
+        let reference = exposure(earlier, shift, 61_300.0 + i as f64 / 100.0, 40 + i as u64);
+        subtraction.add(reference).unwrap();
+    }
+    let subtracted = subtraction.finish().unwrap();
+    let mut pack = examine(name, science, &subtracted, &[], 5.0, None).unwrap();
+    for candidate in &mut pack.header.candidates {
+        candidate.score = Some(0.9);
+    }
+    pack
+}
+
+fn field_of<'a>(record: &'a Value, name: &str) -> &'a Value {
+    let Value::Record(fields) = record else {
+        panic!("{record:?} is no record");
+    };
+    let (_, value) = fields.iter().find(|(own, _)| own == name).unwrap();
+    match value {
+        Value::Union(_, value) => value,
+        value => value,
+    }
+}
+
+#[test]
+fn a_new_source_becomes_an_alert() {
+    let earlier = field();
+    // On the side of a galaxy.
+    let (host, ..) = earlier[7 * 13 + 4];
+    let galaxy = earlier.iter().find(|s| s.0 == host).unwrap();
+    assert!(galaxy.2 > 1.0);
+    let at = [host[0] + 3.3, host[1] - 2.4];
+    let now = [earlier.as_slice(), &[(at, 3000.0, WIDTH)]].concat();
+
+    let folder = std::env::temp_dir().join(format!("sfft-alerts-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let mut paths = Vec::new();
+    let mut sky = [0.0; 2];
+    for (i, shift) in [[0.0, 0.0], [7.4, -3.7]].into_iter().enumerate() {
+        let name = format!("r0104903003001002001_000{}_wfi07_f158", i + 1);
+        let science = exposure(&now, shift, 61_375.0 + i as f64 / 100.0, 50 + i as u64);
+        let pack = pack(&science, &earlier, &name);
+        sky = science.wcs.sky([at[0] + shift[0], at[1] + shift[1]]);
+        let off = |sky2: [f64; 2]| (sky2[0] - sky[0]).hypot(sky2[1] - sky[1]) / PIXEL;
+        let candidates = &pack.header.candidates;
+        let found = candidates.iter().find(|c| off(c.sky) < 0.3);
+        let found = found.unwrap_or_else(|| panic!("not found among {}", candidates.len()));
+        let error = found.error.hypot(0.03 * 3000.0);
+        assert!((found.flux - 3000.0).abs() < 4.0 * error, "{found:?}");
+        // Bright sources leave something, but blank sky nothing.
+        let blank = candidates.iter().filter(|c| {
+            let at = [c.at[0] - shift[0], c.at[1] - shift[1]];
+            now.iter()
+                .all(|(s, ..)| (s[0] - at[0]).hypot(s[1] - at[1]) > 6.0)
+        });
+        assert!(blank.count() < 3);
+        // The stored maps give the same flux.
+        let path = folder.join(format!("{name}.pack"));
+        pack.write(&path).unwrap();
+        let forced = Pack::read(&path).unwrap().flux(sky).unwrap();
+        assert!((forced.flux / found.flux - 1.0).abs() < 0.2, "{forced:?}");
+        paths.push(path);
+    }
+
+    let mut store = Store::open(&folder.join("store.sqlite")).unwrap();
+    store.add(&paths, 0.5).unwrap();
+    assert_eq!(store.add(&paths, 0.5).unwrap(), Vec::<i64>::new());
+    let sources = store.unsent(0.5).unwrap();
+    let place = |s: &&alerts::Source| (s.sky[0] - sky[0]).hypot(s.sky[1] - sky[1]) < 0.5 * PIXEL;
+    let same: Vec<_> = sources.iter().filter(place).collect();
+    let [first, last] = same[..] else {
+        panic!("{same:?}")
+    };
+    assert_eq!(first.object, last.object);
+    assert!(first.image.mjd < last.image.mjd);
+
+    let packets = Packets::new(0.5, "test").unwrap();
+    let pack = Pack::read(&last.image.pack).unwrap();
+    let alert = packets.alert(&store, last, &pack, 61_376.0).unwrap();
+    let file = folder.join("alerts.avro");
+    packets.write(&file, vec![alert]).unwrap();
+    let from = std::fs::File::open(&file).unwrap();
+    let read: Vec<Value> = apache_avro::Reader::new(from)
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let [alert] = &read[..] else {
+        panic!("one alert")
+    };
+    let object = field_of(alert, "diaObject");
+    assert_eq!(field_of(object, "nDiaSources"), &Value::Int(2));
+    let Value::Array(before) = field_of(alert, "prvDiaSources") else {
+        panic!()
+    };
+    let Value::Array(points) = field_of(alert, "prvDiaForcedSources") else {
+        panic!()
+    };
+    assert_eq!((before.len(), points.len()), (1, 2));
+    let Value::Bytes(cutout) = field_of(alert, "cutoutDifference") else {
+        panic!()
+    };
+    assert!(cutout.starts_with(b"SIMPLE  =                    T"));
+
+    store
+        .sent(&sources.iter().map(|s| s.id).collect::<Vec<_>>(), 61_376.0)
+        .unwrap();
+    assert!(store.unsent(0.5).unwrap().is_empty());
+    std::fs::remove_dir_all(&folder).unwrap();
+}

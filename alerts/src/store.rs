@@ -1,0 +1,741 @@
+use std::path::{Path, PathBuf};
+
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+
+use crate::{Candidate, Error, Header, Name, Pack};
+
+/// Detections at most this far apart, in degrees, are of one object: 0.09 arcseconds
+/// or, if larger, this many times the error of the position.
+const SAME: f64 = 0.09 / 3600.0;
+const SAME_SIGMA: f64 = 4.0;
+/// Objects are found by strips of this height in declination, in degrees.
+const ZONE: f64 = 1.0 / 3600.0;
+/// Objects, detections and images are numbered from here, where RAPID's numbers do not
+/// reach and JSON's still do.
+pub(crate) const FIRST: i64 = 8_000_000_000_000_000;
+/// Exposures up to this many days apart tell whether a detection is real.
+const SOON: f64 = 0.5;
+/// The part of a detection's flux that others may differ by if it is real.
+const STEADY: f64 = 0.15;
+/// What moves up to this fast, in degrees per day, still looks like a star after
+/// minutes: 10 arcseconds per hour.
+const FASTEST: f64 = 10.0 * 24.0 / 3600.0;
+/// The least distance between two exposures, in degrees, that is not an error.
+const MOVED: f64 = 0.12 / 3600.0;
+/// Moving sources are linked between exposures this many days apart, and compared with
+/// all detections this many degrees around them.
+const HOUR: f64 = 0.05;
+const AROUND: f64 = 12.0 / 3600.0;
+/// The glare of bright stars that halves the trust in other exposures.
+const GLARE: f64 = -0.2;
+/// What is on a line of light: its least significance, and its least brightness over
+/// that of the detection.
+const STREAK: f64 = 5.0;
+const STREAK_SHARE: f64 = 0.1;
+/// The most that one other exposure adds to the evidence.
+const EVIDENCE: f64 = 6.0;
+
+const TABLES: &str = "
+CREATE TABLE IF NOT EXISTS images (
+    id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, band TEXT NOT NULL,
+    detector INTEGER NOT NULL, mjd REAL NOT NULL, ra REAL NOT NULL, dec REAL NOT NULL,
+    north REAL NOT NULL, east REAL NOT NULL, depth REAL NOT NULL, pack TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS objects (
+    id INTEGER PRIMARY KEY, zone INTEGER NOT NULL, ra REAL NOT NULL, dec REAL NOT NULL,
+    ra0 REAL NOT NULL, dec0 REAL NOT NULL, weight REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS objects_place ON objects (zone, ra);
+CREATE TABLE IF NOT EXISTS sources (
+    id INTEGER PRIMARY KEY, object INTEGER NOT NULL REFERENCES objects,
+    image INTEGER NOT NULL REFERENCES images, candidate INTEGER NOT NULL,
+    ra REAL NOT NULL, dec REAL NOT NULL, flux REAL NOT NULL, error REAL NOT NULL,
+    score REAL NOT NULL, trust REAL NOT NULL, total REAL, north REAL, east REAL, sent REAL,
+    UNIQUE (image, candidate)
+);
+CREATE INDEX IF NOT EXISTS sources_object ON sources (object);
+CREATE TABLE IF NOT EXISTS forced (
+    object INTEGER NOT NULL REFERENCES objects, image INTEGER NOT NULL REFERENCES images,
+    flux REAL NOT NULL, error REAL NOT NULL, PRIMARY KEY (object, image)
+) WITHOUT ROWID;
+";
+
+/// All images, detections and objects so far, in a file.
+pub struct Store {
+    db: Connection,
+}
+
+/// An image in the store.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Stored {
+    pub id: i64,
+    pub name: String,
+    pub band: String,
+    pub detector: i32,
+    pub mjd: f64,
+    pub middle: [f64; 2],
+    /// What to add to its sky coordinates, in degrees north and east.
+    pub offset: [f64; 2],
+    pub depth: f64,
+    pub pack: PathBuf,
+}
+
+/// A detection of an object.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Source {
+    pub id: i64,
+    pub object: i64,
+    pub image: Stored,
+    /// Its place among the candidates of the image.
+    pub candidate: usize,
+    pub sky: [f64; 2],
+    pub flux: f64,
+    pub error: f64,
+    /// How likely it is to be real, from its image and with others of the same time.
+    pub score: f64,
+    pub total: f64,
+    /// How much it counts, from 0 to 1, that other exposures have it too.
+    pub trust: f64,
+    /// Degrees per day north and east, if others of the same time show that it moves.
+    pub motion: Option<[f64; 2]>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Object {
+    pub id: i64,
+    pub sky: [f64; 2],
+    /// Where it was first detected.
+    pub first: [f64; 2],
+}
+
+/// The flux of an object in an image, wherever it is detected or not.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Point {
+    pub image: Stored,
+    pub flux: f64,
+    pub error: f64,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Store, Error> {
+        Self::with(Connection::open(path)?)
+    }
+
+    fn with(db: Connection) -> Result<Store, Error> {
+        db.busy_timeout(std::time::Duration::from_secs(60))?;
+        db.pragma_update(None, "journal_mode", "WAL")?;
+        db.pragma_update(None, "synchronous", "NORMAL")?;
+        db.execute_batch(TABLES)?;
+        Ok(Store { db })
+    }
+
+    /// Adds measured images: links their candidates with a score of at least `least` to
+    /// objects, and measures every object in every image, old or new, that holds it.
+    /// Gives the detections that are new.
+    pub fn add(&mut self, packs: &[PathBuf], least: f64) -> Result<Vec<i64>, Error> {
+        let mut new = Vec::new();
+        for path in packs {
+            // Most often the name of the file tells without opening it.
+            let name = path.file_stem().unwrap_or_default().to_string_lossy();
+            if self.image(&name)?.is_some() {
+                continue;
+            }
+            let header = Pack::header(path)?;
+            if self.image(&header.name)?.is_none() {
+                new.push((path.clone(), header));
+            }
+        }
+        new.sort_by(|a, b| a.1.mjd.total_cmp(&b.1.mjd));
+        let work = self.db.transaction()?;
+        let mut images = Vec::new();
+        let mut sources = Vec::new();
+        for (path, header) in &new {
+            let image = insert_image(&work, path, header)?;
+            for (i, candidate) in header.candidates.iter().enumerate() {
+                if candidate.score.is_some_and(|score| score >= least) {
+                    sources.push(link(&work, &image, header, i)?);
+                }
+            }
+            images.push(image);
+        }
+        measure_all(&work, &images, &sources)?;
+        let mut again: Vec<i64> = Vec::new();
+        for image in &images {
+            let sql = "SELECT s.id FROM forced f JOIN sources s ON s.object = f.object
+                       JOIN images i ON i.id = s.image
+                       WHERE f.image = ?1 AND abs(i.mjd - ?2) < ?3";
+            let mut ask = work.prepare_cached(sql)?;
+            let rows = ask.query_map(params![image.id, image.mjd, SOON], |row| row.get(0))?;
+            again.extend(rows.collect::<Result<Vec<i64>, _>>()?);
+        }
+        again.sort_unstable();
+        again.dedup();
+        for id in again {
+            let source = source(&work, id)?;
+            let stays = evidence(&source, &points(&work, source.object)?);
+            let (moves, motion) = motion(&source, &around(&work, &source)?);
+            let (sum, motion) = if moves > stays.max(0.0) {
+                (moves, motion.map(Some))
+            } else {
+                (stays, [None; 2])
+            };
+            let total = 1.0 / (1.0 + (-logit(source.score) - sum).exp());
+            work.execute(
+                "UPDATE sources SET total = ?1, north = ?2, east = ?3 WHERE id = ?4",
+                params![total, motion[0], motion[1], id],
+            )?;
+        }
+        work.commit()?;
+        Ok(sources.into_iter().map(|(id, _)| id).collect())
+    }
+
+    pub fn image(&self, name: &str) -> Result<Option<Stored>, Error> {
+        let sql = format!("SELECT {IMAGE} FROM images i WHERE i.name = ?1");
+        let image = self.db.query_row(&sql, [name], |row| stored(row, 0));
+        Ok(image.optional()?)
+    }
+
+    pub fn source(&self, id: i64) -> Result<Source, Error> {
+        source(&self.db, id)
+    }
+
+    pub fn object(&self, id: i64) -> Result<Object, Error> {
+        let sql = "SELECT id, ra, dec, ra0, dec0 FROM objects WHERE id = ?1";
+        Ok(self.db.query_row(sql, [id], |row| {
+            Ok(Object {
+                id: row.get(0)?,
+                sky: [row.get(1)?, row.get(2)?],
+                first: [row.get(3)?, row.get(4)?],
+            })
+        })?)
+    }
+
+    /// The detections of an object in the order of time.
+    pub fn sources(&self, object: i64) -> Result<Vec<Source>, Error> {
+        let sql = format!(
+            "SELECT {SOURCE}, {IMAGE} FROM sources s JOIN images i ON i.id = s.image
+             WHERE s.object = ?1 ORDER BY i.mjd, s.id"
+        );
+        let mut ask = self.db.prepare_cached(&sql)?;
+        let rows = ask.query_map([object], as_source)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The flux of an object in every image, in the order of time.
+    pub fn points(&self, object: i64) -> Result<Vec<Point>, Error> {
+        points(&self.db, object)
+    }
+
+    /// Detections of a total score that no alert was sent for, the oldest first.
+    pub fn unsent(&self, least: f64) -> Result<Vec<Source>, Error> {
+        let sql = format!(
+            "SELECT {SOURCE}, {IMAGE} FROM sources s JOIN images i ON i.id = s.image
+             WHERE s.sent IS NULL AND s.total >= ?1 ORDER BY i.mjd, s.image, s.candidate"
+        );
+        let mut ask = self.db.prepare(&sql)?;
+        let rows = ask.query_map([least], as_source)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Detections of a total score that others show to move, the oldest first.
+    pub fn moving(&self, least: f64) -> Result<Vec<Source>, Error> {
+        let sql = format!(
+            "SELECT {SOURCE}, {IMAGE} FROM sources s JOIN images i ON i.id = s.image
+             WHERE s.north IS NOT NULL AND s.total >= ?1 ORDER BY i.mjd, s.id"
+        );
+        let mut ask = self.db.prepare(&sql)?;
+        let rows = ask.query_map([least], as_source)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Notes when alerts were sent (MJD).
+    pub fn sent(&mut self, sources: &[i64], when: f64) -> Result<(), Error> {
+        let work = self.db.transaction()?;
+        for id in sources {
+            work.execute(
+                "UPDATE sources SET sent = ?1 WHERE id = ?2",
+                params![when, id],
+            )?;
+        }
+        Ok(work.commit()?)
+    }
+}
+
+const IMAGE: &str =
+    "i.id, i.name, i.band, i.detector, i.mjd, i.ra, i.dec, i.north, i.east, i.depth, i.pack";
+const SOURCE: &str = "s.id, s.object, s.candidate, s.ra, s.dec, s.flux, s.error, s.score, coalesce(s.total, s.score), s.trust, s.north, s.east";
+
+type Row<'a> = rusqlite::Row<'a>;
+
+fn stored(row: &Row, k: usize) -> rusqlite::Result<Stored> {
+    Ok(Stored {
+        id: row.get(k)?,
+        name: row.get(k + 1)?,
+        band: row.get(k + 2)?,
+        detector: row.get(k + 3)?,
+        mjd: row.get(k + 4)?,
+        middle: [row.get(k + 5)?, row.get(k + 6)?],
+        offset: [row.get(k + 7)?, row.get(k + 8)?],
+        depth: row.get(k + 9)?,
+        pack: PathBuf::from(row.get::<_, String>(k + 10)?),
+    })
+}
+
+fn as_source(row: &Row) -> rusqlite::Result<Source> {
+    Ok(Source {
+        id: row.get(0)?,
+        object: row.get(1)?,
+        candidate: row.get::<_, i64>(2)? as usize,
+        sky: [row.get(3)?, row.get(4)?],
+        flux: row.get(5)?,
+        error: row.get(6)?,
+        score: row.get(7)?,
+        total: row.get(8)?,
+        trust: row.get(9)?,
+        motion: row
+            .get::<_, Option<f64>>(10)?
+            .zip(row.get::<_, Option<f64>>(11)?)
+            .map(<[f64; 2]>::from),
+        image: stored(row, 12)?,
+    })
+}
+
+fn source(db: &Connection, id: i64) -> Result<Source, Error> {
+    let sql = format!(
+        "SELECT {SOURCE}, {IMAGE} FROM sources s JOIN images i ON i.id = s.image WHERE s.id = ?1"
+    );
+    Ok(db.prepare_cached(&sql)?.query_row([id], as_source)?)
+}
+
+fn points(db: &Connection, object: i64) -> Result<Vec<Point>, Error> {
+    let sql = format!(
+        "SELECT f.flux, f.error, {IMAGE} FROM forced f JOIN images i ON i.id = f.image
+         WHERE f.object = ?1 ORDER BY i.mjd"
+    );
+    let mut ask = db.prepare_cached(&sql)?;
+    let rows = ask.query_map([object], |row| {
+        Ok(Point {
+            flux: row.get(0)?,
+            error: row.get(1)?,
+            image: stored(row, 2)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+fn next(db: &Connection, table: &str) -> Result<i64, Error> {
+    let sql = format!("SELECT coalesce(max(id), {FIRST}) + 1 FROM {table}");
+    Ok(db.prepare_cached(&sql)?.query_row([], |row| row.get(0))?)
+}
+
+fn insert_image(work: &Transaction, path: &Path, header: &Header) -> Result<Stored, Error> {
+    // Its coordinates become those of its first reference, through the later ones.
+    let mut offsets = Vec::new();
+    for (name, _, quality) in &header.references {
+        let sql = "SELECT north, east FROM images WHERE name = ?1";
+        let own = work.prepare_cached(sql)?.query_row([name], |row| {
+            Ok([row.get::<_, f64>(0)?, row.get::<_, f64>(1)?])
+        });
+        let own = own.optional()?.unwrap_or_default();
+        offsets.push([0, 1].map(|i| quality.offset[i] + own[i]));
+    }
+    let middle = |i: usize| {
+        let mut values: Vec<f64> = offsets.iter().map(|o| o[i]).collect();
+        values.sort_by(f64::total_cmp);
+        values.get(values.len() / 2).copied().unwrap_or(0.0)
+    };
+    let pack = path.canonicalize()?;
+    let image = Stored {
+        id: next(work, "images")?,
+        name: header.name.clone(),
+        band: header.band.clone(),
+        detector: Name::parse(&header.name).map_or(header.detector, |name| name.detector),
+        mjd: header.mjd,
+        middle: header.plate.middle_sky(),
+        offset: [middle(0), middle(1)],
+        depth: header.depth,
+        pack,
+    };
+    work.execute(
+        "INSERT INTO images VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            image.id,
+            image.name,
+            image.band,
+            image.detector,
+            image.mjd,
+            image.middle[0],
+            image.middle[1],
+            image.offset[0],
+            image.offset[1],
+            image.depth,
+            image.pack.to_string_lossy(),
+        ],
+    )?;
+    Ok(image)
+}
+
+/// A position moved by degrees north and east.
+fn moved([ra, dec]: [f64; 2], [north, east]: [f64; 2]) -> [f64; 2] {
+    let ra = ra + east / dec.to_radians().cos().max(1e-6);
+    [ra.rem_euclid(360.0), dec + north]
+}
+
+/// Degrees between positions close to each other.
+fn separation(a: [f64; 2], b: [f64; 2]) -> f64 {
+    let east = (a[0] - b[0] + 540.0).rem_euclid(360.0) - 180.0;
+    (east * a[1].to_radians().cos()).hypot(a[1] - b[1])
+}
+
+/// Links a candidate to the nearest object, or to a new one.
+fn link(
+    work: &Transaction,
+    image: &Stored,
+    header: &Header,
+    i: usize,
+) -> Result<(i64, i64), Error> {
+    let candidate = &header.candidates[i];
+    let sky = moved(candidate.sky, image.offset);
+    let scale = header.plate.scale();
+    // Positions are never better than a small part of a pixel.
+    let error = candidate.at_error[0]
+        .hypot(candidate.at_error[1])
+        .hypot(0.05)
+        * scale;
+    let near = (SAME_SIGMA * error).clamp(SAME, 2.0 * SAME);
+    let zone = (sky[1] / ZONE).floor() as i64;
+    let width = near / sky[1].to_radians().cos().max(1e-6);
+    let sql = "SELECT id, ra, dec, weight FROM objects
+               WHERE zone BETWEEN ?1 AND ?2 AND ra BETWEEN ?3 AND ?4";
+    let range = params![zone - 1, zone + 1, sky[0] - width, sky[0] + width];
+    let mut ask = work.prepare_cached(sql)?;
+    let found = ask.query_map(range, |row| {
+        Ok((row.get(0)?, [row.get(1)?, row.get(2)?], row.get(3)?))
+    })?;
+    let found: Vec<(i64, [f64; 2], f64)> = found.collect::<Result<_, _>>()?;
+    let nearest = found
+        .into_iter()
+        .map(|object| (separation(sky, object.1), object))
+        .filter(|(distance, _)| *distance <= near)
+        .min_by(|a, b| a.0.total_cmp(&b.0));
+    let weight = 1.0 / (error * 3600.0).powi(2);
+    let object = match nearest {
+        Some((_, (id, at, old))) => {
+            let part = weight / (old + weight);
+            let east = (sky[0] - at[0] + 540.0).rem_euclid(360.0) - 180.0;
+            let at = [
+                (at[0] + part * east).rem_euclid(360.0),
+                at[1] + part * (sky[1] - at[1]),
+            ];
+            work.execute(
+                "UPDATE objects SET zone = ?1, ra = ?2, dec = ?3, weight = ?4 WHERE id = ?5",
+                params![
+                    (at[1] / ZONE).floor() as i64,
+                    at[0],
+                    at[1],
+                    old + weight,
+                    id
+                ],
+            )?;
+            id
+        }
+        None => {
+            let id = next(work, "objects")?;
+            work.execute(
+                "INSERT INTO objects VALUES (?1, ?2, ?3, ?4, ?3, ?4, ?5)",
+                params![id, zone, sky[0], sky[1], weight],
+            )?;
+            id
+        }
+    };
+    let id = next(work, "sources")?;
+    work.execute(
+        "INSERT INTO sources VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
+             NULL, NULL, NULL, NULL)",
+        params![
+            id,
+            object,
+            image.id,
+            i as i64,
+            sky[0],
+            sky[1],
+            candidate.flux,
+            candidate.error,
+            candidate.score,
+            trust(candidate),
+        ],
+    )?;
+    Ok((id, object))
+}
+
+/// Measures the objects of new detections in all images, and all objects in new ones.
+fn measure_all(work: &Transaction, new: &[Stored], sources: &[(i64, i64)]) -> Result<(), Error> {
+    let sql = format!("SELECT {IMAGE} FROM images i");
+    let mut ask = work.prepare(&sql)?;
+    let images = ask.query_map([], |row| stored(row, 0))?;
+    let images: Vec<Stored> = images.collect::<Result<_, _>>()?;
+    let mut fresh: Vec<i64> = sources.iter().map(|(_, object)| *object).collect();
+    fresh.sort_unstable();
+    fresh.dedup();
+    let place = |id: &i64| {
+        let sql = "SELECT ra, dec FROM objects WHERE id = ?1";
+        let mut ask = work.prepare_cached(sql)?;
+        ask.query_row([id], |row| Ok((*id, [row.get(0)?, row.get(1)?])))
+    };
+    let fresh: Vec<(i64, [f64; 2])> = fresh.iter().map(place).collect::<Result<_, _>>()?;
+    for image in &images {
+        // A detector reaches this far from its middle.
+        const REACH: f64 = 0.1;
+        let near = |at: [f64; 2]| separation(at, image.middle) < REACH;
+        let mut here: Vec<(i64, [f64; 2])> =
+            fresh.iter().copied().filter(|(_, at)| near(*at)).collect();
+        if new.iter().any(|new| new.id == image.id) {
+            let [ra, dec] = image.middle;
+            let width = REACH / dec.to_radians().cos().max(1e-6);
+            let zones = [dec - REACH, dec + REACH].map(|d| (d / ZONE).floor() as i64);
+            let sql = "SELECT id, ra, dec FROM objects WHERE zone BETWEEN ?1 AND ?2
+                       AND abs(ra - ?3) < ?4 OR abs(ra - ?3) > 360 - ?4";
+            let mut ask = work.prepare_cached(sql)?;
+            let rows = ask.query_map(params![zones[0], zones[1], ra, width], |row| {
+                Ok((row.get(0)?, [row.get(1)?, row.get(2)?]))
+            })?;
+            let rows: Vec<(i64, [f64; 2])> = rows.collect::<Result<_, _>>()?;
+            here.extend(rows.into_iter().filter(|(_, at)| near(*at)));
+            here.sort_unstable_by_key(|(id, _)| *id);
+            here.dedup_by_key(|(id, _)| *id);
+        }
+        if here.is_empty() {
+            continue;
+        }
+        let pack = Pack::read(&image.pack)?;
+        let back = image.offset.map(|v| -v);
+        let sql = "INSERT OR REPLACE INTO forced VALUES (?1, ?2, ?3, ?4)";
+        let mut put = work.prepare_cached(sql)?;
+        for (object, at) in here {
+            if let Some(forced) = pack.flux(moved(at, back)) {
+                put.execute(params![object, image.id, forced.flux, forced.error])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn logit(score: f64) -> f64 {
+    let score = score.clamp(1e-6, 1.0 - 1e-6);
+    (score / (1.0 - score)).ln()
+}
+
+/// What is on the sky is in all exposures. So is what a galaxy or a star leaves in the
+/// difference, so they confirm less where there is much light, or a bright star near,
+/// and nothing on its spikes.
+fn trust(candidate: &Candidate) -> f64 {
+    let feature = |name| candidate.feature(name).unwrap_or(0.0);
+    if feature("streak") > STREAK && feature("streak_share") > STREAK_SHARE {
+        return 0.0;
+    }
+    let doubt = candidate.feature("doubt").unwrap_or(1.0);
+    let glare = feature("glare");
+    (1.0 - doubt).powi(4) / (1.0 + 10_f64.powf(2.0 * (glare - GLARE)))
+}
+
+/// How much other exposures of the same band and time support a detection, as a
+/// logarithm.
+fn evidence(source: &Source, points: &[Point]) -> f64 {
+    let normal = |x: f64, width: f64| (-0.5 * (x / width).powi(2)).exp() / width;
+    let evidence = |point: &Point| {
+        let expected = source.flux / point.error;
+        let found = point.flux / point.error;
+        // Of its own noise and that of the detection.
+        let own = (source.error / point.error).hypot(1.0);
+        let real = normal(found - expected, own.hypot(STEADY * expected));
+        let false_ = 0.9 * normal(found, 1.3) + 0.1 * normal(found, 0.5 * expected.abs() + 3.0);
+        let evidence = (real.max(1e-30) / false_.max(1e-30)).ln();
+        if evidence > 0.0 {
+            evidence.min(EVIDENCE) * source.trust
+        } else {
+            evidence.max(-EVIDENCE)
+        }
+    };
+    points
+        .iter()
+        .filter(|p| p.image.id != source.image.id && p.image.band == source.image.band)
+        .filter(|p| (p.image.mjd - source.image.mjd).abs() < SOON)
+        .map(evidence)
+        .sum()
+}
+
+/// Detections around one in exposures of the same band and hour, its own included.
+fn around(db: &Connection, source: &Source) -> Result<Vec<Source>, Error> {
+    let [ra, dec] = source.sky;
+    let width = AROUND / dec.to_radians().cos().max(1e-6);
+    let zones = [dec - AROUND, dec + AROUND].map(|d| (d / ZONE).floor() as i64);
+    let sql = format!(
+        "SELECT {SOURCE}, {IMAGE} FROM objects o JOIN sources s ON s.object = o.id
+         JOIN images i ON i.id = s.image
+         WHERE o.zone BETWEEN ?1 AND ?2 AND o.ra BETWEEN ?3 AND ?4
+         AND i.band = ?5 AND abs(i.mjd - ?6) < ?7 AND s.id != ?8"
+    );
+    let image = &source.image;
+    let range = params![
+        zones[0],
+        zones[1],
+        ra - width,
+        ra + width,
+        image.band,
+        image.mjd,
+        HOUR,
+        source.id
+    ];
+    let mut ask = db.prepare_cached(&sql)?;
+    let rows = ask.query_map(range, as_source)?;
+    let mut found: Vec<Source> = rows.collect::<Result<_, _>>()?;
+    found.retain(|other| separation(other.sky, source.sky) < AROUND);
+    Ok(found)
+}
+
+/// How much the detections around one support that it moves along a line, as a
+/// logarithm, and its motion in degrees per day north and east.
+fn motion(source: &Source, around: &[Source]) -> (f64, [f64; 2]) {
+    let step = |other: &Source| {
+        let east = (other.sky[0] - source.sky[0] + 540.0).rem_euclid(360.0) - 180.0;
+        let east = east * source.sky[1].to_radians().cos();
+        [other.sky[1] - source.sky[1], east]
+    };
+    let like = |other: &&Source| {
+        let ratio = other.flux / source.flux;
+        source.flux > 0.0 && (0.4..2.5).contains(&ratio) && source.trust.min(other.trust) > 0.25
+    };
+    // Another detection counts more if it is likely real and few others are around.
+    let support = |other: &Source, radius: f64| {
+        let same = around.iter().filter(|o| o.image.id == other.image.id);
+        // On average every other such place has a detection.
+        let others = (same.count() as f64 - 1.0).max(0.5);
+        let chance = others * (radius / AROUND).powi(2);
+        (logit(other.score) - chance.ln()).min(EVIDENCE)
+    };
+    let same = |a: &Source, b: &Source| separation(a.sky, b.sky) < SAME;
+    // What is steady is in both exposures at the place that it has in one.
+    let steady = |other: &Source| {
+        around.iter().any(|o| {
+            o.id != other.id
+                && (o.image.id == other.image.id && same(o, source)
+                    || o.image.id == source.image.id && same(o, other))
+        })
+    };
+    let mut best = (0.0, [0.0; 2]);
+    for first in around.iter().filter(like) {
+        let days = first.image.mjd - source.image.mjd;
+        let [north, east] = step(first);
+        let distance = north.hypot(east);
+        if distance < MOVED || distance > FASTEST * days.abs() || steady(first) {
+            continue;
+        }
+        let rate = [north / days, east / days];
+        let mut sum = support(first, FASTEST * days.abs());
+        let mut seen = vec![first.image.id];
+        for other in around.iter().filter(like) {
+            let days = other.image.mjd - source.image.mjd;
+            let there = step(other);
+            let off = (there[0] - rate[0] * days).hypot(there[1] - rate[1] * days);
+            if off < SAME && !seen.contains(&other.image.id) {
+                seen.push(other.image.id);
+                sum += support(other, SAME).max(0.0);
+            }
+        }
+        if sum > best.0 {
+            best = (sum, rate);
+        }
+    }
+    best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn image(id: i64, mjd: f64) -> Stored {
+        Stored {
+            id,
+            name: id.to_string(),
+            band: "F158".into(),
+            detector: 1,
+            mjd,
+            middle: [150.0, 2.0],
+            offset: [0.0; 2],
+            depth: 50.0,
+            pack: PathBuf::new(),
+        }
+    }
+
+    fn source(id: i64, mjd: f64, step: [f64; 2], score: f64, trust: f64) -> Source {
+        Source {
+            id,
+            object: id,
+            image: image(id, mjd),
+            candidate: 0,
+            sky: moved([150.0, 2.0], step.map(|v| v / 3600.0)),
+            flux: 500.0,
+            error: 50.0,
+            score,
+            total: score,
+            trust,
+            motion: None,
+        }
+    }
+
+    fn evidence_with(flux: f64, trust: f64) -> f64 {
+        let point = |id, mjd, flux| Point {
+            image: image(id, mjd),
+            flux,
+            error: 50.0,
+        };
+        let points = [
+            point(1, 100.0, 500.0),
+            point(2, 100.1, flux),
+            point(3, 101.0, 0.0),
+        ];
+        evidence(&source(1, 100.0, [0.0; 2], 0.3, trust), &points)
+    }
+
+    #[test]
+    fn exposures_of_the_same_night_tell_what_is_real() {
+        assert!(evidence_with(480.0, 1.0) > 3.0);
+        assert!(evidence_with(10.0, 1.0) < -4.0);
+        // A galaxy leaves the same in every difference.
+        assert!(evidence_with(480.0, 0.001).abs() < 0.01);
+        assert!(evidence_with(10.0, 0.001) < -4.0);
+    }
+
+    #[test]
+    fn what_moves_along_a_line_is_found() {
+        let new = source(1, 100.0, [0.0; 2], 0.9, 1.0);
+        // In arcseconds, at 1.4 per hour.
+        let near =
+            |id, minutes: f64, step, score| source(id, 100.0 + minutes / 1440.0, step, score, 1.0);
+        let line = [
+            near(2, 6.0, [0.05, -0.13], 0.8),
+            near(3, 12.0, [0.1, -0.26], 0.8),
+        ];
+        let (support, [north, east]) = motion(&new, &line);
+        assert!(support > 8.0, "{support}");
+        assert!((north * 150.0 - 0.5).abs() < 0.05, "{north}");
+        assert!((east * 150.0 + 1.3).abs() < 0.05, "{east}");
+        // Something unlikely next to it says little, and something far away nothing.
+        assert!(motion(&new, &[near(2, 6.0, [0.05, -0.13], 0.02)]).0 < 3.0);
+        assert_eq!(motion(&new, &[near(2, 6.0, [2.0, 0.0], 0.9)]).0, 0.0);
+        // Two steady sources next to each other are no moving one.
+        let mut pair = vec![
+            near(2, 6.0, [0.05, -0.3], 0.9),
+            near(2, 6.0, [0.01, 0.0], 0.9),
+        ];
+        pair[1].id = 3;
+        assert_eq!(motion(&new, &pair).0, 0.0);
+    }
+
+    #[test]
+    fn positions_move_and_part_across_zero() {
+        let at = moved([359.9999, 60.0], [0.0, 1e-4]);
+        assert!((separation(at, [359.9999, 60.0]) - 1e-4).abs() < 1e-9);
+        assert!(at[0] < 1.0);
+    }
+}

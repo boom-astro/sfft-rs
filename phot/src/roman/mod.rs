@@ -50,6 +50,7 @@ pub fn open(path: &Path) -> Result<Image, Error> {
             *v = f32::NAN;
         }
     });
+    let suspect = flags.mapv(|flags| flags & HARMLESS != 0);
     drop(flags);
     let error: Array2<f32> = file.image(roman.at("err")?)?;
     if error.dim() != data.dim() {
@@ -67,6 +68,7 @@ pub fn open(path: &Path) -> Result<Image, Error> {
     Ok(Image {
         wcs: Wcs::Roman(Gwcs::from_node(meta.at("wcs")?, data.dim())?),
         data,
+        suspect: Some(suspect),
         noise: Noise::Error(error),
         camera: CAMERA,
         light: light::of(band)?,
@@ -84,7 +86,8 @@ fn mjd(node: &Node) -> Result<f64, Error> {
     parse_mjd(text).ok_or_else(|| Error::Asdf(format!("{text:?} is not a time")))
 }
 
-fn parse_mjd(text: &str) -> Option<f64> {
+/// The modified Julian date of a time such as `2026-12-28T04:14:26.18`.
+pub fn parse_mjd(text: &str) -> Option<f64> {
     let (date, clock) = text.split_once(['T', ' '])?;
     let date: Vec<i64> = date
         .split('-')

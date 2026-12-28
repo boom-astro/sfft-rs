@@ -56,6 +56,7 @@ fn image(sources: &[([f64; 2], f64)], fwhm: f64, shift: [f64; 2], seed: u64) -> 
     );
     Image {
         data: light.mapv(|v| (v + (v / GAIN).sqrt() * random.normal()) as f32),
+        suspect: None,
         noise: Noise::Gain(GAIN),
         wcs: Wcs::Fits(Box::new(
             sfft::Wcs::from_header(&Header::new(&header)).unwrap(),

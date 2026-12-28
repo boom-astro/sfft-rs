@@ -1,0 +1,363 @@
+use std::collections::HashMap;
+use std::path::Path;
+
+use apache_avro::types::Value;
+use apache_avro::{Codec, DeflateSettings, Schema, Writer};
+use serde_json::{Map, json};
+
+use crate::healpix::cell;
+use crate::pack::Cutouts;
+use crate::store::{FIRST, Object, Point, Source, Store};
+use crate::{Error, Header, Name, Pack};
+
+/// The version of RAPID's packets that these are.
+const VERSION: &str = "00.10";
+const BANDS: [&str; 8] = [
+    "F062", "F087", "F106", "F129", "F146", "F158", "F184", "F213",
+];
+/// Zero point of nanojanskys (AB).
+const ZERO_POINT: f64 = 31.4;
+/// The most detections and points of an object's history.
+const HISTORY: usize = 200;
+
+/// Writes alerts in the format of RAPID, so that brokers read both.
+pub struct Packets {
+    schemas: Vec<Schema>,
+    threshold: f64,
+    model: String,
+}
+
+impl Packets {
+    /// `threshold` is the least score of a real detection, and `model` names what gave
+    /// the scores.
+    pub fn new(threshold: f64, model: &str) -> Result<Packets, Error> {
+        let parts = [
+            include_str!("../schema/diaSource.avsc"),
+            include_str!("../schema/diaObject.avsc"),
+            include_str!("../schema/diaForcedSource.avsc"),
+            include_str!("../schema/ssMatch.avsc"),
+            include_str!("../schema/refMatch.avsc"),
+            include_str!("../schema/nedMatch.avsc"),
+            include_str!("../schema/lvsMatch.avsc"),
+            include_str!("../schema/gaiaMatch.avsc"),
+        ];
+        // One schema that holds the others where they are first used.
+        let mut parts: HashMap<String, serde_json::Value> = parts
+            .iter()
+            .map(|part| {
+                let part: serde_json::Value = serde_json::from_str(part)?;
+                let name = |key: &str| part[key].as_str().unwrap_or_default().to_string();
+                Ok((format!("{}.{}", name("namespace"), name("name")), part))
+            })
+            .collect::<Result<_, Error>>()?;
+        let mut whole: serde_json::Value =
+            serde_json::from_str(include_str!("../schema/alert.avsc"))?;
+        fill(&mut whole, &mut parts);
+        Ok(Packets {
+            schemas: vec![Schema::parse(&whole)?],
+            threshold,
+            model: model.into(),
+        })
+    }
+
+    pub fn schema(&self) -> &Schema {
+        &self.schemas[0]
+    }
+
+    /// The alert for a detection. `now` is the time (MJD).
+    pub fn alert(
+        &self,
+        store: &Store,
+        source: &Source,
+        pack: &Pack,
+        now: f64,
+    ) -> Result<Value, Error> {
+        let mut headers: HashMap<i64, Header> = HashMap::new();
+        let object = store.object(source.object)?;
+        let detections = store.sources(source.object)?;
+        let points = store.points(source.object)?;
+        let past = |mjd: f64| mjd <= source.image.mjd;
+        let mut before: Vec<&Source> = detections
+            .iter()
+            .filter(|s| s.id != source.id && past(s.image.mjd))
+            .collect();
+        before.drain(..before.len().saturating_sub(HISTORY));
+        for s in &before {
+            if let std::collections::hash_map::Entry::Vacant(new) = headers.entry(s.image.id) {
+                new.insert(Pack::header(&s.image.pack)?);
+            }
+        }
+        let history: Vec<serde_json::Value> = before
+            .iter()
+            .filter_map(|s| Some(self.detection(s, headers.get(&s.image.id)?, now)))
+            .collect();
+        let seen: Vec<&Source> = detections.iter().filter(|s| past(s.image.mjd)).collect();
+        let points: Vec<&Point> = points.iter().filter(|p| past(p.image.mjd)).collect();
+        let recent = &points[points.len().saturating_sub(HISTORY)..];
+        let alert = json!({
+            "schemaVersion": VERSION,
+            "pipelineVersion": concat!("sfft-alerts ", env!("CARGO_PKG_VERSION")),
+            "timeProcessedMjd": now,
+            "diaSourceId": source.id,
+            "diaSource": self.detection(source, &pack.header, now),
+            "prvDiaSources": history,
+            "diaObject": statistics(&object, &seen, points.len()),
+            "prvDiaForcedSources": recent.iter().map(|p| forced(p, &object, now)).collect::<Vec<_>>(),
+        });
+        let Value::Map(mut alert) = Value::from(alert) else {
+            return Err(Error::Input("an alert is no record".into()));
+        };
+        let cutouts = pack.cutouts.get(source.candidate);
+        if let Some(cutouts) = cutouts.filter(|cutouts| cutouts.side > 0) {
+            let [science, reference, difference] = fits(cutouts, source, &pack.header);
+            for (key, file) in [
+                ("cutoutScience", science),
+                ("cutoutReference", reference),
+                ("cutoutDifference", difference),
+            ] {
+                alert.insert(key.into(), Value::Bytes(file));
+            }
+        }
+        Ok(Value::Map(alert).resolve(self.schema())?)
+    }
+
+    /// A file of alerts.
+    pub fn write(&self, path: &Path, alerts: Vec<Value>) -> Result<(), Error> {
+        let codec = Codec::Deflate(DeflateSettings::default());
+        let mut writer = Writer::with_codec(self.schema(), Vec::new(), codec);
+        for alert in &alerts {
+            writer.append_value_ref(alert)?;
+        }
+        let part = path.with_extension("part");
+        std::fs::write(&part, writer.into_inner()?)?;
+        Ok(std::fs::rename(part, path)?)
+    }
+
+    fn detection(&self, s: &Source, header: &Header, now: f64) -> serde_json::Value {
+        let c = &header.candidates[s.candidate];
+        let scale = header.plate.scale();
+        let name = Name::parse(&s.image.name).ok();
+        let part = |f: fn(&Name) -> i32| name.as_ref().map(f);
+        let dates = header.references.iter().map(|(_, mjd, _)| *mjd);
+        let depth = -2.5 * (5.0 * header.depth).log10() + ZERO_POINT;
+        json!({
+            "diaSourceId": s.id,
+            "expId": s.image.id,
+            "detector": s.image.detector,
+            "midpointMjd": s.image.mjd,
+            "timeProcessedMjd": now,
+            "exposureTime": header.exposure_time,
+            "ra": s.sky[0],
+            "dec": s.sky[1],
+            "x": c.at[1],
+            "y": c.at[0],
+            "xErr": finite(c.at_error[1]),
+            "yErr": finite(c.at_error[0]),
+            "raErr": finite(c.at_error[1] * scale),
+            "decErr": finite(c.at_error[0] * scale),
+            "band": s.image.band,
+            "psfFlux": s.flux,
+            "psfFluxErr": s.error,
+            "snr": s.flux / s.error,
+            "isNegative": s.flux < 0.0,
+            "zeroPoint": ZERO_POINT,
+            "scienceFlux": c.science.map(|f| f[0]),
+            "scienceFluxErr": c.science.map(|f| f[1]),
+            "refFlux": c.reference.map(|f| f[0]),
+            "refFluxErr": c.reference.map(|f| f[1]),
+            "diffimglimmag": finite(depth),
+            "psfRChi2": finite(c.chi2),
+            "psfNdata": c.pixels as i32,
+            "sharpness": c.feature("peak"),
+            "elongation": c.feature("elongation"),
+            "reliability": s.total,
+            "reliabilityThreshold": self.threshold,
+            "reliabilityVersion": self.model,
+            "psfFitFlags": 0,
+            "firstRefMjd": finite(dates.clone().fold(f64::INFINITY, f64::min)),
+            "lastRefMjd": finite(dates.fold(f64::NEG_INFINITY, f64::max)),
+            "field": 0,
+            "hp6": cell(6, s.sky),
+            "hp9": cell(9, s.sky),
+            "diffImageId": s.image.id,
+            "observationId": s.image.name,
+            "program": part(|n| n.program),
+            "plan": part(|n| n.plan),
+            "pass": part(|n| n.pass),
+            "segment": part(|n| n.segment),
+            "observation": part(|n| n.observation),
+            "visit": part(|n| n.visit),
+            "exposure": part(|n| n.exposure),
+        })
+    }
+}
+
+/// Puts named schemas where a schema first names them.
+fn fill(schema: &mut serde_json::Value, parts: &mut HashMap<String, serde_json::Value>) {
+    match schema {
+        serde_json::Value::String(name) => {
+            if let Some(mut part) = parts.remove(name.as_str()) {
+                fill(&mut part, parts);
+                *schema = part;
+            }
+        }
+        serde_json::Value::Array(all) => all.iter_mut().for_each(|part| fill(part, parts)),
+        serde_json::Value::Object(record) => {
+            for key in ["type", "items", "fields"] {
+                if let Some(part) = record.get_mut(key) {
+                    fill(part, parts);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn finite(v: f64) -> Option<f64> {
+    v.is_finite().then_some(v)
+}
+
+/// The standard deviation of values, 0 of one.
+fn scatter(values: &[f64], mean: f64) -> f64 {
+    let sum: f64 = values.iter().map(|v| (v - mean).powi(2)).sum();
+    (sum / (values.len().max(2) - 1) as f64).sqrt()
+}
+
+/// An object as its detections up to now show it.
+fn statistics(object: &Object, seen: &[&Source], images: usize) -> serde_json::Value {
+    let [ra, dec] = object.sky;
+    let east: Vec<f64> = seen
+        .iter()
+        .map(|s| ((s.sky[0] - ra + 540.0).rem_euclid(360.0) - 180.0) * dec.to_radians().cos())
+        .collect();
+    let north: Vec<f64> = seen.iter().map(|s| s.sky[1] - dec).collect();
+    let mut out = Map::new();
+    let mut put = |key: String, v: serde_json::Value| {
+        out.insert(key, v);
+    };
+    put("diaObjectId".into(), json!(object.id));
+    put("ra0".into(), json!(object.first[0]));
+    put("dec0".into(), json!(object.first[1]));
+    put("ra".into(), json!(ra));
+    put("dec".into(), json!(dec));
+    put("raSigma".into(), json!(scatter(&east, 0.0)));
+    put("decSigma".into(), json!(scatter(&north, 0.0)));
+    put("nDiaSources".into(), json!(seen.len()));
+    put("nCoverage".into(), json!(images));
+    put(
+        "firstDiaSourceMjd".into(),
+        json!(seen.first().map(|s| s.image.mjd)),
+    );
+    put(
+        "lastDiaSourceMjd".into(),
+        json!(seen.last().map(|s| s.image.mjd)),
+    );
+    for band in BANDS {
+        let of: Vec<&&Source> = seen.iter().filter(|s| s.image.band == band).collect();
+        if of.is_empty() {
+            continue;
+        }
+        let fluxes: Vec<f64> = of.iter().map(|s| s.flux).collect();
+        let weights: Vec<f64> = of.iter().map(|s| s.error.powi(-2)).collect();
+        let sum: f64 = weights.iter().sum();
+        let mean = fluxes.iter().zip(&weights).map(|(f, w)| f * w).sum::<f64>() / sum;
+        let slopes = of.iter().enumerate().flat_map(|(i, a)| {
+            of[i + 1..].iter().filter_map(move |b| {
+                let days = b.image.mjd - a.image.mjd;
+                (days > 0.0).then(|| (b.flux - a.flux) / days)
+            })
+        });
+        let slope = slopes.max_by(|a, b| a.abs().total_cmp(&b.abs()));
+        let errors: f64 = of.iter().map(|s| s.error).sum();
+        let mut put = |key: &str, v: serde_json::Value| put(format!("{band}PsfFlux{key}"), v);
+        put("Mean", json!(mean));
+        put("MeanErr", json!(sum.powf(-0.5)));
+        put("Sigma", json!(scatter(&fluxes, mean)));
+        put("Ndata", json!(of.len()));
+        put(
+            "Min",
+            json!(fluxes.iter().copied().fold(f64::INFINITY, f64::min)),
+        );
+        put(
+            "Max",
+            json!(fluxes.iter().copied().fold(f64::NEG_INFINITY, f64::max)),
+        );
+        put("MaxSlope", json!(slope));
+        put("ErrMean", json!(errors / of.len() as f64));
+    }
+    out.into()
+}
+
+fn forced(point: &Point, object: &Object, now: f64) -> serde_json::Value {
+    json!({
+        // One object has at most one in each image, of up to four million.
+        "diaForcedSourceId": (object.id - FIRST) << 22 | (point.image.id - FIRST),
+        "expId": point.image.id,
+        "detector": point.image.detector,
+        "ra": object.sky[0],
+        "dec": object.sky[1],
+        "band": point.image.band,
+        "psfFlux": point.flux,
+        "psfFluxErr": point.error,
+        "zeroPoint": ZERO_POINT,
+        "psfFitFlags": 0,
+        "midpointMjd": point.image.mjd,
+        "timeProcessedMjd": now,
+    })
+}
+
+/// FITS files of the new image, the reference and the difference around a detection.
+fn fits(cutouts: &Cutouts, source: &Source, header: &Header) -> [Vec<u8>; 3] {
+    let side = cutouts.side;
+    let at = header.candidates[source.candidate].at;
+    let corner = at.map(|v| v.round() - (side / 2) as f64);
+    // Degrees north and east per pixel along both axes.
+    let step = |d: [f64; 2]| {
+        let p = header.plate.sky([at[0] + d[0], at[1] + d[1]]);
+        let own = header.plate.sky(at);
+        let east = (p[0] - own[0] + 540.0).rem_euclid(360.0) - 180.0;
+        [east * own[1].to_radians().cos(), p[1] - own[1]]
+    };
+    let (along_x, along_y) = (step([0.0, 1.0]), step([1.0, 0.0]));
+    let cards = [
+        ("SIMPLE", "T".to_string()),
+        ("BITPIX", "-32".into()),
+        ("NAXIS", "2".into()),
+        ("NAXIS1", side.to_string()),
+        ("NAXIS2", side.to_string()),
+        ("BUNIT", "'nJy     '".into()),
+        ("MAGZERO", format!("{ZERO_POINT:.1}")),
+        ("CTYPE1", "'RA---TAN'".into()),
+        ("CTYPE2", "'DEC--TAN'".into()),
+        ("CRPIX1", format!("{:.4}", at[1] - corner[1] + 1.0)),
+        ("CRPIX2", format!("{:.4}", at[0] - corner[0] + 1.0)),
+        ("CRVAL1", format!("{:.9}", source.sky[0])),
+        ("CRVAL2", format!("{:.9}", source.sky[1])),
+        ("CD1_1", format!("{:.9E}", along_x[0])),
+        ("CD1_2", format!("{:.9E}", along_y[0])),
+        ("CD2_1", format!("{:.9E}", along_x[1])),
+        ("CD2_2", format!("{:.9E}", along_y[1])),
+    ];
+    let mut head: String = cards
+        .iter()
+        .map(|(key, value)| {
+            let value = if value.starts_with('\'') {
+                format!("{key:<8}= {value:<20}")
+            } else {
+                format!("{key:<8}= {value:>20}")
+            };
+            format!("{value:<80}")
+        })
+        .collect();
+    head += &format!("{:<80}", "END");
+    let blocks = |n: usize| n.div_ceil(2880) * 2880;
+    let mut images = cutouts.values.chunks_exact(side * side);
+    std::array::from_fn(|_| {
+        let mut file = head.clone().into_bytes();
+        file.resize(blocks(file.len()), b' ');
+        let image = images.next().unwrap_or_default();
+        file.extend(image.iter().flat_map(|v| v.to_be_bytes()));
+        file.resize(blocks(file.len()), 0);
+        file
+    })
+}

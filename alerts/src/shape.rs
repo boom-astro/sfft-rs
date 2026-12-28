@@ -1,0 +1,204 @@
+use ndarray::{Array2, ArrayView2};
+use phot::{Psf, solve3};
+use rayon::prelude::*;
+
+/// Positions within a pixel that the shape is known at, on each side of the centre.
+const PHASES: usize = 6;
+const PHASE: f64 = 0.1;
+// Lengths are in pixels, where the scale of the PSF is 1.
+/// A source is fitted in a box of this half-width, above the sky between these
+/// distances from it.
+const FIT: f64 = 2.0;
+const SKY: [f64; 2] = [15.0, 25.0];
+/// The least part of the squares of the shape that must be on pixels with a value.
+const COVERED: f64 = 0.5;
+
+/// What a source looks like in an image, wherever it falls within a pixel.
+pub struct Shape {
+    /// For each position within a pixel, in units of `PHASE`.
+    stamps: Array2<Array2<f64>>,
+    /// How many pixels a stamp reaches from its middle.
+    reach: usize,
+    pub scale: f64,
+}
+
+/// A source fitted at the place where it is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Fitted {
+    pub at: [f64; 2],
+    pub at_error: [f64; 2],
+    pub flux: f64,
+    pub error: f64,
+    /// The level around it.
+    pub sky: f64,
+    /// The mean square of what is left in the pixels of the fit, in units of the noise.
+    pub chi2: f64,
+    pub pixels: usize,
+}
+
+impl Shape {
+    pub fn new(psf: &Psf) -> Shape {
+        let side = 2 * PHASES + 1;
+        let phase = |i: usize| (i as f64 - PHASES as f64) * PHASE;
+        let stamps: Vec<Array2<f64>> = (0..side * side)
+            .into_par_iter()
+            .map(|i| psf.stamp([phase(i / side), phase(i % side)]))
+            .collect();
+        Shape {
+            stamps: Array2::from_shape_vec((side, side), stamps).expect("one stamp for each phase"),
+            reach: psf.reach(),
+            scale: psf.scale(),
+        }
+    }
+
+    /// That of a source at the centre of a pixel.
+    pub fn centered(&self) -> ArrayView2<'_, f64> {
+        self.stamps[[PHASES, PHASES]].view()
+    }
+
+    /// The light in a pixel this far from the one that a source is in, `offset` from
+    /// its centre.
+    pub fn light(&self, pixel: [isize; 2], offset: [f64; 2]) -> f64 {
+        let place = |i: usize| self.reach.checked_add_signed(pixel[i]);
+        let Some(p) = place(0).zip(place(1)) else {
+            return 0.0;
+        };
+        let part = |v: f64| {
+            let v = (v / PHASE + PHASES as f64).clamp(0.0, 2.0 * PHASES as f64);
+            let first = (v as usize).min(2 * PHASES - 1);
+            (first, v - first as f64)
+        };
+        let ((i, v), (j, u)) = (part(offset[0]), part(offset[1]));
+        let at = |i: usize, j: usize| self.stamps[[i, j]].get(p).copied().unwrap_or(0.0);
+        let row = |i: usize| at(i, j) * (1.0 - u) + at(i, j + 1) * u;
+        row(i) * (1.0 - v) + row(i + 1) * v
+    }
+
+    /// The flux that the centred shape gives a source of flux 1 this far from the
+    /// centre of a pixel.
+    pub fn response(&self, offset: [f64; 2]) -> f64 {
+        let center = self.centered();
+        let reach = self.reach as isize;
+        let (mut top, mut bottom) = (0.0, 0.0);
+        for ((y, x), model) in center.indexed_iter() {
+            top += model * self.light([y as isize - reach, x as isize - reach], offset);
+            bottom += model * model;
+        }
+        top / bottom
+    }
+
+    /// Fits a source near a position, which stays where it is unless `moves`. `None`
+    /// where too few pixels have a value, or if the source is not there.
+    pub fn fit(
+        &self,
+        image: ArrayView2<f32>,
+        variance: ArrayView2<f32>,
+        at: [f64; 2],
+        moves: bool,
+    ) -> Option<Fitted> {
+        let sky = self.sky(image, at);
+        let half = (FIT * self.scale).round() as isize;
+        let steps = (-half..=half).flat_map(|y| (-half..=half).map(move |x| [y, x]));
+        let steps: Vec<[isize; 2]> = steps.collect();
+        let start = at;
+        let mut at = at;
+        let mut last = None;
+        for _ in 0..12 {
+            let pixel = at.map(f64::round);
+            let offset = [at[0] - pixel[0], at[1] - pixel[1]];
+            let (mut a, mut b) = ([[0.0; 3]; 3], [0.0; 3]);
+            let (mut covered, mut all, mut noise, mut chi2, mut pixels) = (0.0, 0.0, 0.0, 0.0, 0);
+            let mut values = Vec::with_capacity(steps.len());
+            for &step in &steps {
+                let light = self.light(step, offset);
+                all += light * light;
+                let p = [0, 1].map(|i| usize::try_from(pixel[i] as isize + step[i]).ok());
+                let p = p[0].zip(p[1]);
+                let Some((v, var)) = p.and_then(|p| Some((*image.get(p)?, *variance.get(p)?)))
+                else {
+                    continue;
+                };
+                if !(v.is_finite() && var > 0.0) {
+                    continue;
+                }
+                const SMALL: f64 = 0.05;
+                let slope = [0, 1].map(|i| {
+                    let mut ends = [offset, offset];
+                    ends[0][i] -= SMALL;
+                    ends[1][i] += SMALL;
+                    (self.light(step, ends[1]) - self.light(step, ends[0])) / (2.0 * SMALL)
+                });
+                let terms = [light, slope[0], slope[1]];
+                let v = f64::from(v) - sky;
+                for i in 0..3 {
+                    b[i] += terms[i] * v;
+                    (0..3).for_each(|j| a[i][j] += terms[i] * terms[j]);
+                }
+                covered += light * light;
+                noise += light * light * f64::from(var);
+                values.push((v, light, f64::from(var)));
+                pixels += 1;
+            }
+            if covered < COVERED * all {
+                return None;
+            }
+            let flux = b[0] / a[0][0];
+            for (v, light, var) in &values {
+                chi2 += (v - flux * light).powi(2) / var;
+            }
+            let error = noise.sqrt() / covered;
+            let mean = values.iter().map(|v| v.2).sum::<f64>() / pixels as f64;
+            let place = |i: usize| (mean / a[i][i]).sqrt() / flux.abs();
+            let fitted = Fitted {
+                at,
+                at_error: [place(1), place(2)],
+                flux,
+                error,
+                sky,
+                chi2: chi2 / pixels as f64,
+                pixels,
+            };
+            if !moves {
+                return Some(fitted);
+            }
+            let better = last.is_none_or(|last: Fitted| fitted.chi2 <= last.chi2 * 1.001);
+            if better {
+                last = Some(fitted);
+            }
+            let [flux, y, x] = solve3(a, b)?;
+            let step = [y, x].map(|v| (v / flux).clamp(-0.4, 0.4));
+            if !step.iter().all(|v| v.is_finite()) || step[0].hypot(step[1]) < 1e-3 {
+                break;
+            }
+            at = [at[0] + step[0], at[1] + step[1]];
+            if (at[0] - start[0]).hypot(at[1] - start[1]) > 1.5 * self.scale {
+                break;
+            }
+        }
+        last
+    }
+
+    /// The level between two distances from a position.
+    fn sky(&self, image: ArrayView2<f32>, at: [f64; 2]) -> f64 {
+        let [inner, outer] = SKY.map(|r| r * self.scale);
+        let ends = |i: usize, n: usize| {
+            let on = |v: f64| v.clamp(0.0, n as f64) as usize;
+            on(at[i] - outer)..on(at[i] + outer + 1.0)
+        };
+        let mut values = Vec::new();
+        for y in ends(0, image.nrows()) {
+            for x in ends(1, image.ncols()) {
+                let r = (y as f64 - at[0]).hypot(x as f64 - at[1]);
+                let v = image[[y, x]];
+                if (inner..outer).contains(&r) && v.is_finite() {
+                    values.push(v);
+                }
+            }
+        }
+        if values.is_empty() {
+            return 0.0;
+        }
+        let middle = values.len() / 2;
+        f64::from(*values.select_nth_unstable_by(middle, f32::total_cmp).1)
+    }
+}

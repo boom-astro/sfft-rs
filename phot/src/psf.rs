@@ -538,6 +538,7 @@ fn spline_slope(t: f64) -> [f64; 4] {
     ]
 }
 
+/// The solution of three equations; `None` if there is not one.
 pub fn solve3(a: [[f64; 3]; 3], b: [f64; 3]) -> Option<[f64; 3]> {
     let determinant = |m: [[f64; 3]; 3]| {
         m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])

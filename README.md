@@ -26,6 +26,10 @@ The PSFs and the noise are taken to be the same over the whole image. Still to c
 
 [`phot`](phot) holds `forced-phot`, a program that measures light curves of transients in the public images of the Roman Space Telescope, the Zwicky Transient Facility and the Dark Energy Camera. It does everything that takes around the subtraction: reading the files, sky coordinates, PSFs from the stars, and checks of the pointing and the zero points.
 
+## Alerts from Roman's images
+
+[`alerts`](alerts) holds `sfft-alerts`, which watches Roman's public archive, subtracts earlier images from each new one, tells real changes from false ones with a model trained on Roman's images, and writes alerts.
+
 ## Use
 
 ```rust

@@ -22,6 +22,8 @@ pub struct Exposure {
     /// Without sky, NaN where a pixel is bad.
     pub image: Array2<f32>,
     pub error: Array2<f32>,
+    /// The pixels whose value may be wrong, if the file tells.
+    pub suspect: Option<Array2<bool>>,
     /// The noise of a pixel of blank sky.
     pub noise: f64,
     /// The pixels that a kernel can be fitted to.
@@ -41,6 +43,15 @@ pub struct CatalogStar {
 }
 
 impl Exposure {
+    /// From an image, all of it.
+    pub fn whole(mut image: Image) -> Result<Exposure, Error> {
+        let (ny, nx) = image.data.dim();
+        image.camera.cutout = ny.max(nx);
+        image.camera.nearest = None;
+        let middle = image.wcs.sky([ny, nx].map(|n| (n as f64 - 1.0) / 2.0));
+        Exposure::new(image, middle)
+    }
+
     /// From an image that holds a position, `[right ascension, declination]` in
     /// degrees.
     pub fn new(image: Image, position: [f64; 2]) -> Result<Exposure, Error> {
@@ -118,6 +129,7 @@ impl Exposure {
             origin,
             image: cut,
             error: cut_error,
+            suspect: image.suspect.map(|suspect| suspect.slice(part).to_owned()),
             fit,
             psf,
             stars,

@@ -1,0 +1,25 @@
+[package]
+name = "sfft-alerts"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Finds what changed on the sky in new images and sends alerts, from Roman's public archive to Avro packets"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/boom-astro/sfft-rs"
+
+[lib]
+name = "alerts"
+
+[dependencies]
+apache-avro = "0.21"
+flate2 = "1.1.9"
+forced-phot = { version = "0.1.0", path = "../phot" }
+ndarray = { version = "0.17.2", features = ["rayon"] }
+rayon = "1.12.0"
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sfft-rs = { version = "0.1.0", path = ".." }
+thiserror = "2.0.24"
+ureq = "3"

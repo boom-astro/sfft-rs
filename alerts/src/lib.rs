@@ -1,0 +1,46 @@
+//! Alerts for what changed on the sky, from new images as they become public.
+//!
+//! [`Subtraction`] makes the sky between the pixels from earlier images and takes it from
+//! a new one; [`find`] measures what stands out, a [`Model`] tells how likely each of
+//! those is to be real, and a [`Pack`] keeps enough to measure any other place later. A
+//! [`Store`] links detections to objects, [`Packets`] writes alerts, and a [`Survey`]
+//! does all of it for the images that an archive gets.
+
+#![recursion_limit = "256"]
+
+mod archive;
+mod beside;
+mod blend;
+mod error;
+mod fakes;
+mod find;
+mod healpix;
+mod measure;
+mod name;
+mod pack;
+mod packet;
+mod plan;
+mod plate;
+mod scene;
+mod score;
+mod shape;
+mod store;
+mod subtract;
+mod watch;
+
+pub use archive::Archive;
+pub use beside::{Beside, Fixed};
+pub use error::Error;
+pub use fakes::{Fake, choose};
+pub use find::{Candidate, FEATURES, find};
+pub use measure::{Job, examine, measure, open};
+pub use name::Name;
+pub use pack::{Cutouts, Forced, Header, Pack};
+pub use packet::Packets;
+pub use plan::{Known, Rules, plan};
+pub use plate::Plate;
+pub use score::Model;
+pub use shape::{Fitted, Shape};
+pub use store::{Object, Point, Source, Store, Stored};
+pub use subtract::{Quality, Subtracted, Subtraction, Unused};
+pub use watch::{Round, Survey, append, now, read, send};

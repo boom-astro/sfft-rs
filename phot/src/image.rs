@@ -10,6 +10,8 @@ use crate::{Error, Wcs, decam, roman, ztf};
 pub struct Image {
     /// NaN where a pixel is bad.
     pub data: Array2<f32>,
+    /// The pixels that have a value which may be wrong, if the file tells.
+    pub suspect: Option<Array2<bool>>,
     pub noise: Noise,
     pub wcs: Wcs,
     pub camera: Camera,

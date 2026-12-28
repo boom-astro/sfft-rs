@@ -63,6 +63,7 @@ pub fn open(path: &Path, mut fits: Fits) -> Result<Image, Error> {
     }
     Ok(Image {
         data,
+        suspect: None,
         noise: Noise::Gain(gain),
         wcs: Wcs::Fits(Box::new(sfft::Wcs::from_header(&header)?)),
         camera: CAMERA,

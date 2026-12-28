@@ -1,5 +1,5 @@
 [workspace]
-members = ["phot"]
+members = ["alerts", "phot"]
 # Built by maturin.
 exclude = ["python"]
 

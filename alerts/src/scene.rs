@@ -1,0 +1,590 @@
+//! The sky as earlier images show it, on a grid finer than their pixels.
+//!
+//! Roman's pixels are too large for its PSF, so an image cannot be moved by a part of a
+//! pixel without errors that look like new sources. Images with different places of the
+//! pixels on the sky together tell what is in between.
+
+use ndarray::{Array2, s};
+use rayon::prelude::*;
+use sfft::Mapping;
+
+/// Fine cells along a pixel.
+pub const FINE: usize = 2;
+/// The sky is found in tiles of this many pixels, with this many more on every side.
+const TILE: usize = 64;
+const MARGIN: usize = 6;
+/// Positions are linear over this many pixels.
+const STEP: usize = 16;
+/// How much the sky is held to what a PSF can show, relative to a pixel of one image.
+const HOLD: f32 = 1e-3;
+const ITERATIONS: usize = 30;
+/// A pixel is left out if it is this many times its noise away from what a PSF can make
+/// of the other images: up to this many times more or less light than around it.
+const CLIP: f32 = 5.0;
+const SHARP: f32 = 3.0;
+/// And once the sky is known, if it is as far from it, with this error of its light.
+const INEXACT: f32 = 0.1;
+
+/// An earlier image with the flux scale of the new one.
+pub struct Earlier {
+    /// NaN where it has no value.
+    pub image: Array2<f32>,
+    pub variance: Array2<f32>,
+    /// Where its pixels are on the new image, and the other way.
+    pub there: Mapping,
+    pub back: Mapping,
+}
+
+/// The sky at the nodes of the fine grid, blurred by the PSF and the pixels.
+pub struct Scene {
+    /// Node `[2 y, 2 x]` is at the centre of pixel `[y, x]`.
+    pub light: Array2<f32>,
+    /// The sum of the weights around each pixel, as of images that all reach it.
+    pub weight: Array2<f32>,
+    /// How many images there are at each pixel.
+    pub depth: Array2<f32>,
+    /// The mean square of what the images differ from the sky around each pixel, over
+    /// their variance.
+    pub misfit: Array2<f32>,
+}
+
+impl Scene {
+    /// Leaves out pixels of the images that disagree with the others.
+    pub fn new(shape: (usize, usize), images: &mut [Earlier], likeness: &Likeness) -> Scene {
+        clean(shape, images);
+        let tiles = (shape.0.div_ceil(TILE), shape.1.div_ceil(TILE));
+        let images = &*images;
+        let solved: Vec<Tile> = (0..tiles.0 * tiles.1)
+            .into_par_iter()
+            .map(|i| Tile::solve([i / tiles.1 * TILE, i % tiles.1 * TILE], images, likeness))
+            .collect();
+        let mut scene = Scene {
+            light: Array2::from_elem((FINE * shape.0, FINE * shape.1), f32::NAN),
+            weight: Array2::zeros(shape),
+            depth: Array2::zeros(shape),
+            misfit: Array2::zeros(shape),
+        };
+        for (i, tile) in solved.iter().enumerate() {
+            let (y, x) = (i / tiles.1 * TILE, i % tiles.1 * TILE);
+            let (h, w) = (TILE.min(shape.0 - y), TILE.min(shape.1 - x));
+            let fine = s![FINE * y..FINE * (y + h), FINE * x..FINE * (x + w)];
+            let part = tile.light.slice(s![..FINE * h, ..FINE * w]);
+            scene.light.slice_mut(fine).assign(&part);
+            let coarse = s![y..y + h, x..x + w];
+            let part = tile.weight.slice(s![..h, ..w]);
+            scene.weight.slice_mut(coarse).assign(&part);
+            let part = tile.depth.slice(s![..h, ..w]);
+            scene.depth.slice_mut(coarse).assign(&part);
+            let part = tile.misfit.slice(s![..h, ..w]);
+            scene.misfit.slice_mut(coarse).assign(&part);
+        }
+        scene
+    }
+}
+
+/// Blanks the pixels that differ from the median of the images.
+fn clean(shape: (usize, usize), images: &mut [Earlier]) {
+    if images.len() < 2 {
+        return;
+    }
+    let moved: Vec<Array2<f32>> = images
+        .iter()
+        .map(|e| {
+            e.back
+                .resample(e.image.view(), sfft::Interpolation::Bilinear)
+        })
+        .collect();
+    let mut median = Array2::from_elem(shape, f32::NAN);
+    let rows = median.axis_iter_mut(ndarray::Axis(0)).into_par_iter();
+    rows.enumerate()
+        .for_each_init(Vec::new, |values, (y, mut row)| {
+            for (x, out) in row.iter_mut().enumerate() {
+                values.clear();
+                values.extend(moved.iter().map(|m| m[[y, x]]).filter(|v| v.is_finite()));
+                if !values.is_empty() {
+                    // Of two, the fainter, as defects are bright.
+                    let k = (values.len() - 1) / 2;
+                    *out = *values.select_nth_unstable_by(k, f32::total_cmp).1;
+                }
+            }
+        });
+    drop(moved);
+    let median = &median;
+    let range = Array2::from_shape_fn(shape, |(y, x)| {
+        let ends = |c: usize, n: usize| c.saturating_sub(1)..(c + 2).min(n);
+        let near = median.slice(s![ends(y, shape.0), ends(x, shape.1)]);
+        let near = near.iter().filter(|v| v.is_finite());
+        near.fold([f32::MAX, f32::MIN], |[a, b], v| [a.min(*v), b.max(*v)])
+    });
+    let cleaned: Vec<Array2<f32>> = images
+        .par_iter_mut()
+        .map(|e| {
+            let columns = e.image.ncols();
+            let mut image = std::mem::take(&mut e.image);
+            let (e, variance) = (&*e, &e.variance);
+            let rows = image.axis_iter_mut(ndarray::Axis(0)).into_par_iter();
+            rows.enumerate().for_each(|(y, mut row)| {
+                positions(e, y, 0..columns, |x, at| {
+                    let near = at.map(|v| v.round());
+                    if near[0] < 0.0 || near[1] < 0.0 {
+                        return;
+                    }
+                    let p = [near[0] as usize, near[1] as usize];
+                    let Some(&[low, high]) = range.get(p).filter(|r| r[0] <= r[1]) else {
+                        return;
+                    };
+                    let error = CLIP * variance[[y, x]].sqrt();
+                    let limits = [low.max(0.0) / SHARP - error, high.max(0.0) * SHARP + error];
+                    if row[x] < limits[0] || row[x] > limits[1] {
+                        row[x] = f32::NAN;
+                    }
+                });
+            });
+            image
+        })
+        .collect();
+    images
+        .iter_mut()
+        .zip(cleaned)
+        .for_each(|(e, image)| e.image = image);
+}
+
+/// Calls a function with the pixels of a row and where they are on the new image.
+fn positions(
+    image: &Earlier,
+    y: usize,
+    columns: std::ops::Range<usize>,
+    mut f: impl FnMut(usize, [f32; 2]),
+) {
+    let mut start = columns.start;
+    let mut first = image.there.at([y as f64, start as f64]);
+    while start < columns.end {
+        let end = start + STEP;
+        let last = image.there.at([y as f64, end as f64]);
+        let slope = [0, 1].map(|i| ((last[i] - first[i]) / STEP as f64) as f32);
+        for x in start..end.min(columns.end) {
+            let step = (x - start) as f32;
+            f(x, [0, 1].map(|i| first[i] as f32 + step * slope[i]));
+        }
+        (start, first) = (end, last);
+    }
+}
+
+struct Tile {
+    light: Array2<f32>,
+    weight: Array2<f32>,
+    depth: Array2<f32>,
+    misfit: Array2<f32>,
+}
+
+/// A pixel of an image within a tile.
+#[derive(Clone, Copy)]
+struct Sample {
+    /// The first of the four nodes around it along both axes, and where it is after the
+    /// second.
+    node: usize,
+    part: [f32; 2],
+    value: f32,
+    variance: f32,
+    /// One over the variance of a pixel of blank sky.
+    weight: f32,
+}
+
+/// The nodes along a tile, with one before and two after for the splines at its edge.
+const SIDE: usize = FINE * (TILE + 2 * MARGIN) + 3;
+/// Empty nodes around them, so that every node has all its neighbours.
+const PAD: usize = 8;
+const STRIDE: usize = SIDE + 2 * PAD;
+const NODES: usize = STRIDE * (SIDE + 2 * PAD);
+
+/// What a node shares with its neighbours: those 0 to 3 rows later, and -3 to 3 columns.
+/// The neighbours before it have the rest.
+type Pairs = [[f32; 8]; 4];
+const SAME: usize = 3;
+
+/// The weights of the four nodes around a position `t` past the second of them.
+fn spline(t: f32) -> [f32; 4] {
+    let u = 1.0 - t;
+    [
+        u * u * u / 6.0,
+        (4.0 + t * t * (3.0 * t - 6.0)) / 6.0,
+        (4.0 + u * u * (3.0 * u - 6.0)) / 6.0,
+        t * t * t / 6.0,
+    ]
+}
+
+/// The sum of squares to make least, as a function of the spline's coefficients.
+struct Squares {
+    pairs: Vec<Pairs>,
+    target: Vec<f32>,
+    count: Vec<f32>,
+}
+
+fn node(y: usize, x: usize) -> usize {
+    (y + PAD) * STRIDE + PAD + x
+}
+
+impl Tile {
+    fn solve(corner: [usize; 2], images: &[Earlier], likeness: &Likeness) -> Tile {
+        let mut tile = Tile {
+            light: Array2::from_elem((FINE * TILE, FINE * TILE), f32::NAN),
+            weight: Array2::zeros((TILE, TILE)),
+            depth: Array2::zeros((TILE, TILE)),
+            misfit: Array2::zeros((TILE, TILE)),
+        };
+        let origin = corner.map(|v| v as f32 - MARGIN as f32);
+        let mut samples = Vec::new();
+        for image in images {
+            collect(image, origin, &mut samples);
+        }
+        let Some(typical) = samples.iter().map(|s| s.weight).reduce(f32::max) else {
+            return tile;
+        };
+        let mut squares = Squares::new();
+        samples.iter().for_each(|s| squares.add(s, 1.0));
+        let (mut c, mut u) = (vec![0.0; NODES], vec![0.0; NODES]);
+        squares.least(&mut c, &mut u, likeness, HOLD * typical);
+        let far = |s: &Sample| {
+            let light = s.light(&c);
+            let error = s.variance + (INEXACT * light).powi(2);
+            (s.value - light).powi(2) > CLIP * CLIP * error
+        };
+        let (out, mut samples): (Vec<Sample>, Vec<Sample>) = samples.into_iter().partition(far);
+        if !out.is_empty() {
+            out.iter().for_each(|s| squares.add(s, -1.0));
+            squares.least(&mut c, &mut u, likeness, HOLD * typical);
+        }
+        let first = FINE * MARGIN + 1;
+        for ((y, x), out) in tile.light.indexed_iter_mut() {
+            // The spline at its nodes.
+            const W: [f32; 3] = [1.0 / 6.0, 4.0 / 6.0, 1.0 / 6.0];
+            let row = |g: usize| (0..3).map(|k| W[k] * c[g + k]).sum::<f32>();
+            let row = |j: usize| W[j] * row(node(first + y + j - 1, first + x - 1));
+            *out = (0..3).map(row).sum();
+        }
+        // Each pixel of an image spreads its weight over the fine cells of a pixel.
+        let around = |of: &[f32], y: usize, x: usize| -> f32 {
+            let g = node(first + FINE * y, first + FINE * x);
+            let around = [0, 1, STRIDE, STRIDE + 1].map(|d| of[g + d] + of[g - d]);
+            around.iter().sum::<f32>() / 8.0 * (FINE * FINE) as f32
+        };
+        let depth = std::mem::replace(&mut squares.count, vec![0.0; NODES]);
+        for s in &mut samples {
+            s.value = (s.value - s.light(&c)).powi(2) / s.variance;
+            s.count(&mut squares.count);
+        }
+        for ((y, x), out) in tile.depth.indexed_iter_mut() {
+            *out = around(&depth, y, x);
+            tile.weight[[y, x]] = *out * typical;
+            tile.misfit[[y, x]] = around(&squares.count, y, x) / out.max(0.1);
+        }
+        tile
+    }
+}
+
+/// Finds the pixels of an image that are on a tile.
+fn collect(from: &Earlier, origin: [f32; 2], samples: &mut Vec<Sample>) {
+    let size = (TILE + 2 * MARGIN) as f64;
+    let (ny, nx) = from.image.dim();
+    let ends = [[0.0, 0.0], [0.0, size], [size, 0.0], [size, size]];
+    let ends = ends.map(|e| from.back.at([0, 1].map(|i| f64::from(origin[i]) + e[i])));
+    if !ends.iter().flatten().all(|v| v.is_finite()) {
+        return;
+    }
+    let span = |i: usize, n: usize| {
+        let low = ends.iter().map(|e| e[i]).fold(f64::MAX, f64::min) - 1.0;
+        let high = ends.iter().map(|e| e[i]).fold(f64::MIN, f64::max) + 2.0;
+        let clamp = |v: f64| v.clamp(0.0, n as f64) as usize;
+        clamp(low)..clamp(high)
+    };
+    let (rows, columns) = (span(0, ny), span(1, nx));
+    let part = from.variance.slice(s![rows.clone(), columns.clone()]);
+    let mut values: Vec<f32> = part.iter().step_by(37).copied().collect();
+    values.retain(|v| v.is_finite() && *v > 0.0);
+    if values.is_empty() {
+        return;
+    }
+    let k = values.len() / 2;
+    let weight = 1.0 / *values.select_nth_unstable_by(k, f32::total_cmp).1;
+    let last = (SIDE - 4) as f32;
+    for y in rows {
+        let (image, variance) = (from.image.row(y), from.variance.row(y));
+        positions(from, y, columns.clone(), |x, at| {
+            let g = [0, 1].map(|i| (at[i] - origin[i]) * FINE as f32);
+            if image[x].is_finite() && g.iter().all(|g| *g >= 0.0 && *g <= last) {
+                samples.push(Sample {
+                    node: node(g[0] as usize, g[1] as usize),
+                    part: g.map(f32::fract),
+                    value: image[x],
+                    variance: variance[x],
+                    weight,
+                });
+            }
+        });
+    }
+}
+
+impl Sample {
+    fn light(&self, c: &[f32]) -> f32 {
+        let (wy, wx) = (spline(self.part[0]), spline(self.part[1]));
+        let row = |j: usize| -> f32 {
+            let c = &c[self.node + j * STRIDE..][..4];
+            c.iter().zip(&wx).map(|(c, w)| c * w).sum()
+        };
+        (0..4).map(|j| wy[j] * row(j)).sum()
+    }
+
+    /// Spreads its value over the nodes around.
+    fn count(&self, out: &mut [f32]) {
+        let (wy, wx) = (spline(self.part[0]), spline(self.part[1]));
+        for (j, wy) in wy.iter().enumerate() {
+            let out = &mut out[self.node + j * STRIDE..][..4];
+            out.iter_mut()
+                .zip(&wx)
+                .for_each(|(out, wx)| *out += self.value * wy * wx);
+        }
+    }
+}
+
+impl Squares {
+    fn new() -> Squares {
+        Squares {
+            pairs: vec![[[0.0; 8]; 4]; NODES],
+            target: vec![0.0; NODES],
+            count: vec![0.0; NODES],
+        }
+    }
+
+    /// Adds a sample this many times.
+    fn add(&mut self, s: &Sample, times: f32) {
+        let (wy, wx) = (spline(s.part[0]), spline(s.part[1]));
+        for j in 0..4 {
+            for k in 0..4 {
+                let here = s.node + j * STRIDE + k;
+                let part = times * wy[j] * wx[k];
+                self.count[here] += part;
+                let part = part * s.weight;
+                self.target[here] += part * s.value;
+                let [first, rest @ ..] = &mut self.pairs[here];
+                // Each pair of a row counts once.
+                for l in k..4 {
+                    first[SAME + l - k] += part * wy[j] * wx[l];
+                }
+                for (row, wy) in rest.iter_mut().zip(&wy[j + 1..]) {
+                    let part = part * wy;
+                    let row = &mut row[SAME - k..SAME - k + 4];
+                    row.iter_mut().zip(&wx).for_each(|(p, wx)| *p += part * wx);
+                }
+            }
+        }
+    }
+
+    fn times(&self, x: &[f32], out: &mut [f32]) {
+        out.fill(0.0);
+        for y in 0..SIDE {
+            for g in node(y, 0)..node(y, SIDE) {
+                let v = x[g];
+                let pairs = &self.pairs[g];
+                let mut sum = -pairs[0][SAME] * v;
+                for (i, row) in pairs.iter().enumerate() {
+                    let start = g + i * STRIDE - SAME;
+                    let x = x[start..].first_chunk::<8>().expect("nodes have a border");
+                    let out = out[start..]
+                        .first_chunk_mut::<8>()
+                        .expect("nodes have a border");
+                    let mut part = [0.0; 8];
+                    for k in 0..8 {
+                        part[k] = row[k] * x[k];
+                        out[k] += row[k] * v;
+                    }
+                    sum += part.iter().sum::<f32>();
+                }
+                out[g] += sum;
+            }
+        }
+    }
+
+    /// The coefficients of the least sum, by conjugate gradients in steps that look
+    /// like the sky.
+    /// They start from what `c` has, the likeness times `u`.
+    fn least(&self, c: &mut [f32], u: &mut [f32], likeness: &Likeness, hold: f32) {
+        let dot = |a: &[f32], b: &[f32]| -> f64 {
+            let parts = a.chunks(256).zip(b.chunks(256));
+            let sum = |(a, b): (&[f32], &[f32])| a.iter().zip(b).map(|(a, b)| a * b).sum::<f32>();
+            parts.map(|part| f64::from(sum(part))).sum()
+        };
+        let add = |a: &mut [f32], step: f32, b: &[f32]| {
+            a.iter_mut().zip(b).for_each(|(a, b)| *a += step * b);
+        };
+        let mut ap = vec![0.0; NODES];
+        self.times(c, &mut ap);
+        add(&mut ap, hold, u);
+        let mut r = self.target.clone();
+        add(&mut r, -1.0, &ap);
+        let mut z = vec![0.0; NODES];
+        likeness.times(&r, &mut z);
+        // `p` is the likeness times `q`.
+        let (mut p, mut q) = (z.clone(), r.clone());
+        let mut size = dot(&r, &z);
+        let small = 1e-8 * size;
+        for _ in 0..ITERATIONS {
+            if size <= small {
+                break;
+            }
+            self.times(&p, &mut ap);
+            add(&mut ap, hold, &q);
+            let step = (size / dot(&p, &ap)) as f32;
+            add(c, step, &p);
+            add(u, step, &q);
+            add(&mut r, -step, &ap);
+            likeness.times(&r, &mut z);
+            let next = dot(&r, &z);
+            let part = (next / size) as f32;
+            for ((p, z), (q, r)) in p.iter_mut().zip(&z).zip(q.iter_mut().zip(&r)) {
+                *p = z + part * *p;
+                *q = r + part * *q;
+            }
+            size = next;
+        }
+    }
+}
+
+/// How alike the light of nodes is, by the rows or columns between them, when the sky is
+/// points of light behind a PSF. It is that of the rows times that of the columns.
+pub struct Likeness([f32; 2 * REACH + 1]);
+
+const REACH: usize = 7;
+
+impl Likeness {
+    /// `psf` gives the light at each pixel of a source this far from the centre of its
+    /// pixel, on a square with that pixel in the middle.
+    pub fn new(psf: impl Fn([f64; 2]) -> Array2<f64>) -> Likeness {
+        const WIDTH: f64 = 3.0;
+        let part = |i: usize| i as f64 / FINE as f64;
+        let side = FINE * psf([0.0; 2]).nrows();
+        let mut fine = Array2::<f64>::zeros((side, side));
+        for i in 0..FINE {
+            for j in 0..FINE {
+                // A source before the centre shows what is after it.
+                for ((y, x), v) in psf([-part(i), -part(j)]).indexed_iter() {
+                    fine[[FINE * y + i, FINE * x + j]] = *v;
+                }
+            }
+        }
+        let sum = |d: usize| -> f64 {
+            let along = |a: ndarray::ArrayView2<f64>, b: ndarray::ArrayView2<f64>| -> f64 {
+                a.iter().zip(&b).map(|(a, b)| a * b).sum()
+            };
+            along(fine.slice(s![d.., ..]), fine.slice(s![..side - d, ..]))
+                + along(fine.slice(s![.., d..]), fine.slice(s![.., ..side - d]))
+        };
+        let all = sum(0);
+        Likeness(std::array::from_fn(|i| {
+            let d = i.abs_diff(REACH);
+            // Ends smoothly.
+            let end = (-0.5 * (d as f64 / WIDTH).powi(2)).exp();
+            (sum(d) / all * end) as f32
+        }))
+    }
+
+    fn times(&self, x: &[f32], out: &mut [f32]) {
+        let mut rows = vec![0.0; NODES];
+        for y in 0..SIDE {
+            let out = &mut rows[node(y, 0)..node(y, SIDE)];
+            for (i, tap) in self.0.iter().enumerate() {
+                let x = &x[(y + PAD + i - REACH) * STRIDE + PAD..][..SIDE];
+                out.iter_mut().zip(x).for_each(|(out, x)| *out += tap * x);
+            }
+        }
+        out.fill(0.0);
+        for y in 0..SIDE {
+            let out = &mut out[node(y, 0)..node(y, SIDE)];
+            for (i, tap) in self.0.iter().enumerate() {
+                let x = &rows[node(y, 0) + i - REACH..][..SIDE];
+                out.iter_mut().zip(x).for_each(|(out, x)| *out += tap * x);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WIDTH: f64 = 0.45;
+
+    /// The part of a star's light in a pixel this far from it.
+    fn star(at: [f64; 2]) -> f64 {
+        // An error function by its integral.
+        let part = |d: f64| {
+            let steps = 20;
+            let sum = (0..steps).map(|i| {
+                let v = d - 0.5 + (i as f64 + 0.5) / steps as f64;
+                (-0.5 * (v / WIDTH).powi(2)).exp()
+            });
+            sum.sum::<f64>() / steps as f64 / (WIDTH * std::f64::consts::TAU.sqrt())
+        };
+        part(at[0]) * part(at[1])
+    }
+
+    fn sky(shape: (usize, usize), shift: [f64; 2], stars: &[[f64; 3]]) -> Array2<f32> {
+        Array2::from_shape_fn(shape, |(y, x)| {
+            let light = stars.iter().map(|[a, b, flux]| {
+                let d = [y as f64 - a - shift[0], x as f64 - b - shift[1]];
+                if d[0].abs() < 6.0 && d[1].abs() < 6.0 {
+                    flux * star(d)
+                } else {
+                    0.0
+                }
+            });
+            light.sum::<f64>() as f32
+        })
+    }
+
+    fn worst(shifts: &[[f64; 2]]) -> f32 {
+        let shape = (90, 90);
+        let stars: Vec<[f64; 3]> = (0..25)
+            .map(|i| {
+                [
+                    10.13 + 14.37 * (i / 5) as f64,
+                    11.4 + 14.21 * (i % 5) as f64,
+                    1000.0,
+                ]
+            })
+            .collect();
+        let mut images: Vec<Earlier> = shifts
+            .iter()
+            .map(|&s| Earlier {
+                image: sky(shape, s, &stars),
+                variance: Array2::from_elem(shape, 1.0),
+                there: Mapping::new(shape, |at| Some([at[0] - s[0], at[1] - s[1]])),
+                back: Mapping::new(shape, |at| Some([at[0] + s[0], at[1] + s[1]])),
+            })
+            .collect();
+        let likeness = Likeness::new(|offset| {
+            Array2::from_shape_fn((17, 17), |(y, x)| {
+                star([y as f64 - 8.0 - offset[0], x as f64 - 8.0 - offset[1]])
+            })
+        });
+        let scene = Scene::new(shape, &mut images, &likeness);
+        let truth = sky(shape, [0.0; 2], &stars);
+        let peak = truth.iter().copied().fold(0.0, f32::max);
+        let errors = truth.indexed_iter().map(|((y, x), v)| {
+            let inside = (8..82).contains(&y) && (8..82).contains(&x);
+            if inside {
+                (scene.light[[2 * y, 2 * x]] - v).abs() / peak
+            } else {
+                0.0
+            }
+        });
+        errors.fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn dithered_images_tell_the_sky_between_their_pixels() {
+        let shifts = [[0.3, 0.1], [0.62, 0.4], [0.17, 0.83], [0.9, 0.55]];
+        let four = worst(&shifts);
+        assert!(four < 0.05, "{four}");
+        assert!(worst(&shifts[..1]) > 2.0 * four);
+    }
+}

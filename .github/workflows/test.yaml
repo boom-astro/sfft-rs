@@ -40,5 +40,5 @@ jobs:
       - run: cargo fmt --check && cargo clippy -- -D warnings
         working-directory: python
       - run: pip install ./python pytest ruff
-      - run: ruff check --line-length 100 python && ruff format --line-length 100 --check python
+      - run: ruff check --line-length 100 python alerts && ruff format --line-length 100 --check python alerts
       - run: pytest python/tests
