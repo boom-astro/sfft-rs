@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
@@ -17,6 +17,7 @@ use crate::subtract::Quality;
 use crate::{Candidate, Error, Plate, Shape};
 
 const MAGIC: &[u8; 8] = b"SFFTALR2";
+const OLD_MAGIC: &[u8; 8] = b"SFFTALR1";
 /// Signal-to-noise ratios are stored in steps up to a limit, and by their logarithm
 /// beyond.
 const STEP: f32 = 0.2;
@@ -202,6 +203,61 @@ impl Pack {
         write_blocks(path, &front, &[vec![header], tiles, cutouts].concat())
     }
 
+    /// Writes a file of the old format again in this one, with the same values. `false` if
+    /// it is not of the old format.
+    pub fn repack(path: &Path) -> Result<bool, Error> {
+        let mut from = BufReader::new(File::open(path)?);
+        let mut magic = [0; 8];
+        from.read_exact(&mut magic)?;
+        if &magic != OLD_MAGIC {
+            return Ok(false);
+        }
+        let mut block = || {
+            let mut length = [0; 8];
+            from.read_exact(&mut length)?;
+            let mut bytes = vec![0; u64::from_le_bytes(length) as usize];
+            from.read_exact(&mut bytes)?;
+            inflated(&bytes)
+        };
+        let header: Header = serde_json::from_slice(&block()?)?;
+        let [ny, nx] = header.plate.shape;
+        let blocks = [block()?, block()?, block()?, block()?, block()?];
+        let [low, high, error, _, stamps] = blocks;
+        let plane = |mut bytes: Vec<u8>| {
+            for row in bytes.chunks_exact_mut(nx) {
+                let mut last = 0_u8;
+                for v in row {
+                    last = last.wrapping_add(*v);
+                    *v = last;
+                }
+            }
+            let plane = Array2::from_shape_vec((ny, nx), bytes);
+            plane.map_err(|_| Error::Input("an image has another shape".into()))
+        };
+        let (low, high, error) = (plane(low)?, plane(high)?, plane(error)?);
+        let ratio = ndarray::Zip::from(&low)
+            .and(&high)
+            .map_collect(|low, high| i16::from_le_bytes([*low, *high]));
+        let mut cutouts = Vec::new();
+        let mut rest = &stamps[..];
+        while let Some((side, after)) = rest.split_first_chunk::<4>() {
+            let side = u32::from_le_bytes(*side) as usize;
+            let short = || Error::Input("a cutout is cut short".into());
+            let (steps, after) = after.split_at_checked(6 * side * side).ok_or_else(short)?;
+            let values = light(steps, header.noise);
+            cutouts.push(Cutouts { side, values });
+            rest = after;
+        }
+        let pack = Pack {
+            header,
+            ratio,
+            error,
+            cutouts,
+        };
+        pack.write(path)?;
+        Ok(true)
+    }
+
     /// The differences between neighbours, which are alike, take less space.
     fn tile(&self, (y, x): (usize, usize)) -> Vec<u8> {
         let (ny, nx) = self.ratio.dim();
@@ -247,7 +303,11 @@ impl Packed {
         file.read_exact(&mut magic)?;
         if &magic != MAGIC {
             let path = path.display();
-            return Err(Error::Input(format!("{path} is no measured image")));
+            return Err(Error::Input(if &magic == OLD_MAGIC {
+                format!("{path} is of the old format, which `repack` changes")
+            } else {
+                format!("{path} is no measured image")
+            }));
         }
         file.read_exact(&mut length)?;
         let length = u64::from_le_bytes(length) as usize;
@@ -274,15 +334,9 @@ impl Packed {
         let before: usize = sizes[..i].iter().sum();
         let start = self.start + self.front.header + tiles + before;
         let bytes = inflated(&bytes(&self.file, start, size)?)?;
-        let noise = self.front.noise as f32;
-        let values = bytes.as_chunks::<2>().0.iter();
-        let values = values.map(|b| match i16::from_le_bytes(*b) {
-            i16::MIN => f32::NAN,
-            v => (f32::from(v) / FINE).sinh() * noise,
-        });
         Ok(Cutouts {
             side: (bytes.len() / 6).isqrt(),
-            values: values.collect(),
+            values: light(&bytes, self.front.noise),
         })
     }
 
@@ -388,6 +442,16 @@ fn write_blocks(path: &Path, front: &Front, blocks: &[Vec<u8>]) -> Result<(), Er
     }
     out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
     Ok(std::fs::rename(part, path)?)
+}
+
+/// The pixels of cutouts from their steps.
+fn light(steps: &[u8], noise: f64) -> Vec<f32> {
+    let steps = steps.as_chunks::<2>().0.iter();
+    let values = steps.map(|b| match i16::from_le_bytes(*b) {
+        i16::MIN => f32::NAN,
+        v => (f32::from(v) / FINE).sinh() * noise as f32,
+    });
+    values.collect()
 }
 
 fn bytes(file: &File, start: usize, length: usize) -> Result<Vec<u8>, Error> {

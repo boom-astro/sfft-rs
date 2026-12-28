@@ -87,7 +87,7 @@ sfft-alerts alerts 1.sqlite alerts --each
 
 `--within` takes two right ascensions and two declinations. Each area needs a number of its own from 0 to 1999, so that no two objects or detections have the same.
 
-`show` prints what a pack holds as JSON, `flux` gives the flux at any place in it, and `moving` lists what moves slowly.
+`repack` writes packs of the old format in the new one, with the same values. `show` prints what a pack holds as JSON, `flux` gives the flux at any place in it, and `moving` lists what moves slowly.
 
 ## Training
 

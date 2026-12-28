@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use alerts::{
-    Archive, Area, Error, Job, Known, Model, Packed, Packets, Rules, Shelf, Store, Survey, Topic,
-    append, choose, measure, open, plan, read, send, send_each,
+    Archive, Area, Error, Job, Known, Model, Pack, Packed, Packets, Rules, Shelf, Store, Survey,
+    Topic, append, choose, measure, open, plan, read, send, send_each,
 };
 use phot::parse_mjd;
 use rayon::prelude::*;
@@ -30,6 +30,7 @@ or, one step at a time:
                                               measures those of a list of jobs that the
                                               packs of a folder do not have yet
   sfft-alerts score [--model FILE] PACK...    scores the candidates again
+  sfft-alerts repack PACK...                  writes packs of the old format in the new one
   sfft-alerts link STORE PACK...              links what changed to objects
   sfft-alerts alerts STORE FOLDER [--each] [--kafka FILE] [--topic NAME]
                                               writes, and sends, alerts for what is likely
@@ -123,6 +124,12 @@ fn run(arguments: &[&str]) -> Result<(), Error> {
                 }
                 pack.rewrite(path, &header)?;
             }
+        }
+        ["repack", packs @ ..] => {
+            let repack = |path: &&str| Pack::repack(Path::new(path)).map(usize::from);
+            let old = packs.par_iter().map(repack);
+            let old = old.try_reduce(|| 0, |a, b| Ok(a + b))?;
+            say(format!("{old} of {} packs were old", packs.len()));
         }
         [command @ ("images" | "link"), store, rest @ ..] => {
             let mut store = Store::open(Path::new(store))?;
