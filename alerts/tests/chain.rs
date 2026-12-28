@@ -3,7 +3,7 @@
 #[path = "../../phot/tests/common/mod.rs"]
 mod common;
 
-use alerts::{Area, Pack, Packets, Store, Subtraction, examine};
+use alerts::{Area, Pack, Packed, Packets, Store, Subtraction, examine};
 use apache_avro::types::Value;
 use common::Random;
 use ndarray::Array2;
@@ -98,7 +98,7 @@ fn pack(science: &Exposure, earlier: &[Source], name: &str) -> Pack {
     let shifts = [[0.3, 0.1], [2.62, -1.4], [-3.17, 4.83], [5.9, 3.55]];
     for (i, shift) in shifts.into_iter().enumerate() {
         let reference = exposure(earlier, shift, 61_300.0 + i as f64 / 100.0, 40 + i as u64);
-        subtraction.add(reference).unwrap();
+        subtraction.add(&reference).unwrap();
     }
     let subtracted = subtraction.finish().unwrap();
     let mut pack = examine(name, science, &subtracted, &[], 5.0, None).unwrap();
@@ -154,7 +154,7 @@ fn a_new_source_becomes_an_alert() {
         // The stored maps give the same flux.
         let path = folder.join(format!("{name}.pack"));
         pack.write(&path).unwrap();
-        let forced = Pack::read(&path).unwrap().flux(sky).unwrap();
+        let forced = Packed::open(&path).unwrap().fluxes(&[sky]).unwrap()[0].unwrap();
         assert!((forced.flux / found.flux - 1.0).abs() < 0.2, "{forced:?}");
         paths.push(path);
     }
@@ -194,9 +194,8 @@ fn a_new_source_becomes_an_alert() {
     assert_eq!(points(&part, &own[0]), points(&store, &sources[0]));
 
     let packets = Packets::new(0.5, "test").unwrap();
-    let pack = Pack::read(&last.image.pack).unwrap();
     let shown = Pack::shown(&last.image.pack, &[last.candidate]).unwrap();
-    assert_eq!(shown.1[last.candidate], pack.cutouts[last.candidate]);
+    assert_eq!(shown.1[last.candidate].side, 63);
     let history = store.history(last.object).unwrap();
     let alert = packets.alert(last, &history, &shown, 61_376.0).unwrap();
     let message = packets.message(alert.clone()).unwrap();

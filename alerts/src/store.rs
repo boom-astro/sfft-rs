@@ -1,9 +1,10 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
-use crate::{Candidate, Error, Header, Name, Pack};
+use crate::{Candidate, Error, Forced, Header, Name, Pack, Packed};
 
 /// Detections at most this far apart, in degrees, are of one object: 0.09 arcseconds
 /// or, if larger, this many times the error of the position.
@@ -49,6 +50,7 @@ CREATE TABLE IF NOT EXISTS images (
     detector INTEGER NOT NULL, mjd REAL NOT NULL, ra REAL NOT NULL, dec REAL NOT NULL,
     north REAL NOT NULL, east REAL NOT NULL, depth REAL NOT NULL, pack TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS images_place ON images (dec);
 CREATE TABLE IF NOT EXISTS objects (
     id INTEGER PRIMARY KEY, zone INTEGER NOT NULL, ra REAL NOT NULL, dec REAL NOT NULL,
     ra0 REAL NOT NULL, dec0 REAL NOT NULL, weight REAL NOT NULL
@@ -67,6 +69,7 @@ CREATE TABLE IF NOT EXISTS forced (
     object INTEGER NOT NULL REFERENCES objects, image INTEGER NOT NULL REFERENCES images,
     flux REAL NOT NULL, error REAL NOT NULL, PRIMARY KEY (object, image)
 ) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS forced_image ON forced (image);
 ";
 
 /// A part of the sky between two right ascensions and two declinations, in degrees.
@@ -287,17 +290,16 @@ impl Store {
             if !objects.iter().any(|(_, at)| here(*at)) {
                 return Ok(Vec::new());
             }
-            let pack = Pack::read(&image.pack)?;
             let back = image.offset.map(|v| -v);
-            let of = |(o, (_, at)): (usize, &(i64, [f64; 2]))| {
-                let forced = here(*at).then(|| pack.flux(moved(*at, back)))??;
-                Some((
-                    o as u32,
-                    k as u32,
-                    [forced.flux, forced.error].map(|v| v as f32),
-                ))
+            let own = objects.iter().enumerate().filter(|(_, (_, at))| here(*at));
+            let (own, places): (Vec<usize>, Vec<[f64; 2]>) =
+                own.map(|(o, (_, at))| (o, moved(*at, back))).unzip();
+            let forced = Packed::open(&image.pack)?.fluxes(&places)?;
+            let of = |(o, forced): (usize, Option<Forced>)| {
+                let flux = forced.map(|f| [f.flux, f.error].map(|v| v as f32))?;
+                Some((o as u32, k as u32, flux))
             };
-            Ok(objects.iter().enumerate().filter_map(of).collect())
+            Ok(own.into_iter().zip(forced).filter_map(of).collect())
         };
         let fluxes = images.par_iter().enumerate().map(fluxes);
         let mut fluxes = fluxes
@@ -647,7 +649,22 @@ fn places(work: &Transaction, sources: &[(i64, i64)]) -> Result<Vec<(i64, [f64; 
 /// Measures the objects of new detections in all images, and all objects in new ones.
 fn measure_all(work: &Transaction, new: &[Stored], sources: &[(i64, i64)]) -> Result<(), Error> {
     let fresh = places(work, sources)?;
-    for image in &images(work)? {
+    let sql = format!(
+        "SELECT {IMAGE} FROM images i WHERE i.dec BETWEEN ?1 AND ?2
+         AND (abs(i.ra - ?3) < ?4 OR abs(i.ra - ?3) > 360 - ?4)"
+    );
+    let mut ask = work.prepare(&sql)?;
+    let mut images: BTreeMap<i64, Stored> = BTreeMap::new();
+    for [ra, dec] in new.iter().map(|image| image.middle) {
+        let width = 2.0 * REACH / dec.to_radians().cos().max(1e-6);
+        let range = params![dec - 2.0 * REACH, dec + 2.0 * REACH, ra, width];
+        for image in ask.query_map(range, |row| stored(row, 0))? {
+            let image = image?;
+            images.insert(image.id, image);
+        }
+    }
+    let mut wanted = Vec::new();
+    for image in images.values() {
         let near = |at: [f64; 2]| separation(at, image.middle) < REACH;
         let mut here: Vec<(i64, [f64; 2])> =
             fresh.iter().copied().filter(|(_, at)| near(*at)).collect();
@@ -656,7 +673,7 @@ fn measure_all(work: &Transaction, new: &[Stored], sources: &[(i64, i64)]) -> Re
             let width = REACH / dec.to_radians().cos().max(1e-6);
             let zones = [dec - REACH, dec + REACH].map(|d| (d / ZONE).floor() as i64);
             let sql = "SELECT id, ra, dec FROM objects WHERE zone BETWEEN ?1 AND ?2
-                       AND abs(ra - ?3) < ?4 OR abs(ra - ?3) > 360 - ?4";
+                       AND (abs(ra - ?3) < ?4 OR abs(ra - ?3) > 360 - ?4)";
             let mut ask = work.prepare_cached(sql)?;
             let rows = ask.query_map(params![zones[0], zones[1], ra, width], |row| {
                 Ok((row.get(0)?, [row.get(1)?, row.get(2)?]))
@@ -666,14 +683,20 @@ fn measure_all(work: &Transaction, new: &[Stored], sources: &[(i64, i64)]) -> Re
             here.sort_unstable_by_key(|(id, _)| *id);
             here.dedup_by_key(|(id, _)| *id);
         }
-        if here.is_empty() {
-            continue;
+        if !here.is_empty() {
+            wanted.push((image, here));
         }
-        let pack = Pack::read(&image.pack)?;
+    }
+    let measured = wanted.par_iter().map(|(image, here)| {
         let back = image.offset.map(|v| -v);
-        let mut put = work.prepare_cached(FLUX)?;
-        for (object, at) in here {
-            if let Some(forced) = pack.flux(moved(at, back)) {
+        let places: Vec<[f64; 2]> = here.iter().map(|(_, at)| moved(*at, back)).collect();
+        Packed::open(&image.pack)?.fluxes(&places)
+    });
+    let measured: Vec<Vec<Option<Forced>>> = measured.collect::<Result<_, Error>>()?;
+    let mut put = work.prepare_cached(FLUX)?;
+    for ((image, here), fluxes) in wanted.iter().zip(measured) {
+        for ((object, _), forced) in here.iter().zip(fluxes) {
+            if let Some(forced) = forced {
                 put.execute(params![object, image.id, forced.flux, forced.error])?;
             }
         }

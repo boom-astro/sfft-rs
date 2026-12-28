@@ -4,7 +4,7 @@
 //! pixel without errors that look like new sources. Images with different places of the
 //! pixels on the sky together tell what is in between.
 
-use ndarray::{Array2, s};
+use ndarray::{Array2, Zip, s};
 use rayon::prelude::*;
 use sfft::Mapping;
 
@@ -110,7 +110,7 @@ fn clean(shape: (usize, usize), images: &mut [Earlier]) {
         });
     drop(moved);
     let median = &median;
-    let range = Array2::from_shape_fn(shape, |(y, x)| {
+    let range = Zip::indexed(median).par_map_collect(|(y, x), _| {
         let ends = |c: usize, n: usize| c.saturating_sub(1)..(c + 2).min(n);
         let near = median.slice(s![ends(y, shape.0), ends(x, shape.1)]);
         let near = near.iter().filter(|v| v.is_finite());
@@ -197,10 +197,20 @@ const PAD: usize = 8;
 const STRIDE: usize = SIDE + 2 * PAD;
 const NODES: usize = STRIDE * (SIDE + 2 * PAD);
 
-/// What a node shares with its neighbours: those 0 to 3 rows later, and -3 to 3 columns.
-/// The neighbours before it have the rest.
-type Pairs = [[f32; 8]; 4];
-const SAME: usize = 3;
+/// Rows and columns from a node to the neighbours it shares something with. The
+/// neighbours before it have the rest.
+const NEAR: [(usize, isize); 25] = {
+    let mut near = [(0, 0); 25];
+    let mut k = 0;
+    while k < 25 {
+        let i = k + 3;
+        near[k] = (i / 7, (i % 7) as isize - 3);
+        k += 1;
+    }
+    near
+};
+/// Places in `NEAR` from one row to the next. The node itself comes first.
+const ROW: usize = 7;
 
 /// The weights of the four nodes around a position `t` past the second of them.
 fn spline(t: f32) -> [f32; 4] {
@@ -215,7 +225,8 @@ fn spline(t: f32) -> [f32; 4] {
 
 /// The sum of squares to make least, as a function of the spline's coefficients.
 struct Squares {
-    pairs: Vec<Pairs>,
+    /// For each row of nodes, a row for each of `NEAR`.
+    pairs: Vec<f32>,
     target: Vec<f32>,
     count: Vec<f32>,
 }
@@ -349,7 +360,7 @@ impl Sample {
 impl Squares {
     fn new() -> Squares {
         Squares {
-            pairs: vec![[[0.0; 8]; 4]; NODES],
+            pairs: vec![0.0; NEAR.len() * NODES],
             target: vec![0.0; NODES],
             count: vec![0.0; NODES],
         }
@@ -365,49 +376,64 @@ impl Squares {
                 self.count[here] += part;
                 let part = part * s.weight;
                 self.target[here] += part * s.value;
-                let [first, rest @ ..] = &mut self.pairs[here];
+                let (row, column) = (here / STRIDE, here % STRIDE);
+                let pairs = &mut self.pairs[row * NEAR.len() * STRIDE + column..];
                 // Each pair of a row counts once.
                 for l in k..4 {
-                    first[SAME + l - k] += part * wy[j] * wx[l];
+                    pairs[(l - k) * STRIDE] += part * wy[j] * wx[l];
                 }
-                for (row, wy) in rest.iter_mut().zip(&wy[j + 1..]) {
-                    let part = part * wy;
-                    let row = &mut row[SAME - k..SAME - k + 4];
-                    row.iter_mut().zip(&wx).for_each(|(p, wx)| *p += part * wx);
+                for (i, wy) in wy[j + 1..].iter().enumerate() {
+                    for (l, wx) in wx.iter().enumerate() {
+                        pairs[((i + 1) * ROW + l - k) * STRIDE] += part * wy * wx;
+                    }
                 }
             }
         }
     }
 
+    #[inline(always)]
     fn times(&self, x: &[f32], out: &mut [f32]) {
         out.fill(0.0);
-        for y in 0..SIDE {
-            for g in node(y, 0)..node(y, SIDE) {
-                let v = x[g];
-                let pairs = &self.pairs[g];
-                let mut sum = -pairs[0][SAME] * v;
-                for (i, row) in pairs.iter().enumerate() {
-                    let start = g + i * STRIDE - SAME;
-                    let x = x[start..].first_chunk::<8>().expect("nodes have a border");
-                    let out = out[start..]
-                        .first_chunk_mut::<8>()
-                        .expect("nodes have a border");
-                    let mut part = [0.0; 8];
-                    for k in 0..8 {
-                        part[k] = row[k] * x[k];
-                        out[k] += row[k] * v;
-                    }
-                    sum += part.iter().sum::<f32>();
+        for y in PAD..PAD + SIDE {
+            let row = |of: &[f32], at: usize| *of[at..].first_chunk::<SIDE>().expect("a row");
+            let here = row(x, y * STRIDE + PAD);
+            let mut sum = [0.0; SIDE];
+            for (k, (rows, columns)) in NEAR.into_iter().enumerate() {
+                let pairs = &self.pairs[(y * NEAR.len() + k) * STRIDE + PAD..][..SIDE];
+                let there = ((y + rows) * STRIDE + PAD).wrapping_add_signed(columns);
+                let (x, out) = (&x[there..][..SIDE], &mut out[there..][..SIDE]);
+                for i in 0..SIDE {
+                    sum[i] += pairs[i] * x[i];
                 }
-                out[g] += sum;
+                if k != 0 {
+                    for i in 0..SIDE {
+                        out[i] += pairs[i] * here[i];
+                    }
+                }
             }
+            let out = &mut out[y * STRIDE + PAD..][..SIDE];
+            out.iter_mut().zip(&sum).for_each(|(out, sum)| *out += sum);
         }
     }
 
-    /// The coefficients of the least sum, by conjugate gradients in steps that look
-    /// like the sky.
-    /// They start from what `c` has, the likeness times `u`.
+    /// The coefficients of the least sum. They start from what `c` has, the likeness
+    /// times `u`.
     fn least(&self, c: &mut [f32], u: &mut [f32], likeness: &Likeness, hold: f32) {
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") {
+            #[target_feature(enable = "avx2")]
+            fn wide(of: &Squares, c: &mut [f32], u: &mut [f32], likeness: &Likeness, hold: f32) {
+                of.descend(c, u, likeness, hold);
+            }
+            // SAFETY: the processor has these instructions.
+            return unsafe { wide(self, c, u, likeness, hold) };
+        }
+        self.descend(c, u, likeness, hold);
+    }
+
+    /// By conjugate gradients in steps that look like the sky.
+    #[inline(always)]
+    fn descend(&self, c: &mut [f32], u: &mut [f32], likeness: &Likeness, hold: f32) {
         let dot = |a: &[f32], b: &[f32]| -> f64 {
             let parts = a.chunks(256).zip(b.chunks(256));
             let sum = |(a, b): (&[f32], &[f32])| a.iter().zip(b).map(|(a, b)| a * b).sum::<f32>();
@@ -487,6 +513,7 @@ impl Likeness {
         }))
     }
 
+    #[inline(always)]
     fn times(&self, x: &[f32], out: &mut [f32]) {
         let mut rows = vec![0.0; NODES];
         for y in 0..SIDE {

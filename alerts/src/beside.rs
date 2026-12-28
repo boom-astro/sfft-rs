@@ -1,9 +1,5 @@
-use std::path::Path;
-
-use ndarray::Array2;
-use phot::{Image, Sky};
-
-use crate::Error;
+use ndarray::{Array2, Zip};
+use phot::Exposure;
 
 /// An image that the same detector took of another part of the sky shortly before or
 /// after. What is in the same pixels of both is not on the sky.
@@ -26,16 +22,12 @@ pub struct Fixed {
 
 impl Beside {
     /// `mjd` is when the new image was taken.
-    pub fn open(path: &Path, mjd: f64) -> Result<Beside, Error> {
-        let mut image = Image::open(path, [0.0; 2])?;
-        let sky = Sky::measure(image.data.view(), image.camera.sky_cell);
-        sky.subtract(&mut image.data);
-        let noise = sky.noise([0, 0], image.data.dim()) as f32;
-        image.data.mapv_inplace(|v| v / noise);
-        Ok(Beside {
-            image: image.data,
+    pub fn new(image: &Exposure, mjd: f64) -> Beside {
+        let noise = image.noise as f32;
+        Beside {
+            image: Zip::from(&image.image).par_map_collect(|v| v / noise),
             before: image.mjd < mjd,
-        })
+        }
     }
 
     /// The images must all have the shape of the new one.

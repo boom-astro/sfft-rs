@@ -56,7 +56,7 @@ makes alerts for each image that the archive gets from that date on, until it is
 - Over all 69 combinations of 22 programs and their filters, the median is 4 false detections per image, and the most is 66.
 - Shares count places that no reference covers as not found.
 - What is left of the light of a bright star or galaxy is about 2–4% of it, and its error says so. A new source on a bright nucleus has to be brighter than that.
-- One image takes 5 to 8 minutes on one core, or 20 s on 32 with several images at a time, and up to about 4 GB of memory.
+- An image with 8 references takes 100 s on one core, or 12 s on 32, and about 3 GB of memory. With several at a time, 64 cores finish one every 4 s.
 
 ## One step at a time
 

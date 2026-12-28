@@ -87,23 +87,29 @@ pub fn fit(places: &[[f64; 2]], frames: &[Frame]) -> Vec<Point> {
                 Point { flux, ..best }
             })
             .collect();
-        models = render(&points, frames);
+        draw(&points, frames, &mut models);
     }
     points
 }
 
 /// The points in the images.
 pub fn render(points: &[Point], frames: &[Frame]) -> Vec<Array2<f32>> {
-    let draw = |frame: &Frame| {
-        let mut out = Array2::zeros(frame.image.dim());
+    let empty = |frame: &Frame| Array2::zeros(frame.image.dim());
+    let mut out = frames.iter().map(empty).collect::<Vec<_>>();
+    draw(points, frames, &mut out);
+    out
+}
+
+fn draw(points: &[Point], frames: &[Frame], images: &mut [Array2<f32>]) {
+    let both = images.par_iter_mut().zip(frames);
+    both.for_each(|(image, frame)| {
+        image.fill(0.0);
         for point in points.iter().filter(|p| p.flux > 0.0) {
             if let Some((q, _)) = frame.place(point.at) {
-                frame.shape.add(&mut out, q, point.flux);
+                frame.shape.add(image, q, point.flux);
             }
         }
-        out
-    };
-    frames.par_iter().map(draw).collect()
+    });
 }
 
 /// A point fitted to what the others leave, with a level around it.

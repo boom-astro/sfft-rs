@@ -1,5 +1,5 @@
 use ndarray::{Array2, ArrayView2, Axis, Zip, s};
-use phot::{Exposure, Tie, Wcs};
+use phot::{Exposure, Tie};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sfft::Mapping;
@@ -55,42 +55,8 @@ pub enum Unused {
 pub struct Subtraction<'a> {
     science: &'a Exposure,
     references: Vec<Earlier>,
-    origins: Vec<Origin>,
-}
-
-/// What is known of a reference besides its pixels.
-struct Origin {
-    /// What a star looks like in it.
-    shape: Shape,
-    wcs: Wcs,
-    /// Where it has the stars, less where its coordinates place them.
-    shift: [f64; 2],
-}
-
-impl Origin {
-    /// Where the pixels of the new image are on the reference and the other way, if the
-    /// new image has everything this far from where its coordinates place it.
-    fn mappings(
-        &self,
-        science: &Exposure,
-        size: (usize, usize),
-        moved: impl Fn([f64; 2]) -> [f64; 2] + Sync,
-    ) -> [Mapping; 2] {
-        let shift = self.shift;
-        let back = Mapping::new(science.image.dim(), |at| {
-            let moved = moved(at);
-            let at = [at[0] - moved[0], at[1] - moved[1]];
-            let q = self.wcs.locate(science.wcs.direction(at))?;
-            Some([q[0] + shift[0], q[1] + shift[1]])
-        });
-        let there = Mapping::new(size, |q| {
-            let q = [q[0] - shift[0], q[1] - shift[1]];
-            let at = science.wcs.locate(self.wcs.direction(q))?;
-            let moved = moved(at);
-            Some([at[0] + moved[0], at[1] + moved[1]])
-        });
-        [back, there]
-    }
+    /// What a star looks like in each.
+    shapes: Vec<Shape>,
 }
 
 /// A new image less its references.
@@ -119,14 +85,14 @@ impl<'a> Subtraction<'a> {
         Subtraction {
             science,
             references: Vec::new(),
-            origins: Vec::new(),
+            shapes: Vec::new(),
         }
     }
 
     /// Takes a reference, a whole detector too, if it matches.
-    pub fn add(&mut self, reference: Exposure) -> Result<Quality, Unused> {
+    pub fn add(&mut self, reference: &Exposure) -> Result<Quality, Unused> {
         let science = self.science;
-        let tie = Tie::between(science, &reference).filter(|tie| tie.expected >= STARS);
+        let tie = Tie::between(science, reference).filter(|tie| tie.expected >= STARS);
         let tie = tie.ok_or(Unused::Elsewhere)?;
         let (expected, found) = (tie.expected, tie.found);
         // Of a few stars, more may be missing by chance.
@@ -143,20 +109,22 @@ impl<'a> Subtraction<'a> {
             return Err(Unused::Scale(scale));
         }
         let shift = tie.shift;
-        let offset = offset(science, &reference, shift).unwrap_or_default();
-        let origin = Origin {
-            shape: Shape::new(&reference.psf),
-            wcs: reference.wcs,
-            shift,
-        };
-        let [back, there] = origin.mappings(science, reference.image.dim(), |_| [0.0; 2]);
+        let offset = offset(science, reference, shift).unwrap_or_default();
+        let back = Mapping::new(science.image.dim(), |at| {
+            let q = reference.wcs.locate(science.wcs.direction(at))?;
+            Some([q[0] + shift[0], q[1] + shift[1]])
+        });
+        let there = Mapping::new(reference.image.dim(), |q| {
+            let at = [q[0] - shift[0], q[1] - shift[1]];
+            science.wcs.locate(reference.wcs.direction(at))
+        });
         self.references.push(Earlier {
-            image: reference.image.mapv_into(|v| v * scale as f32),
-            variance: reference.error.mapv_into(|e| (e * scale as f32).powi(2)),
+            image: Zip::from(&reference.image).par_map_collect(|v| v * scale as f32),
+            variance: Zip::from(&reference.error).par_map_collect(|e| (e * scale as f32).powi(2)),
             there,
             back,
         });
-        self.origins.push(origin);
+        self.shapes.push(Shape::new(&reference.psf));
         Ok(Quality {
             expected,
             found,
@@ -225,8 +193,8 @@ struct Reference {
 impl Subtraction<'_> {
     fn reference(&mut self, shape: &Shape, variance: ArrayView2<f32>) -> Reference {
         let science = self.science;
-        let together = self.references.iter().zip(&self.origins);
-        let frames: Vec<Frame> = together.map(|(e, origin)| frame(e, origin)).collect();
+        let together = self.references.iter().zip(&self.shapes);
+        let frames: Vec<Frame> = together.map(|(e, shape)| frame(e, shape)).collect();
         let mut points = points::fit(&science.sources, &frames);
         let stars = points::render(&points, &frames);
         let turns: Vec<[[f64; 2]; 2]> = {
@@ -243,11 +211,18 @@ impl Subtraction<'_> {
         let change = Change::between(&points, &new);
         self.references
             .par_iter_mut()
-            .zip(&self.origins)
             .zip(stars)
-            .for_each(|((e, origin), stars)| {
-                let size = e.image.dim();
-                [e.back, e.there] = origin.mappings(science, size, |at| change.shift(at));
+            .for_each(|(e, stars)| {
+                let back = Mapping::new(science.image.dim(), |at| {
+                    let moved = change.shift(at);
+                    Some(e.back.at([at[0] - moved[0], at[1] - moved[1]]))
+                });
+                let there = Mapping::new(e.image.dim(), |q| {
+                    let at = e.there.at(q);
+                    let moved = change.shift(at);
+                    Some([at[0] + moved[0], at[1] + moved[1]])
+                });
+                (e.back, e.there) = (back, there);
                 Zip::from(&mut e.image)
                     .and(&mut e.variance)
                     .and(&stars)
@@ -264,9 +239,9 @@ impl Subtraction<'_> {
         let likeness = Likeness::new(|offset| science.psf.stamp(offset));
         let scene = Scene::new(science.image.dim(), &mut self.references, &likeness);
         let old = |at: [f64; 2]| {
-            let light = self.origins.iter().zip(&turns).map(|(origin, turn)| {
+            let light = self.shapes.iter().zip(&turns).map(|(shape, turn)| {
                 let along = |i: usize| turn[i][0] * at[0] + turn[i][1] * at[1];
-                origin.shape.away([along(0), along(1)])
+                shape.away([along(0), along(1)])
             });
             light.sum::<f64>() / turns.len() as f64
         };
@@ -286,11 +261,11 @@ impl Subtraction<'_> {
     }
 }
 
-fn frame<'a>(of: &'a Earlier, origin: &'a Origin) -> Frame<'a> {
+fn frame<'a>(of: &'a Earlier, shape: &'a Shape) -> Frame<'a> {
     Frame {
         image: of.image.view(),
         variance: of.variance.view(),
-        shape: &origin.shape,
+        shape,
         back: Some(&of.back),
     }
 }
