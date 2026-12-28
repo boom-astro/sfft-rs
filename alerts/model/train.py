@@ -53,7 +53,7 @@ class Measured:
         header = json.loads(run("show", str(pack)))
         candidates = header["candidates"]
         name = header["name"].split("_")
-        self.program, self.visit, self.detector = name[0][:5], (name[0], name[2]), name[2][3:]
+        self.program, self.visit, self.detector = name[0][:6], (name[0], name[2]), name[2][3:]
         self.name, self.band, self.depth = header["name"], header["band"], header["depth"]
         self.fakes = json.loads(Path(job).read_text())["fakes"]
         features = [[np.nan if v is None else v for v in c["features"]] for c in candidates]
