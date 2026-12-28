@@ -496,20 +496,35 @@ impl System {
 }
 
 /// Adds `sum_b taps[b] * line[x + taps.len() - 1 - b]` to each `out[x]`.
-fn add_convolved(out: &mut [f64], line: &[f64], taps: &[f64]) {
-    // Several at a time, to load and store `out` less often.
-    let (fours, rest) = taps.as_chunks::<4>();
-    let mut end = taps.len();
-    for taps in fours {
-        add_taps(out, &line[end - 4..], taps);
-        end -= 4;
+pub(crate) fn add_convolved(out: &mut [f64], line: &[f64], taps: &[f64]) {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        #[target_feature(enable = "avx2")]
+        fn wide(out: &mut [f64], line: &[f64], taps: &[f64]) {
+            add_in_groups(out, line, taps);
+        }
+        // SAFETY: the processor has these instructions.
+        return unsafe { wide(out, line, taps) };
     }
-    for tap in rest {
-        add_taps(out, &line[end - 1..], &[*tap]);
-        end -= 1;
+    add_in_groups(out, line, taps);
+}
+
+/// Several taps at a time, to load and store `out` less often.
+#[inline(always)]
+fn add_in_groups(out: &mut [f64], line: &[f64], taps: &[f64]) {
+    let (fours, rest) = taps.as_chunks::<4>();
+    for (i, taps) in fours.iter().rev().enumerate() {
+        add_taps(out, &line[4 * i + rest.len()..], taps);
+    }
+    match *rest {
+        [a] => add_taps(out, line, &[a]),
+        [a, b] => add_taps(out, line, &[a, b]),
+        [a, b, c] => add_taps(out, line, &[a, b, c]),
+        _ => {}
     }
 }
 
+#[inline(always)]
 fn add_taps<const N: usize>(out: &mut [f64], line: &[f64], taps: &[f64; N]) {
     let line = &line[..out.len() + N - 1];
     for (x, out) in out.iter_mut().enumerate() {
