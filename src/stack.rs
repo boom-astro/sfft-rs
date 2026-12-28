@@ -271,7 +271,7 @@ impl Fit {
                 spread += variance * model * model;
             }
         }
-        (bottom > all / 2.0).then(|| (top / bottom, spread / (bottom * bottom)))
+        (bottom > all / 2.0).then_some((top / bottom, spread / (bottom * bottom)))
     }
 }
 
