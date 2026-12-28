@@ -108,10 +108,9 @@ impl Archive {
         let _own = own.lock().unwrap_or_else(PoisonError::into_inner);
         if path.exists() {
             // The images used longest ago are the first to go.
-            File::options()
-                .append(true)
-                .open(&path)?
-                .set_modified(SystemTime::now())?;
+            if let Ok(file) = File::options().append(true).open(&path) {
+                file.set_modified(SystemTime::now())?;
+            }
         } else {
             std::fs::create_dir_all(&self.images)?;
             retry(|| self.copy(name, &path))?;
