@@ -21,6 +21,20 @@ difference.psf(psf)  # the PSF of a transient in the difference
 
 A GPU is used if there is one. `sfft_rs.set_device("cpu")` or `"gpu"` changes that for every call, and `subtract(..., device="gpu:1")` for one. `subtract` lets other Python threads run, so that a few threads can keep a GPU busy while they read images.
 
+## Images with few sources
+
+With a few dozen sources or fewer, as in small fields away from the Milky Way, one that changed can pull the fit even though it is repeated. A transient on a galaxy a few times brighter than itself then loses light. When the position is known, leave it out, and compare with a fit that has it:
+
+```python
+known = sfft_rs.find_sources(image, sky_sigma, psf, exclude=[(y, x)])
+difference = sfft_rs.subtract(sfft_rs.Exposure(image, variance, psf, sky_sigma, known, header), reference)
+other = sfft_rs.subtract(sfft_rs.Exposure(image, variance, psf, sky_sigma, sources, header), reference)
+```
+
+The fit uses the pixels that are sources in both images, so it is enough to leave the target out of one. If the flux at the target differs between the two by more than three times its error, trust neither without a look: without the galaxy in the fit, some of its light can stay.
+
+The variance takes the noise as independent from pixel to pixel. In images that were resampled before, such as stacks, the scatter of blank sky was 1.1 to 1.6 times the error that follows from it, so measure the noise on the difference.
+
 ## Transients, stacks and checks
 
 ```python
@@ -65,4 +79,12 @@ batch.run(work, names, "log.jsonl", workers=4)
 
 The container `ghcr.io/boom-astro/sfft-rs-gpu` has everything: `docker run --gpus all`, or `apptainer exec --nv`.
 
-`pip install ./python` in a checkout of sfft-rs needs Rust. For GPUs, first run `make -C cuda` with the CUDA toolkit and copy `cuda/libsfft_cuda.so` to `python/python/sfft_rs/`, or give its path in `SFFT_CUDA_LIBRARY`.
+`pip install ./python` in a checkout of sfft-rs needs Rust. On a cluster without it, conda has what a wheel takes, and the wheel then works with any Python from 3.10 on:
+
+```bash
+conda create -p ./rust -c conda-forge python=3.11 rust maturin c-compiler
+conda activate ./rust
+cd sfft-rs/python && maturin build --release --out ../wheels
+```
+
+For GPUs, first run `make -C cuda` with the CUDA toolkit and copy `cuda/libsfft_cuda.so` to `python/python/sfft_rs/`, or give its path in `SFFT_CUDA_LIBRARY`.
