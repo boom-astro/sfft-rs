@@ -15,6 +15,7 @@ const CAMERA: Camera = Camera {
     sky_cell: 128,
     cutout: 1024,
     half_width: 2,
+    kernel_degree: 2,
     interpolation: Interpolation::Lanczos3,
     farthest: 1.5,
 };

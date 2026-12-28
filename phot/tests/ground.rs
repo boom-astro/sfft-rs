@@ -67,6 +67,7 @@ fn image(sources: &[([f64; 2], f64)], fwhm: f64, shift: [f64; 2], seed: u64) -> 
             sky_cell: 128,
             cutout: 1024,
             half_width: 1,
+            kernel_degree: 2,
             interpolation: Interpolation::Lanczos3,
             farthest: 3.0,
         },

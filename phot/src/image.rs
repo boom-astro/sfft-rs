@@ -63,6 +63,8 @@ pub struct Camera {
     pub cutout: usize,
     /// Of the kernel that matches two images.
     pub half_width: usize,
+    /// The degree of that kernel's change across the image.
+    pub kernel_degree: usize,
     pub interpolation: Interpolation,
     /// How far a source may be from the position asked for.
     pub farthest: f64,

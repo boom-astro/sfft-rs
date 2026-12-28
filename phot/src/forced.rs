@@ -5,9 +5,6 @@ use crate::psf::{Psf, solve3};
 use crate::sky::median;
 use crate::{Error, Exposure, Tie, separation, unit_vector};
 
-/// The degree of the matching kernel's change across the image.
-const KERNEL_DEGREE: usize = 2;
-
 // Lengths are in pixels, where the scale of both PSFs is 1.
 /// Pixels around the source that the kernel is not fitted to, as its change
 /// would pass for a mismatch.
@@ -294,7 +291,7 @@ impl Pair {
         let model = Model {
             half_width: exposure.camera.half_width,
             kernel: Basis::Polynomial {
-                degree: KERNEL_DEGREE,
+                degree: exposure.camera.kernel_degree,
             },
             scaling: Scaling::Constant,
             background: None,
