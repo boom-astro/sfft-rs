@@ -45,6 +45,7 @@ mod model;
 mod pair;
 mod pixel;
 mod sources;
+mod stack;
 mod subtract;
 mod system;
 mod wcs;
@@ -55,8 +56,11 @@ pub use decorrelate::{Decorrelation, NoisePart, compose, convolve, psf_flux};
 pub use error::Error;
 pub use fit::{Noise, Solution};
 pub use model::{Model, Regularization, Scaling};
-pub use pair::{Changes, Exposure, MatchedPair, PairDifference, match_pair, subtract_pair};
+pub use pair::{
+    Changes, Exposure, MatchedPair, PairDifference, match_pair, residual, subtract_pair,
+};
 pub use pixel::Pixel;
 pub use sources::{Selection, find_sources, grow};
+pub use stack::{Detection, Layer, Stack};
 pub use subtract::{Difference, difference, near};
 pub use wcs::Wcs;

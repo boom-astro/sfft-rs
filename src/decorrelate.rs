@@ -34,6 +34,7 @@ pub struct Decorrelation {
     blocks: Blocks,
     filter: Vec<f64>,
     kernels: Vec<Array2<f64>>,
+    sigmas: Vec<f64>,
 }
 
 impl Decorrelation {
@@ -92,6 +93,7 @@ impl Decorrelation {
             filter: filter(&blocks.fft, parts, &kernels)?,
             blocks,
             kernels,
+            sigmas: parts.iter().map(|p| p.sigma).collect(),
         })
     }
 
@@ -129,6 +131,27 @@ impl Decorrelation {
             )));
         }
         Ok(stamp(&out, side))
+    }
+
+    /// How much of the variance of a flux measured with `psf` in the decorrelated
+    /// image each part of the noise makes, in the order the parts were given.
+    pub fn shares(&self, psf: ArrayView2<f64>) -> Result<Vec<f64>, Error> {
+        let fft = &self.blocks.fft;
+        let turned = psf.slice(s![..;-1, ..;-1]);
+        let parts = self
+            .kernels
+            .iter()
+            .zip(&self.sigmas)
+            .map(|(kernel, sigma)| {
+                let seen = compose(kernel.view(), turned);
+                check_kernel(seen.view(), [fft.n0, fft.n1])?;
+                let seen = filtered(fft, &fft.kernel(seen.view()), &self.filter);
+                Ok(sigma * sigma * seen.iter().map(|v| v * v).sum::<f64>())
+            });
+        let mut parts = parts.collect::<Result<Vec<f64>, Error>>()?;
+        let total: f64 = parts.iter().sum();
+        parts.iter_mut().for_each(|part| *part /= total);
+        Ok(parts)
     }
 
     /// The variance of the decorrelated image, from the variance of each part
@@ -322,7 +345,8 @@ pub fn compose(a: ArrayView2<f64>, b: ArrayView2<f64>) -> Array2<f64> {
 /// PSF there. Their ratio is the image in which to look for sources.
 ///
 /// The noise must be independent from pixel to pixel, as in a decorrelated
-/// image. A pixel is NaN where the image is; other missing pixels count as zero.
+/// image. A pixel is NaN where the image or its variance is; beside missing
+/// pixels, the fit uses the others.
 pub fn psf_flux<P: Pixel>(
     image: ArrayView2<P>,
     variance: ArrayView2<P>,
@@ -330,29 +354,32 @@ pub fn psf_flux<P: Pixel>(
 ) -> Result<(Array2<P>, Array2<P>), Error> {
     check_shape("the variance", variance.dim(), image.dim())?;
     let flipped = psf.slice(s![..;-1, ..;-1]);
-    let norm: f64 = psf.iter().map(|v| v * v).sum();
-    let zeroed = |a: ArrayView2<P>| {
-        a.mapv(|v| {
-            if v.value().is_finite() {
-                v
-            } else {
-                P::from_value(0.0)
-            }
+    let squared = flipped.mapv(|v| v * v);
+    let zero = P::from_value(0.0);
+    let there = |of: &(dyn Fn(P, P) -> P + Sync)| {
+        Zip::from(image).and(variance).par_map_collect(|v, noise| {
+            let usable = v.value().is_finite() && noise.value().is_finite();
+            if usable { of(*v, *noise) } else { zero }
         })
     };
-    let mut flux = convolve(zeroed(image).view(), flipped)?;
-    let squared = flipped.mapv(|v| v * v);
-    let mut error = convolve(zeroed(variance).view(), squared.view())?;
+    let mut flux: Array2<P> = convolve_filled(there(&|v, _| v).view(), flipped)?;
+    let mut error: Array2<P> = convolve_filled(there(&|_, noise| noise).view(), squared.view())?;
+    // The part of the PSF's squares that is on pixels with a value.
+    let one = P::from_value(1.0);
+    let norm: Array2<P> = convolve_filled(there(&|_, _| one).view(), squared.view())?;
     Zip::from(&mut flux)
         .and(&mut error)
+        .and(&norm)
         .and(image)
-        .for_each(|flux, error, v| {
-            if v.value().is_finite() {
-                *flux = P::from_value(flux.value() / norm);
-                *error = P::from_value(error.value().max(0.0).sqrt() / norm);
+        .and(variance)
+        .par_for_each(|flux, error, norm, v, noise| {
+            let norm = if v.value().is_finite() && noise.value().is_finite() {
+                norm.value()
             } else {
-                (*flux, *error) = (P::from_value(f64::NAN), P::from_value(f64::NAN));
-            }
+                f64::NAN
+            };
+            *flux = P::from_value(flux.value() / norm);
+            *error = P::from_value(error.value().max(0.0).sqrt() / norm);
         });
     Ok((flux, error))
 }

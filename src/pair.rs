@@ -18,6 +18,9 @@ pub(crate) const REPEATS: usize = 5;
 /// sources that changed can pull the first fit away from all the others.
 pub(crate) const UNUSUAL: f64 = 3.0;
 
+/// How many times its noise a pixel is at least for [`residual`].
+const BRIGHT: f64 = 20.0;
+
 /// A fit is not repeated for a change of so few of its pixels.
 pub(crate) fn settled(round: usize, pixels: usize) -> usize {
     if round == 0 { 0 } else { pixels / 1000 }
@@ -81,6 +84,12 @@ pub struct PairDifference<P = f64> {
 }
 
 impl<P> PairDifference<P> {
+    /// How much of the variance of a flux measured in the difference comes from
+    /// the noise of the reference. `psf` is that of a source in the difference.
+    pub fn reference_share(&self, psf: ArrayView2<f64>) -> Result<f64, Error> {
+        Ok(self.decorrelation.shares(psf)?[1])
+    }
+
     /// The PSF in the difference of a source whose PSF in the science image is
     /// `psf`, on stamps of the same size. A stamp made for a source off the
     /// centre of its pixel gives the PSF there.
@@ -118,6 +127,33 @@ pub fn subtract_pair<P: Pixel>(
         changes,
     )?
     .decorrelate()
+}
+
+/// The light that a pixel of a bright source keeps in the difference, as a share
+/// of what it had: the median over the pixels of `sources`, those of the science
+/// image, that stand out. `None` if there are none.
+///
+/// It tells whether a subtraction worked. In images from the ground it is below
+/// 0.1, and about 0.2 or more when they are three pixels apart.
+pub fn residual<P: Pixel>(
+    image: ArrayView2<P>,
+    variance: ArrayView2<P>,
+    science: ArrayView2<P>,
+    sources: ArrayView2<bool>,
+) -> Result<Option<f64>, Error> {
+    check_shape("the variance", variance.dim(), image.dim())?;
+    check_shape("the science image", science.dim(), image.dim())?;
+    check_shape("a mask of sources", sources.dim(), image.dim())?;
+    let mut shares = Vec::new();
+    let images = Zip::from(image).and(variance).and(science).and(sources);
+    images.for_each(|d, variance, light, source| {
+        let (d, light) = (d.value(), light.value());
+        if *source && d.is_finite() && light > BRIGHT * variance.value().sqrt() {
+            shares.push((d / light).abs());
+        }
+    });
+    let middle = shares.len() / 2;
+    Ok((!shares.is_empty()).then(|| *shares.select_nth_unstable_by(middle, f64::total_cmp).1))
 }
 
 /// The steps of [`subtract_pair`] up to the fit and the subtraction. The noise

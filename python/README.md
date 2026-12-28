@@ -21,6 +21,38 @@ difference.psf(psf)  # the PSF of a transient in the difference
 
 A GPU is used if there is one. `sfft_rs.set_device("cpu")` or `"gpu"` changes that for every call, and `subtract(..., device="gpu:1")` for one. `subtract` lets other Python threads run, so that a few threads can keep a GPU busy while they read images.
 
+## Transients, stacks and checks
+
+```python
+found = sfft_rs.find_transients(difference, psf, threshold=5)
+found[found["like_a_star"]]  # y, x, flux, error and misfit of each
+
+layers = [sfft_rs.Layer(d, psf, header) for d, psf, header in nights]
+stack = sfft_rs.Stack(layers)
+stack.flux, stack.error, stack.used
+stack.find_transients()
+
+difference.residual(sources)  # below 0.1 if the subtraction worked
+```
+
+All differences of a stack need the same reference. `Layer` also takes a `scale`, for images with different zero points.
+
+The errors of the package are `InputError`, `FitError` and `GpuError`, which are all `SfftError`s. `sfft_rs.batch` uses them to work through many images with a log: a run that was stopped goes on where it was, does not repeat images that cannot work, and tries the others again.
+
+```python
+from sfft_rs import batch
+
+
+def work(name):
+    ...  # read the images, subtract, save
+    if difference.residual(sources) > 0.2:
+        raise sfft_rs.SfftError("the images do not match")
+    return {"found": len(found)}
+
+
+batch.run(work, names, "log.jsonl", workers=4)
+```
+
 ## Installing
 
 The container `ghcr.io/boom-astro/sfft-rs-gpu` has everything: `docker run --gpus all`, or `apptainer exec --nv`.

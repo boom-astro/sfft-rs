@@ -3,17 +3,24 @@
 use std::sync::Mutex;
 
 use ndarray::Array2;
-use numpy::{IntoPyArray, PyArray2, PyReadonlyArray2};
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use numpy::{IntoPyArray, PyArray2, PyArrayMethods, PyReadonlyArray2, ToPyArray};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use sfft::{
-    Basis, Changes, Error, Interpolation, Mapping, Model, PairDifference, Scaling, Selection, Wcs,
+    Basis, Changes, Error, Interpolation, Layer, Mapping, Model, PairDifference, Scaling,
+    Selection, Wcs,
 };
 
+pyo3::import_exception!(sfft_rs.errors, FitError);
+pyo3::import_exception!(sfft_rs.errors, GpuError);
+pyo3::import_exception!(sfft_rs.errors, InputError);
+
 fn to_python(error: Error) -> PyErr {
+    let message = error.to_string();
     match error {
-        Error::Gpu(_) => PyRuntimeError::new_err(error.to_string()),
-        _ => PyValueError::new_err(error.to_string()),
+        Error::Gpu(_) => GpuError::new_err(message),
+        Error::Weights | Error::Singular | Error::NotConverged { .. } => FitError::new_err(message),
+        _ => InputError::new_err(message),
     }
 }
 
@@ -93,6 +100,24 @@ impl Difference {
     ) -> PyResult<Bound<'py, PyArray2<f64>>> {
         let psf = self.rest.psf(psf.as_array()).map_err(to_python)?;
         Ok(psf.into_pyarray(py))
+    }
+
+    /// The light that a pixel of a bright source keeps in the difference, as a
+    /// share of what it had; `None` without bright sources. `sources` are those
+    /// of the science image. It is below 0.1 in good subtractions of images from
+    /// the ground, and about 0.2 or more when they are three pixels apart.
+    fn residual(&self, py: Python<'_>, sources: PyReadonlyArray2<bool>) -> PyResult<Option<f64>> {
+        let [image, variance, science] =
+            [&self.image, &self.variance, &self.science].map(|a| a.bind(py).readonly());
+        let views = (image.as_array(), variance.as_array(), science.as_array());
+        sfft::residual(views.0, views.1, views.2, sources.as_array()).map_err(to_python)
+    }
+
+    /// How much of the variance of a flux in the difference comes from the noise
+    /// of the reference, for a source with this PSF in the science image.
+    fn reference_share(&self, psf: PyReadonlyArray2<f64>) -> PyResult<f64> {
+        let psf = self.rest.psf(psf.as_array()).map_err(to_python)?;
+        self.rest.reference_share(psf.view()).map_err(to_python)
     }
 
     /// Science counts per reference count at a pixel.
@@ -196,10 +221,113 @@ fn find_sources<'py>(
     Ok(sources.map_err(to_python)?.into_pyarray(py))
 }
 
+/// The attributes of a layer of `sfft_rs.Stack`, with arrays of these types.
+#[derive(FromPyObject)]
+struct StackLayer<'py> {
+    image: PyReadonlyArray2<'py, f32>,
+    variance: PyReadonlyArray2<'py, f32>,
+    psf: PyReadonlyArray2<'py, f64>,
+    scale: f64,
+    shared: f64,
+    header: Option<String>,
+}
+
+/// Runs `work` on layers whose pixels are found through the sky.
+fn with_layers<T: Send>(
+    py: Python<'_>,
+    layers: &[StackLayer<'_>],
+    header: Option<&str>,
+    shape: (usize, usize),
+    work: impl FnOnce(&[Layer<f32>]) -> Result<T, Error> + Send,
+) -> PyResult<T> {
+    let read = |header: &str| Wcs::from_header(header).map_err(to_python);
+    let stack = header.map(read).transpose()?;
+    let mappings = layers.iter().map(|layer| {
+        Ok(match (&stack, &layer.header) {
+            (Some(stack), Some(header)) => Some(Mapping::between(stack, &read(header)?, shape)),
+            (None, None) => None,
+            _ => {
+                return Err(PyValueError::new_err(
+                    "give a header for every layer, or for none if they have the same pixels",
+                ));
+            }
+        })
+    });
+    let mappings = mappings.collect::<PyResult<Vec<Option<Mapping>>>>()?;
+    let layers: Vec<Layer<f32>> = layers
+        .iter()
+        .zip(&mappings)
+        .map(|(layer, mapping)| Layer {
+            image: layer.image.as_array(),
+            variance: layer.variance.as_array(),
+            psf: layer.psf.as_array(),
+            scale: layer.scale,
+            from_stack: mapping.as_ref(),
+            shared: layer.shared,
+        })
+        .collect();
+    py.detach(|| work(&layers)).map_err(to_python)
+}
+
+#[pyclass(frozen)]
+struct Stack(sfft::Stack);
+
+type Found = (f64, f64, f64, f64, f64, bool);
+
+#[pymethods]
+impl Stack {
+    #[new]
+    fn new(
+        py: Python<'_>,
+        layers: Vec<StackLayer<'_>>,
+        header: Option<&str>,
+        shape: (usize, usize),
+        clip: Option<f64>,
+    ) -> PyResult<Self> {
+        let stack = |layers: &[Layer<f32>]| sfft::Stack::new(shape, layers, clip);
+        with_layers(py, &layers, header, shape, stack).map(Stack)
+    }
+
+    /// Copies of the flux, its error and the number of layers used.
+    #[allow(clippy::type_complexity)]
+    fn images<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> (
+        Bound<'py, PyArray2<f32>>,
+        Bound<'py, PyArray2<f32>>,
+        Bound<'py, PyArray2<u16>>,
+    ) {
+        (
+            self.0.flux.to_pyarray(py),
+            self.0.error.to_pyarray(py),
+            self.0.used.to_pyarray(py),
+        )
+    }
+
+    fn find_transients(
+        &self,
+        py: Python<'_>,
+        layers: Vec<StackLayer<'_>>,
+        header: Option<&str>,
+        threshold: f64,
+    ) -> PyResult<Vec<Found>> {
+        let find = |layers: &[Layer<f32>]| self.0.find_transients(layers, threshold);
+        let found = with_layers(py, &layers, header, self.0.flux.dim(), find)?;
+        let row = |d: &sfft::Detection| {
+            let [y, x] = d.position;
+            let star = d.is_like_a_star();
+            (y, x, d.flux, d.error, d.misfit, star)
+        };
+        Ok(found.iter().map(row).collect())
+    }
+}
+
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Gpu>()?;
     m.add_class::<Difference>()?;
+    m.add_class::<Stack>()?;
     m.add_function(wrap_pyfunction!(device_count, m)?)?;
     m.add_function(wrap_pyfunction!(find_sources, m)?)?;
     m.add_function(wrap_pyfunction!(subtract, m)?)

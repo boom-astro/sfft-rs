@@ -24,14 +24,23 @@ if _library.exists():
     os.environ.setdefault("SFFT_CUDA_LIBRARY", str(_library))
 
 from ._native import Difference, Gpu, device_count
+from ._native import Stack as _Stack
 from ._native import find_sources as _find_sources
 from ._native import subtract as _subtract
+from .errors import FitError, GpuError, InputError, SfftError
 
 __all__ = [
     "Difference",
     "Exposure",
+    "FitError",
+    "GpuError",
+    "InputError",
+    "Layer",
+    "SfftError",
+    "Stack",
     "device_count",
     "find_sources",
+    "find_transients",
     "get_device",
     "set_device",
     "subtract",
@@ -72,6 +81,10 @@ def _gpu(number):
     return gpus[number]
 
 
+def _text(header):
+    return header if header is None or isinstance(header, str) else header.tostring()
+
+
 @dataclass
 class Exposure:
     """One image of a pair, on its own pixels."""
@@ -91,16 +104,13 @@ class Exposure:
     header: Any = None
 
     def _native(self):
-        header = self.header
-        if header is not None and not isinstance(header, str):
-            header = header.tostring()
         return Exposure(
             np.asarray(self.image, np.float32),
             np.asarray(self.variance, np.float32),
             np.asarray(self.psf, np.float64),
             float(self.sky_sigma),
             np.asarray(self.sources, bool),
-            header,
+            _text(self.header),
         )
 
 
@@ -165,3 +175,87 @@ def subtract(
         None if change_sigma is None else (change_sigma, change_share),
         None if number is None else _gpu(number),
     )
+
+
+@dataclass
+class Layer:
+    """A difference in a ``Stack``."""
+
+    difference: Difference
+    #: The PSF of its science image.
+    psf: np.ndarray
+    #: The header of its science image. Not needed when all layers have the same pixels.
+    header: Any = None
+    #: What to multiply its fluxes with, so that those of all layers compare.
+    scale: float = 1.0
+
+
+@dataclass
+class _Layer:
+    image: np.ndarray
+    variance: np.ndarray
+    psf: np.ndarray
+    scale: float
+    shared: float
+    header: Any
+
+
+#: The columns that ``find_transients`` gives.
+FOUND = np.dtype(
+    [
+        ("y", float),
+        ("x", float),
+        ("flux", float),
+        ("error", float),
+        ("misfit", float),
+        ("like_a_star", bool),
+    ]
+)
+
+
+class Stack:
+    """The fluxes of point sources in several differences together.
+
+    ``flux`` and ``error`` are those of a source at each pixel, and ``used`` is the
+    number of layers they come from. The pixels are those of ``header``, with this
+    ``shape``, or of the first layer. The layers are weighted by their depth. The
+    error counts the noise of the reference, which must be the same for all layers
+    and does not average out.
+
+    With ``clip``, three layers or more are averaged without those that are this many
+    times their error from the median, so that cosmic rays and asteroids drop out. A
+    source may vary by half its flux. ``clip=None`` keeps all layers.
+    """
+
+    def __init__(self, layers, header=None, shape=None, clip=4.0):
+        layers = list(layers)
+        if not layers:
+            raise InputError("a stack takes at least one layer")
+        self._header = _text(layers[0].header if header is None else header)
+        self._layers = []
+        for layer in layers:
+            psf, d = np.asarray(layer.psf, np.float64), layer.difference
+            shared = d.reference_share(psf) if len(layers) > 1 else 0.0
+            self._layers.append(
+                _Layer(d.image, d.variance, d.psf(psf), layer.scale, shared, _text(layer.header))
+            )
+        shape = layers[0].difference.image.shape if shape is None else tuple(shape)
+        self._stack = _Stack(self._layers, self._header, shape, clip)
+        self.flux, self.error, self.used = self._stack.images()
+
+    def find_transients(self, threshold=5.0):
+        """The peaks and holes above ``threshold`` times their error, as an array.
+
+        ``y`` and ``x`` are in the pixels of the stack, zero at the centre of the
+        first one. ``misfit`` is the light that does not fit the PSF beyond doubt,
+        within it or beside it, relative to the flux: near 0 for a star, and near 1
+        for cosmic rays, the trails of satellites, dipoles and what is left of badly
+        subtracted sources. ``like_a_star`` is true where it is below 0.3.
+        """
+        found = self._stack.find_transients(self._layers, self._header, threshold)
+        return np.array(found, FOUND)
+
+
+def find_transients(difference, psf, *, threshold=5.0):
+    """``Stack.find_transients`` for one difference, whose science image has this PSF."""
+    return Stack([Layer(difference, psf)]).find_transients(threshold)

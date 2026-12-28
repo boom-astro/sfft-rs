@@ -307,12 +307,12 @@ fn bilinear<T: Copy>(image: &ArrayView2<T>, [y, x]: [f64; 2], value: impl Fn(T) 
 
 /// What lies beyond an image's edge.
 #[derive(Clone, Copy, PartialEq)]
-enum Outside {
+pub(crate) enum Outside {
     Zero,
     Edge,
 }
 
-fn interpolate<P: Pixel, S: ndarray::Data<Elem = P>>(
+pub(crate) fn interpolate<P: Pixel, S: ndarray::Data<Elem = P>>(
     image: &ndarray::ArrayBase<S, ndarray::Ix2>,
     position: [f64; 2],
     interpolation: Interpolation,

@@ -1,6 +1,9 @@
+import json
+
 import numpy as np
 import pytest
 import sfft_rs
+from sfft_rs import batch
 
 SHAPE = (300, 360)
 TRANSIENT = (150, 171, 400.0)
@@ -124,7 +127,7 @@ def test_sources_are_found_and_left_out(pair):
 def test_a_repeated_fit_leaves_out_what_changed(pair):
     science, reference = (
         sfft_rs.Exposure(
-            e.image,
+            e.image.copy(),
             e.variance,
             e.psf,
             e.sky_sigma,
@@ -140,6 +143,87 @@ def test_a_repeated_fit_leaves_out_what_changed(pair):
     assert once.changed == 0 < again.changed
     assert again.changed + again.fitted == once.fitted
     assert abs(again.scale_at(150, 180) - 0.8) < 0.01
+
+
+def test_transients_are_found_and_told_from_cosmic_rays(pair):
+    science, reference = pair
+    y, x, flux = TRANSIENT
+    hit = sfft_rs.Exposure(**vars(science))
+    hit.image = science.image.copy()
+    hit.image[200:203, 250] += 90
+    d = sfft_rs.subtract(hit, reference, device="cpu")
+    found = sfft_rs.find_transients(d, science.psf)
+    near = lambda y, x: found[np.hypot(found["y"] - y, found["x"] - x) < 1.5]
+    star, cosmic_ray = near(y, x)[0], near(201, 250)[0]
+    assert abs(star["flux"] - flux) < 4 * star["error"]
+    assert star["like_a_star"] and star["misfit"] < 0.1
+    assert not cosmic_ray["like_a_star"] and cosmic_ray["misfit"] > 0.3
+    assert len(sfft_rs.find_transients(d, science.psf, threshold=60)) < len(found)
+
+
+def test_a_failed_subtraction_leaves_the_light_of_bright_sources(pair):
+    science, reference = pair
+    good = sfft_rs.subtract(science, reference, device="cpu").residual(science.sources)
+    apart = sfft_rs.Exposure(**{**vars(science), "header": header(6.0)})
+    bad = sfft_rs.subtract(apart, reference, device="cpu").residual(science.sources)
+    assert good < 0.05 and bad > 0.2
+    nothing = np.zeros(SHAPE, bool)
+    assert sfft_rs.subtract(science, reference, device="cpu").residual(nothing) is None
+
+
+def test_a_stack_goes_deeper_than_its_layers(pair):
+    _, reference = pair
+    layers = []
+    for seed in range(4):
+        science = exposure(1.4, 1.2, 0.8, 0.4 * seed, False, 20 + seed)
+        d = sfft_rs.subtract(science, reference, device="cpu")
+        layers.append(sfft_rs.Layer(d, science.psf, science.header, scale=1.0))
+    one = sfft_rs.Stack(layers[:1])
+    stack = sfft_rs.Stack(layers, header=reference.header, shape=(280, 350))
+    assert stack.flux.shape == stack.error.shape == stack.used.shape == (280, 350)
+    assert stack.used.max() == 4
+    assert np.nanmedian(stack.error) < 0.8 * np.nanmedian(one.error)
+    sky = (stack.used == 4) & (np.abs(stack.flux) < 5 * stack.error)
+    assert abs(np.std((stack.flux / stack.error)[sky]) - 1) < 0.1
+    with pytest.raises(sfft_rs.InputError):
+        sfft_rs.Stack([])
+
+
+def test_errors_tell_what_went_wrong(pair):
+    science, reference = pair
+    dark = sfft_rs.Exposure(**{**vars(science), "sources": np.zeros(SHAPE, bool)})
+    with pytest.raises(sfft_rs.FitError):
+        sfft_rs.subtract(dark, reference, device="cpu")
+    small = sfft_rs.Exposure(**{**vars(science), "variance": science.variance[1:]})
+    with pytest.raises(sfft_rs.InputError):
+        sfft_rs.subtract(small, reference, device="cpu")
+    assert issubclass(sfft_rs.InputError, ValueError)
+
+
+def test_a_batch_goes_on_where_it_stopped(tmp_path):
+    log, calls = tmp_path / "log.jsonl", []
+
+    def work(name):
+        calls.append(name)
+        if name == "bad":
+            raise sfft_rs.FitError("too few pixels")
+        if name == "absent" and calls.count(name) == 1:
+            raise FileNotFoundError(name)
+        return {"flux": len(name)}
+
+    names = ["good", "bad", "absent"]
+    assert batch.run(work, names, log, workers=2) == {
+        "done": 1,
+        "FitError": 1,
+        "FileNotFoundError": 1,
+    }
+    with log.open("a") as file:
+        file.write('{"task": "late", "resu')
+    assert batch.run(work, [*names, "late"], log) == {"done": 2}
+    assert sorted(calls) == ["absent", "absent", "bad", "good", "late"]
+    lines = batch.read(log)
+    assert lines["bad"]["message"] == "too few pixels" and lines["late"]["result"] == {"flux": 4}
+    assert all(json.loads(line) for line in log.read_text().splitlines() if line.endswith("}"))
 
 
 def test_the_device_can_be_chosen():

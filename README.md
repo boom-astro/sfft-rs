@@ -14,6 +14,9 @@ A reference image is convolved with a kernel that varies over the field, so that
 - The choice of the pixels to fit: the sources of each image, without saturated stars and without any others that you name.
 - A repeated fit without what changed between the images, so that a supernova on a galaxy does not pull the fit and lose light to it.
 - The flux of a point source and its error at every pixel.
+- Stacks of differences, each weighted by its depth, without the cosmic rays and asteroids of single images. The error counts the noise of the reference, which all layers share.
+- The transients in a difference or a stack, each with a measure of how much of its light does not fit the PSF, which tells stars from cosmic rays, satellite trails and badly subtracted sources.
+- A check of the whole difference: the share of their light that bright sources leave in it.
 
 The PSFs and the noise are taken to be the same over the whole image. Still to come: PSFs that vary over the image, and reading FITS files.
 
@@ -55,6 +58,23 @@ let (flux, error) = psf_flux(d.image.view(), d.variance.view(), psf.view())?;
 ```
 
 `science` and `reference` are `Exposure`s: an image with its variance, its PSF and the pixels its sources cover. Leave saturated stars and their wings out of those pixels, because they bias the flux scale: `Selection` takes the level at which stars saturate, and positions to leave out. With `Changes`, the fit is repeated without sources whose light changed by more than 5% and five times the noise; `None` fits once. The images can be in single precision, which takes less memory. When only a part of the difference is needed, `match_pair` and then `decorrelate_part` take less time.
+
+A `Stack` adds up differences, and finds the transients in one or several:
+
+```rust
+use sfft::{Layer, Stack, residual};
+
+let layer = Layer { image: d.image.view(), variance: d.variance.view(), psf: psf.view(), scale: 1.0, from_stack: None, shared: d.reference_share(psf.view())? };
+let layers = [layer]; // the other nights
+let stack = Stack::new(d.image.dim(), &layers, Some(4.0))?;
+let transients = stack.find_transients(&layers, 5.0)?;
+let stars = transients.iter().filter(|t| t.is_like_a_star());
+let left = residual(d.image.view(), d.variance.view(), science.image, science.sources)?;
+```
+
+`left` is below 0.1 in good subtractions of images from the ground, and about 0.2 or more when they are three pixels apart.
+
+The reference must not hold the transient's own light. For type Ia supernovae in ZTF, images from 30 days or more before the peak, or more than 400 days after it, are safe.
 
 The two convolutions already match the PSFs, so a `half_width` of 1 or 2 is enough here. Where stars are only about two pixels wide, as in ZTF images, use 2 and Lanczos interpolation: bilinear interpolation blurs such stars by different amounts. With stars several pixels wide, as in most images from the ground, a larger kernel that varies over the image leaves the noise larger than its variance says. The difference is empty in a border as wide as the PSF.
 
