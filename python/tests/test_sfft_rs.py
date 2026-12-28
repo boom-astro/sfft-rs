@@ -183,7 +183,6 @@ def test_the_residual_of_a_part_needs_bright_sources(pair):
 
 
 def test_peaks_from_cosmic_rays_and_holes_are_doubted(pair):
-    science, reference = pair
     hit, holed = (sfft_rs.Exposure(**{**vars(e), "image": e.image.copy()}) for e in pair)
     hit.image[230, 90] += 200
     offsets = np.arange(25) - 12
@@ -192,7 +191,7 @@ def test_peaks_from_cosmic_rays_and_holes_are_doubted(pair):
         offsets[:, None], offsets[None, :], 1.2
     )
     d = sfft_rs.subtract(hit, holed, device="cpu")
-    found = sfft_rs.find_transients(d, science.psf)
+    found = sfft_rs.find_transients(d, hit.psf)
     doubts = sfft_rs.check_transients(found, hit, holed)
     at = lambda y, x: doubts[np.hypot(found["y"] - y, found["x"] - x) < 2][0]
     assert not any(at(*TRANSIENT[:2]))
