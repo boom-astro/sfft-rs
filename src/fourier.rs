@@ -49,20 +49,24 @@ impl Fft2 {
         }
     }
 
-    /// The transform of the image whose rows `fill` writes into zeroed buffers.
-    pub fn forward(&self, fill: impl Fn(usize, &mut [f64]) + Sync) -> Spectrum {
+    /// The transform of the image whose rows `fill` writes into zeroed buffers, or
+    /// for which it returns false when they are zeros.
+    pub fn forward(&self, fill: impl Fn(usize, &mut [f64]) -> bool + Sync) -> Spectrum {
         let nc = self.n_columns;
-        let mut rows = vec![ZERO; self.n0 * nc];
-        rows.par_chunks_mut(nc).enumerate().for_each_init(
-            || (vec![0.0; self.n1], self.row_forward.make_scratch_vec()),
-            |(row, scratch), (y, out)| {
+        let work = || (vec![0.0; self.n1], self.row_forward.make_scratch_vec());
+        let rows: Vec<Option<Spectrum>> = (0..self.n0)
+            .into_par_iter()
+            .map_init(work, |(row, scratch), y| {
                 row.fill(0.0);
-                fill(y, row);
-                self.row_forward
-                    .process_with_scratch(row, out, scratch)
-                    .expect("row buffers match the plan");
-            },
-        );
+                fill(y, row).then(|| {
+                    let mut out = vec![ZERO; nc];
+                    self.row_forward
+                        .process_with_scratch(row, &mut out, scratch)
+                        .expect("row buffers match the plan");
+                    out
+                })
+            })
+            .collect();
         let mut spectrum = vec![ZERO; self.n0 * nc];
         spectrum
             .par_chunks_mut(self.n0 * BLOCK)
@@ -72,7 +76,8 @@ impl Fft2 {
                 |scratch, (block, out)| {
                     let first = block * BLOCK;
                     let width = out.len() / self.n0;
-                    for (y, row) in rows.chunks_exact(nc).enumerate() {
+                    for (y, row) in rows.iter().enumerate() {
+                        let Some(row) = row else { continue };
                         for (c, value) in row[first..first + width].iter().enumerate() {
                             out[c * self.n0 + y] = *value;
                         }
@@ -199,11 +204,13 @@ impl Fft2 {
     /// The transform of an image that fits in the grid, zero beyond it.
     pub fn image<P: Pixel>(&self, image: ArrayView2<P>) -> Spectrum {
         self.forward(|y, row| {
-            if y < image.nrows() {
-                row.iter_mut()
-                    .zip(image.row(y))
-                    .for_each(|(r, v)| *r = v.value());
+            if y >= image.nrows() {
+                return false;
             }
+            row.iter_mut()
+                .zip(image.row(y))
+                .for_each(|(r, v)| *r = v.value());
+            true
         })
     }
 
@@ -212,11 +219,13 @@ impl Fft2 {
         let (h0, h1) = (kernel.nrows() / 2, kernel.ncols() / 2);
         self.forward(|y, row| {
             let k = (y + h0) % self.n0;
-            if k < kernel.nrows() {
-                for (j, v) in kernel.row(k).iter().enumerate() {
-                    row[(j + self.n1 - h1) % self.n1] = *v;
-                }
+            if k >= kernel.nrows() {
+                return false;
             }
+            for (j, v) in kernel.row(k).iter().enumerate() {
+                row[(j + self.n1 - h1) % self.n1] = *v;
+            }
+            true
         })
     }
 
@@ -327,7 +336,7 @@ mod tests {
     }
 
     fn spectrum(fft: &Fft2, image: &Array2<f64>) -> Spectrum {
-        fft.forward(|y, row| row.copy_from_slice(image.row(y).as_slice().unwrap()))
+        fft.image(image.view())
     }
 
     #[test]

@@ -1,3 +1,5 @@
+use std::f64::consts::FRAC_PI_3;
+
 use ndarray::parallel::prelude::*;
 use ndarray::{Array2, ArrayView2, ArrayViewMut1, Axis, CowArray, Ix2};
 
@@ -25,18 +27,23 @@ impl Interpolation {
         match self {
             Interpolation::Bilinear => ([1.0 - t, t, 0.0, 0.0, 0.0, 0.0], 2, 0),
             Interpolation::Lanczos3 => {
-                let sinc = |v: f64| {
-                    let v = v * std::f64::consts::PI;
-                    if v == 0.0 { 1.0 } else { v.sin() / v }
-                };
-                let mut weights = std::array::from_fn(|i| {
-                    let d = t + 2.0 - i as f64;
-                    if d.abs() < 3.0 {
-                        sinc(d) * sinc(d / 3.0)
-                    } else {
-                        0.0
-                    }
-                });
+                // The nearest pixel's distance is the one whose sine must be exact.
+                let nearest = t.round();
+                let near = t - nearest;
+                let mut weights = [0.0; 6];
+                if near.abs() < f64::EPSILON {
+                    weights[2 + nearest as usize] = 1.0;
+                    return (weights, 6, 2);
+                }
+                // Up to a shared factor, the others' are thirds of a turn away.
+                let (sin, cos) = (near * FRAC_PI_3).sin_cos();
+                let (half, side) = (-0.5 * sin, 0.75f64.sqrt() * cos);
+                let sines = [sin, half - side, half + side];
+                for (i, weight) in weights.iter_mut().enumerate() {
+                    let pixels = 2 + nearest as usize + 3 - i;
+                    let d = near + pixels as f64 - 3.0;
+                    *weight = sines[pixels % 3] / (d * d);
+                }
                 let sum: f64 = weights.iter().sum();
                 weights.iter_mut().for_each(|w| *w /= sum);
                 (weights, 6, 2)

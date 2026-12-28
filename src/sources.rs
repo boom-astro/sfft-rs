@@ -3,6 +3,7 @@ use std::f64::consts::PI;
 use ndarray::{Array2, ArrayView2, Axis, Zip};
 use rayon::prelude::*;
 
+use crate::system::add_convolved;
 use crate::{Error, Pixel};
 
 /// Touching sources are apart when the light between them drops by this share.
@@ -96,22 +97,29 @@ pub(crate) fn smoothed(
     image: impl Fn([usize; 2]) -> f64 + Sync,
 ) -> Array2<f32> {
     let half = taper.len() / 2;
+    let mut values = vec![0.0; ny * nx];
+    values
+        .par_chunks_mut(nx)
+        .enumerate()
+        .for_each(|(y, values)| {
+            for (x, value) in values.iter_mut().enumerate() {
+                *value = Some(image([y, x])).filter(|v| v.is_finite()).unwrap_or(0.0);
+            }
+        });
     let mut out = Array2::zeros((ny, nx));
     Zip::indexed(out.axis_iter_mut(Axis(0))).par_for_each(|y, mut out| {
         // The sum along y, with room for the taper on both sides.
         let mut line = vec![0.0; nx + 2 * half];
         for (i, t) in taper.iter().enumerate() {
-            let Some(from) = (y + i).checked_sub(half).filter(|from| *from < ny) else {
-                continue;
-            };
-            for (x, sum) in line[half..half + nx].iter_mut().enumerate() {
-                let v = image([from, x]);
-                *sum += if v.is_finite() { t * v } else { 0.0 };
+            let from = (y + i).checked_sub(half).filter(|from| *from < ny);
+            if let Some(from) = from {
+                let row = &values[from * nx..(from + 1) * nx];
+                add_convolved(&mut line[half..half + nx], row, &[*t]);
             }
         }
-        for (out, line) in out.iter_mut().zip(line.windows(taper.len())) {
-            *out = line.iter().zip(taper).map(|(v, t)| v * t).sum::<f64>() as f32;
-        }
+        let mut sum = vec![0.0; nx];
+        add_convolved(&mut sum, &line, taper);
+        out.iter_mut().zip(sum).for_each(|(out, v)| *out = v as f32);
     });
     out
 }
