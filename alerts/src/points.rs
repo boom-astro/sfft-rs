@@ -184,7 +184,7 @@ impl Change {
             .par_iter()
             .filter(|p| p.flux > BRIGHT * p.error)
             .filter_map(|p| {
-                let here = better(p, p.at, std::slice::from_ref(frame), &models, false)?;
+                let here = better(p, p.at, std::slice::from_ref(frame), &models, true)?;
                 let ratio = (here.flux / p.flux).ln();
                 let moved = [here.at[0] - p.at[0], here.at[1] - p.at[1]];
                 (here.flux > BRIGHT * here.error && ratio.abs() < 0.3)

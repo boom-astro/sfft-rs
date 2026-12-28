@@ -6,7 +6,7 @@ use sfft::Mapping;
 
 use crate::blend::Blend;
 use crate::points::{self, Change, Frame};
-use crate::polish::polish;
+use crate::polish::Missed;
 use crate::scene::{Earlier, Likeness, Scene};
 use crate::{Error, Shape};
 
@@ -275,13 +275,13 @@ impl Subtraction<'_> {
         Zip::indexed(&mut light).par_for_each(|(y, x), v| {
             *v *= change.scale([y as f64, x as f64]) as f32;
         });
-        let mut stars = points::render(&points, std::slice::from_ref(&new)).remove(0);
+        let stars = points::render(&points, std::slice::from_ref(&new)).remove(0);
         let left = &science.image - &light - &stars;
-        polish(&mut stars, left.view(), variance, 1.0);
-        // That of galaxies has noise, so only where they are bright.
-        let left = &science.image - &light - &stars;
-        polish(&mut light, left.view(), variance, 20.0);
+        let missed = Missed::fit(&stars, left.view(), variance);
         light += &stars;
+        if let Some(missed) = missed {
+            missed.add_to(&mut light);
+        }
         Reference { scene, light }
     }
 }
