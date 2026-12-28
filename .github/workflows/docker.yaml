@@ -56,5 +56,6 @@ jobs:
           push: ${{ env.PUBLISH == 'true' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=${{ matrix.target }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.target }}
+          # Fetching the CUDA toolkit again is quicker than saving it.
+          cache-from: type=gha,scope=cpu
+          cache-to: ${{ matrix.target == 'cpu' && 'type=gha,mode=max,scope=cpu' || '' }}
