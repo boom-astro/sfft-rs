@@ -27,8 +27,12 @@ With a few dozen sources or fewer, as in small fields away from the Milky Way, o
 
 ```python
 known = sfft_rs.find_sources(image, sky_sigma, psf, exclude=[(y, x)])
-difference = sfft_rs.subtract(sfft_rs.Exposure(image, variance, psf, sky_sigma, known, header), reference)
-other = sfft_rs.subtract(sfft_rs.Exposure(image, variance, psf, sky_sigma, sources, header), reference)
+difference = sfft_rs.subtract(
+    sfft_rs.Exposure(image, variance, psf, sky_sigma, known, header), reference
+)
+other = sfft_rs.subtract(
+    sfft_rs.Exposure(image, variance, psf, sky_sigma, sources, header), reference
+)
 ```
 
 The fit uses the pixels that are sources in both images, so it is enough to leave the target out of one. If the flux at the target differs between the two by more than three times its error, trust neither without a look: without the galaxy in the fit, some of its light can stay.
