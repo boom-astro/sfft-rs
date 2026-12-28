@@ -1,0 +1,22 @@
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "sfft-rs"
+version = "0.1.0"
+description = "Image subtraction with the Saccadic Fast Fourier Transform algorithm, on CPUs and NVIDIA GPUs"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = ["numpy"]
+
+[project.urls]
+Repository = "https://github.com/boom-astro/sfft-rs"
+
+[tool.maturin]
+module-name = "sfft_rs._native"
+python-source = "python"
+features = ["pyo3/extension-module"]
+# The GPU library of ../cuda, where it was built and copied here.
+include = [{ path = "python/sfft_rs/libsfft_cuda.so", format = "wheel" }]

@@ -1,0 +1,130 @@
+import numpy as np
+import pytest
+import sfft_rs
+
+SHAPE = (300, 360)
+TRANSIENT = (150, 171, 400.0)
+
+
+def header(shift):
+    cards = {
+        "CTYPE1": "'RA---TAN'",
+        "CTYPE2": "'DEC--TAN'",
+        "CRVAL1": 150.0,
+        "CRVAL2": 2.0,
+        "CRPIX1": 180.0 + shift,
+        "CRPIX2": 150.0 - 2 * shift,
+        "CD1_1": -7e-5,
+        "CD1_2": 0.0,
+        "CD2_1": 0.0,
+        "CD2_2": 7e-5,
+    }
+    return "\n".join(f"{key:8}= {value}" for key, value in cards.items())
+
+
+def star(y, x, width):
+    return np.exp(-(y**2 + x**2) / 2 / width**2) / (2 * np.pi * width**2)
+
+
+def exposure(width, sigma, scale, shift, transient, seed):
+    random = np.random.default_rng(1)
+    noise = np.random.default_rng(seed)
+    y, x = np.indices(SHAPE)
+    clean = np.zeros(SHAPE)
+    for _ in range(150):
+        y0, x0 = random.uniform(0, SHAPE[0]), random.uniform(0, SHAPE[1])
+        clean += (
+            scale * 10 ** random.uniform(2, 3.5) * star(y - y0 + 2 * shift, x - x0 - shift, width)
+        )
+    sources = clean > 3 * sigma
+    if transient:
+        y0, x0, flux = TRANSIENT
+        sources[y0 - 12 : y0 + 13, x0 - 12 : x0 + 13] = False
+        clean += flux * star(y - y0, x - x0, width)
+    variance = sigma**2 + 0.02 * clean
+    image = clean + noise.normal(size=SHAPE) * np.sqrt(variance)
+    image[40:44, 60:200] = np.nan
+    offsets = np.arange(25) - 12
+    psf = star(offsets[:, None], offsets[None, :], width)
+    return sfft_rs.Exposure(image, variance, psf, sigma, sources, header(shift))
+
+
+@pytest.fixture(scope="module")
+def pair():
+    science = exposure(1.4, 1.2, 0.8, 0.0, True, 5)
+    reference = exposure(1.2, 1.0, 1.0, 1.3, False, 6)
+    return science, reference
+
+
+def test_a_transient_keeps_its_flux(pair):
+    science, reference = pair
+    d = sfft_rs.subtract(science, reference, device="cpu")
+    psf = d.psf(science.psf)
+    y, x, flux = TRANSIENT
+    at = np.s_[y - 12 : y + 13, x - 12 : x + 13]
+    error = np.sqrt((psf**2 * d.variance[at]).sum()) / (psf**2).sum()
+    measured = (psf * d.image[at]).sum() / (psf**2).sum()
+    assert abs(measured - flux) < 4 * error
+    assert d.image.shape == SHAPE and d.image.dtype == np.float32
+    assert np.isnan(d.image[42, 100])
+    assert abs(d.scale_at(150, 180) - 0.8) < 0.01
+    assert abs(d.kernel_at(150, 180).sum() - d.scale_at(150, 180)) < 1e-12
+    pulls = (d.image / np.sqrt(d.variance))[60:-60, 60:-60]
+    assert abs(np.nanstd(pulls[np.abs(pulls) < 5]) - 1) < 0.03
+
+
+def test_arrays_of_any_layout_give_the_same(pair):
+    science, reference = pair
+    expected = sfft_rs.subtract(science, reference, device="cpu").image
+    turned = sfft_rs.Exposure(
+        np.asfortranarray(science.image).astype(">f4"),
+        np.asfortranarray(science.variance),
+        science.psf,
+        science.sky_sigma,
+        science.sources.astype(np.uint8),
+        science.header,
+    )
+    assert np.array_equal(
+        sfft_rs.subtract(turned, reference, device="cpu").image, expected, equal_nan=True
+    )
+
+
+def test_wrong_input_is_refused(pair):
+    science, reference = pair
+    with pytest.raises(ValueError, match="device"):
+        sfft_rs.subtract(science, reference, device="tpu")
+    with pytest.raises(ValueError, match="headers"):
+        bare = sfft_rs.Exposure(
+            *(getattr(reference, f) for f in ("image", "variance", "psf", "sky_sigma", "sources"))
+        )
+        sfft_rs.subtract(science, bare, device="cpu")
+    with pytest.raises(ValueError, match="shape"):
+        small = sfft_rs.Exposure(
+            science.image, science.variance[1:], science.psf, 1.0, science.sources
+        )
+        sfft_rs.subtract(small, small, device="cpu")
+
+
+def test_the_device_can_be_chosen():
+    try:
+        sfft_rs.set_device("cpu")
+        assert sfft_rs.get_device() == "cpu"
+        with pytest.raises(ValueError):
+            sfft_rs.set_device("gpu:x")
+    finally:
+        sfft_rs.set_device(None)
+    assert sfft_rs.get_device() == ("gpu" if sfft_rs.device_count() else "cpu")
+
+
+@pytest.mark.skipif(sfft_rs.device_count() > 0, reason="there is a GPU")
+def test_a_missing_gpu_is_an_error(pair):
+    with pytest.raises(RuntimeError, match="GPU"):
+        sfft_rs.subtract(*pair, device="gpu")
+
+
+@pytest.mark.skipif(sfft_rs.device_count() == 0, reason="needs a GPU")
+def test_a_gpu_gives_the_same(pair):
+    cpu, gpu = (sfft_rs.subtract(*pair, device=device) for device in ("cpu", "gpu"))
+    assert gpu.fitted == cpu.fitted
+    np.testing.assert_allclose(gpu.image, cpu.image, atol=1e-3)
+    np.testing.assert_allclose(gpu.variance, cpu.variance, rtol=1e-5)

@@ -1,0 +1,21 @@
+# sfft_rs
+
+The Python interface of [sfft-rs](https://github.com/boom-astro/sfft-rs): image subtraction with SFFT, on CPUs or NVIDIA GPUs.
+
+```python
+import sfft_rs
+
+science = sfft_rs.Exposure(image, variance, psf, sky_sigma, sources, header)
+reference = sfft_rs.Exposure(...)
+difference = sfft_rs.subtract(science, reference, half_width=1, kernel_degree=2)
+
+difference.image  # NaN where there is no value
+difference.variance
+difference.psf(psf)  # the PSF of a transient in the difference
+```
+
+A GPU is used if there is one. `sfft_rs.set_device("cpu")` or `"gpu"` changes that for every call, and `subtract(..., device="gpu:1")` for one. `subtract` lets other Python threads run, so that a few threads can keep a GPU busy while they read images.
+
+## Installing
+
+`pip install ./python` in a checkout of sfft-rs needs Rust. For GPUs, first run `make -C cuda` with the CUDA toolkit and copy `cuda/libsfft_cuda.so` to `python/python/sfft_rs/`, or give its path in `SFFT_CUDA_LIBRARY`.
