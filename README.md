@@ -68,6 +68,10 @@ A pair of 4094 × 2046 pixels (one CCD of DECam) takes 0.15 s on an RTX A5000 an
 difference = sfft_rs.subtract(science, reference, half_width=1, device="gpu")
 ```
 
+### Containers
+
+`ghcr.io/boom-astro/sfft-rs` holds `roman-phot` and the Python package. `ghcr.io/boom-astro/sfft-rs-gpu` adds the CUDA library, and also runs on a machine without a GPU.
+
 ## Tests
 
 `cargo test` compares every step with the answers of SFFT's own Python code, and the sky coordinates with astropy's, stored in `tests/data`. It also runs the whole chain on simulated images and checks a transient's flux and the noise against the truth.

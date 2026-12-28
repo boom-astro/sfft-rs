@@ -18,4 +18,6 @@ A GPU is used if there is one. `sfft_rs.set_device("cpu")` or `"gpu"` changes th
 
 ## Installing
 
+The container `ghcr.io/boom-astro/sfft-rs-gpu` has everything: `docker run --gpus all`, or `apptainer exec --nv`.
+
 `pip install ./python` in a checkout of sfft-rs needs Rust. For GPUs, first run `make -C cuda` with the CUDA toolkit and copy `cuda/libsfft_cuda.so` to `python/python/sfft_rs/`, or give its path in `SFFT_CUDA_LIBRARY`.
