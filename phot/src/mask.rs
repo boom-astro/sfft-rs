@@ -5,26 +5,27 @@ use sfft::grow;
 /// neighbouring pixels.
 const SOURCE_SIGMA: f64 = 15.0;
 const SOURCE_PIXELS: usize = 10;
-/// Pixels around a source that belong to it.
-const SOURCE_REACH: usize = 10;
+/// Pixels around a source that belong to it, where the PSF's scale is 1.
+const SOURCE_REACH: f64 = 10.0;
 
-/// Pixels brighter than this, in DN/s, may not respond linearly.
-const NONLINEAR: f32 = 1000.0;
 /// A bad pixel is in a star's core when its neighbours are this many times
 /// brighter than the sky noise.
 const CORE_SIGMA: f64 = 20.0;
-/// The wings of a saturated star spread this far through the PSFs and the kernel.
-const SATURATED_REACH: usize = 21;
+/// The wings of a saturated star spread this far through the PSFs and the kernel,
+/// where the PSF's scale is 1.
+const SATURATED_REACH: f64 = 21.0;
 
 /// The pixels a kernel can be fitted to: those of sources, without saturated
-/// stars. The image has its sky subtracted, and is NaN where it has no value.
-pub fn fit_pixels(image: ArrayView2<f32>, noise: f64) -> Array2<bool> {
+/// stars, whose pixels are above `linear`. The image has its sky subtracted, and is
+/// NaN where it has no value; `scale` is that of its PSF.
+pub fn fit_pixels(image: ArrayView2<f32>, noise: f64, linear: f32, scale: f64) -> Array2<bool> {
+    let reach = |pixels: f64| (pixels * scale).round() as usize;
     let bright = image.mapv(|v| f64::from(v) > SOURCE_SIGMA * noise);
-    let mut sources = grow(large(bright, SOURCE_PIXELS).view(), SOURCE_REACH);
+    let mut sources = grow(large(bright, SOURCE_PIXELS).view(), reach(SOURCE_REACH));
     let saturated = Zip::indexed(image).map_collect(|p, &v| {
-        v.abs() > NONLINEAR || (v.is_nan() && around(image, p) > CORE_SIGMA * noise)
+        v.abs() > linear || (v.is_nan() && around(image, p) > CORE_SIGMA * noise)
     });
-    let saturated = grow(saturated.view(), SATURATED_REACH);
+    let saturated = grow(saturated.view(), reach(SATURATED_REACH));
     Zip::from(&mut sources)
         .and(&saturated)
         .for_each(|s, &saturated| *s &= !saturated);
@@ -101,7 +102,7 @@ mod tests {
         }
         image[[50, 150]] = f32::NAN;
         image[[50, 56]] = f32::NAN;
-        let fit = fit_pixels(image.view(), 1.0);
+        let fit = fit_pixels(image.view(), 1.0, 1000.0, 1.0);
         assert!(fit[[50, 50]] && fit[[50, 62]] && !fit[[50, 63]]);
         assert!(!fit[[50, 150]] && !fit[[150, 50]] && !fit[[150, 62]]);
     }

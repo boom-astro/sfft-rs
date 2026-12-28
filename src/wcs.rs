@@ -1,6 +1,4 @@
-use std::collections::HashMap;
-
-use crate::Error;
+use crate::{Error, Header};
 
 /// The sky coordinates of an image: a tangent plane, with SIP or TPV
 /// distortion.
@@ -20,12 +18,9 @@ pub struct Wcs {
 type Matrix = [[f64; 2]; 2];
 
 impl Wcs {
-    /// Reads the coordinates from the text of a FITS header, in cards of 80
-    /// characters or one to a line.
-    pub fn from_header(header: &str) -> Result<Wcs, Error> {
-        let cards = Cards::new(header);
+    pub fn from_header(header: &Header) -> Result<Wcs, Error> {
         let projection = |key: &str, axis: &str| -> Result<String, Error> {
-            let ctype = cards.text(key)?;
+            let ctype = header.text(key)?;
             match ctype.strip_prefix(axis) {
                 Some(rest) => Ok(rest.trim_start_matches('-').to_owned()),
                 None => Err(Error::Wcs(format!("{key} is {ctype}, expected {axis}"))),
@@ -34,22 +29,22 @@ impl Wcs {
         let projections = [projection("CTYPE1", "RA")?, projection("CTYPE2", "DEC")?];
         let (sip, tpv) = match projections.each_ref().map(String::as_str) {
             // SCAMP's older headers call TPV distortion TAN.
-            ["TAN", "TAN"] if cards.has("PV1_0") => (None, Some(Distortion::tpv(&cards)?)),
+            ["TAN", "TAN"] if header.has("PV1_0") => (None, Some(Distortion::tpv(header)?)),
             ["TAN", "TAN"] => (None, None),
-            ["TAN-SIP", "TAN-SIP"] => (Some(Distortion::sip(&cards)?), None),
-            ["TPV", "TPV"] => (None, Some(Distortion::tpv(&cards)?)),
+            ["TAN-SIP", "TAN-SIP"] => (Some(Distortion::sip(header)?), None),
+            ["TPV", "TPV"] => (None, Some(Distortion::tpv(header)?)),
             [a, b] => return Err(Error::Wcs(format!("projection {a}, {b} is not supported"))),
         };
 
-        let linear = cards.linear()?;
+        let linear = linear(header)?;
         let determinant = linear[0][0] * linear[1][1] - linear[0][1] * linear[1][0];
         if determinant == 0.0 || !determinant.is_finite() {
             return Err(Error::Wcs("the pixel scale matrix is singular".into()));
         }
         let [[a, b], [c, d]] = linear.map(|row| row.map(|v| v / determinant));
 
-        let [ra, dec] = [cards.number("CRVAL1")?, cards.number("CRVAL2")?];
-        let pole = cards.number_or("LONPOLE", if dec >= 90.0 { 0.0 } else { 180.0 })?;
+        let [ra, dec] = [header.number("CRVAL1")?, header.number("CRVAL2")?];
+        let pole = header.number_or("LONPOLE", if dec >= 90.0 { 0.0 } else { 180.0 })?;
         let ((sr, cr), (sd, cd), (sp, cp)) = (
             ra.to_radians().sin_cos(),
             dec.to_radians().sin_cos(),
@@ -58,7 +53,10 @@ impl Wcs {
         let (east, north) = ([-sr, cr, 0.0], [-sd * cr, -sd * sr, cd]);
         let mix = |e: f64, n: f64| std::array::from_fn(|i| e * east[i] + n * north[i]);
         Ok(Wcs {
-            reference_pixel: [cards.number("CRPIX1")? - 1.0, cards.number("CRPIX2")? - 1.0],
+            reference_pixel: [
+                header.number("CRPIX1")? - 1.0,
+                header.number("CRPIX2")? - 1.0,
+            ],
             sip,
             linear,
             inverse_linear: [[d, -b], [-c, a]],
@@ -84,7 +82,7 @@ impl Wcs {
     }
 
     /// A vector toward a position, of any length.
-    pub(crate) fn direction(&self, [y, x]: [f64; 2]) -> [f64; 3] {
+    pub fn direction(&self, [y, x]: [f64; 2]) -> [f64; 3] {
         let offset = [x - self.reference_pixel[0], y - self.reference_pixel[1]];
         let offset = self.sip.as_ref().map_or(offset, |d| d.apply(offset).0);
         let plane = multiply(&self.linear, offset);
@@ -93,8 +91,9 @@ impl Wcs {
         std::array::from_fn(|i| a * self.axes[0][i] + b * self.axes[1][i] + self.axes[2][i])
     }
 
-    /// The position a vector points to.
-    pub(crate) fn locate(&self, direction: [f64; 3]) -> Option<[f64; 2]> {
+    /// The position a vector points to; `None` where the image's coordinates do not
+    /// reach.
+    pub fn locate(&self, direction: [f64; 3]) -> Option<[f64; 2]> {
         let [a, b, depth] = self
             .axes
             .map(|axis| axis.iter().zip(direction).map(|(a, d)| a * d).sum::<f64>());
@@ -131,9 +130,9 @@ struct Term {
 }
 
 impl Distortion {
-    fn sip(cards: &Cards) -> Result<Distortion, Error> {
+    fn sip(header: &Header) -> Result<Distortion, Error> {
         let axis = |name: &str, identity: [i32; 3]| -> Result<Vec<Term>, Error> {
-            let order = cards.number(&format!("{name}_ORDER"))? as i32;
+            let order = header.number(&format!("{name}_ORDER"))? as i32;
             let mut terms = vec![Term {
                 coefficient: 1.0,
                 powers: identity,
@@ -141,7 +140,7 @@ impl Distortion {
             for i in 0..=order {
                 for j in 0..=order - i {
                     terms.push(Term {
-                        coefficient: cards.number_or(&format!("{name}_{i}_{j}"), 0.0)?,
+                        coefficient: header.number_or(&format!("{name}_{i}_{j}"), 0.0)?,
                         powers: [i, j, 0],
                     });
                 }
@@ -151,7 +150,7 @@ impl Distortion {
         Ok(Distortion([axis("A", [1, 0, 0])?, axis("B", [0, 1, 0])?]).simplified())
     }
 
-    fn tpv(cards: &Cards) -> Result<Distortion, Error> {
+    fn tpv(header: &Header) -> Result<Distortion, Error> {
         let mut powers = vec![[0, 0, 0]];
         for degree in 1..=7 {
             powers.extend((0..=degree).map(|j| [degree - j, j, 0]));
@@ -164,7 +163,7 @@ impl Distortion {
                 let default = f64::from(u8::from(m == 1));
                 let &[i, j, k] = powers;
                 Ok(Term {
-                    coefficient: cards.number_or(&format!("PV{number}_{m}"), default)?,
+                    coefficient: header.number_or(&format!("PV{number}_{m}"), default)?,
                     // The second axis counts its own coordinate first.
                     powers: if number == 1 { [i, j, k] } else { [j, i, k] },
                 })
@@ -230,82 +229,32 @@ impl Distortion {
     }
 }
 
-struct Cards(HashMap<String, String>);
-
-impl Cards {
-    fn new(header: &str) -> Cards {
-        let cards: Vec<String> = if header.contains('\n') {
-            header.lines().map(str::to_owned).collect()
-        } else {
-            let characters: Vec<char> = header.chars().collect();
-            characters.chunks(80).map(|c| c.iter().collect()).collect()
-        };
-        let parse = |card: &String| {
-            let (key, rest) = card.split_once('=')?;
-            let rest = rest.trim_start();
-            let value = match rest.strip_prefix('\'') {
-                Some(text) => text.split('\'').next()?,
-                None => rest.split('/').next()?,
-            };
-            Some((key.trim().to_owned(), value.trim().to_owned()))
-        };
-        Cards(cards.iter().filter_map(parse).collect())
-    }
-
-    fn has(&self, key: &str) -> bool {
-        self.0.contains_key(key)
-    }
-
-    fn text(&self, key: &str) -> Result<&str, Error> {
-        match self.0.get(key) {
-            Some(value) => Ok(value),
-            None => Err(Error::Wcs(format!("the header has no {key}"))),
-        }
-    }
-
-    fn number(&self, key: &str) -> Result<f64, Error> {
-        let value = self.text(key)?;
-        let number = value.replace(['D', 'd'], "E").parse::<f64>().ok();
-        number
-            .filter(|v| v.is_finite())
-            .ok_or_else(|| Error::Wcs(format!("{key} is {value}, not a number")))
-    }
-
-    fn number_or(&self, key: &str, default: f64) -> Result<f64, Error> {
-        if self.has(key) {
-            self.number(key)
-        } else {
-            Ok(default)
-        }
-    }
-
-    /// Degrees per pixel, from a CD matrix or from PC and CDELT.
-    fn linear(&self) -> Result<Matrix, Error> {
-        const AXES: [[&str; 2]; 2] = [["1_1", "1_2"], ["2_1", "2_2"]];
-        let any = |name: &str| {
-            AXES.iter()
-                .flatten()
-                .any(|a| self.has(&format!("{name}{a}")))
-        };
-        let mut matrix = [[0.0; 2]; 2];
-        if any("CD") {
-            for (row, axes) in matrix.iter_mut().zip(AXES) {
-                for (value, axis) in row.iter_mut().zip(axes) {
-                    *value = self.number_or(&format!("CD{axis}"), 0.0)?;
-                }
-            }
-            return Ok(matrix);
-        }
-        if !any("PC") && self.number_or("CROTA2", 0.0)? != 0.0 {
-            return Err(Error::Wcs("CROTA2 is not supported".into()));
-        }
-        for (i, (row, axes)) in matrix.iter_mut().zip(AXES).enumerate() {
-            let scale = self.number(&format!("CDELT{}", i + 1))?;
-            for (j, (value, axis)) in row.iter_mut().zip(axes).enumerate() {
-                let identity = f64::from(u8::from(i == j));
-                *value = scale * self.number_or(&format!("PC{axis}"), identity)?;
+/// Degrees per pixel, from a CD matrix or from PC and CDELT.
+fn linear(header: &Header) -> Result<Matrix, Error> {
+    const AXES: [[&str; 2]; 2] = [["1_1", "1_2"], ["2_1", "2_2"]];
+    let any = |name: &str| {
+        AXES.iter()
+            .flatten()
+            .any(|a| header.has(&format!("{name}{a}")))
+    };
+    let mut matrix = [[0.0; 2]; 2];
+    if any("CD") {
+        for (row, axes) in matrix.iter_mut().zip(AXES) {
+            for (value, axis) in row.iter_mut().zip(axes) {
+                *value = header.number_or(&format!("CD{axis}"), 0.0)?;
             }
         }
-        Ok(matrix)
+        return Ok(matrix);
     }
+    if !any("PC") && header.number_or("CROTA2", 0.0)? != 0.0 {
+        return Err(Error::Wcs("CROTA2 is not supported".into()));
+    }
+    for (i, (row, axes)) in matrix.iter_mut().zip(AXES).enumerate() {
+        let scale = header.number(&format!("CDELT{}", i + 1))?;
+        for (j, (value, axis)) in row.iter_mut().zip(axes).enumerate() {
+            let identity = f64::from(u8::from(i == j));
+            *value = scale * header.number_or(&format!("PC{axis}"), identity)?;
+        }
+    }
+    Ok(matrix)
 }

@@ -1,6 +1,7 @@
-use crate::Error;
+use crate::{Error, Light};
 
-/// The share of a star's light within `NORM_RADIUS` pixels, from STPSF. It differs
+const RADIUS: f64 = 10.0;
+/// The share of a star's light within `RADIUS` pixels, from STPSF. It differs
 /// by less than 0.005 from one detector to another.
 const SHARES: [(&str, f64); 8] = [
     ("F062", 0.9514),
@@ -13,10 +14,14 @@ const SHARES: [(&str, f64); 8] = [
     ("F213", 0.8704),
 ];
 
-pub fn within(band: &str) -> Result<f64, Error> {
+/// What the zero point of a filter stands for.
+pub fn of(band: &str) -> Result<Light, Error> {
     SHARES
         .iter()
         .find(|(name, _)| *name == band)
-        .map(|(_, share)| *share)
+        .map(|(_, share)| Light::Within {
+            radius: RADIUS,
+            share: *share,
+        })
         .ok_or_else(|| Error::Psf(format!("{band:?} is not a Roman filter")))
 }

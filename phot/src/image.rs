@@ -1,0 +1,107 @@
+use std::io::Read;
+use std::path::Path;
+
+use ndarray::Array2;
+use sfft::{Fits, Interpolation};
+
+use crate::{Error, Wcs, decam, roman, ztf};
+
+/// A calibrated image.
+pub struct Image {
+    /// NaN where a pixel is bad.
+    pub data: Array2<f32>,
+    pub noise: Noise,
+    pub wcs: Wcs,
+    pub camera: Camera,
+    /// The filter, such as `F158` or `ZTF_r`.
+    pub band: String,
+    /// The middle of the exposure, UTC; NaN for a stack.
+    pub mjd: f64,
+    /// Nanojanskys per unit of the image.
+    pub njy: f64,
+    /// In steradians, where the image holds surface brightness: `njy` is for a point
+    /// source, once each pixel is multiplied by its area over this one.
+    pub nominal_area: Option<f64>,
+    /// Pixels this far above the sky may not respond linearly.
+    pub linear: f32,
+    /// The light that `njy` turns into the flux of a star.
+    pub light: Light,
+}
+
+/// The noise of an image.
+pub enum Noise {
+    /// One standard deviation of each pixel.
+    Error(Array2<f32>),
+    /// Electrons per unit of the image: the noise is that of the sky, which is
+    /// measured, and of the light of the sources.
+    Gain(f64),
+}
+
+/// The part of a star's light that its flux stands for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Light {
+    /// All that falls on the image.
+    All,
+    /// The light within a number of pixels is this share of the flux.
+    Within { radius: f64, share: f64 },
+}
+
+/// How to measure the images of a camera. Lengths are in pixels.
+#[derive(Debug, Clone, Copy)]
+pub struct Camera {
+    /// The width of a star, as the standard deviation of a Gaussian; `None` if it
+    /// changes with the seeing.
+    pub width: Option<f64>,
+    /// The PSF is that of this many stars nearest to the source, if stars change across
+    /// a detector; of the brightest ones otherwise.
+    pub nearest: Option<usize>,
+    /// Side of the cells that the sky is measured in.
+    pub sky_cell: usize,
+    /// Side of the part of an image that is subtracted.
+    pub cutout: usize,
+    /// Of the kernel that matches two images.
+    pub half_width: usize,
+    pub interpolation: Interpolation,
+    /// How far a source may be from the position asked for.
+    pub farthest: f64,
+}
+
+impl Image {
+    /// From a file of a camera that is known, the detector that holds a position,
+    /// `[right ascension, declination]` in degrees.
+    pub fn open(path: &Path, position: [f64; 2]) -> Result<Image, Error> {
+        let mut start = [0; 5];
+        std::fs::File::open(path)?.read_exact(&mut start)?;
+        if &start == b"#ASDF" {
+            return roman::open(path);
+        }
+        let fits = Fits::open(path)?;
+        if ztf::holds(&fits) {
+            ztf::open(path, fits)
+        } else if decam::holds(&fits) {
+            decam::open(path, fits, position)
+        } else {
+            Err(Error::Input("it is not from a camera that is known".into()))
+        }
+    }
+}
+
+/// The path of the file beside an image whose name differs by one word, compressed
+/// or not.
+pub fn beside(path: &Path, word: &str, other: &str) -> Result<std::path::PathBuf, Error> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let Some((before, after)) = name.rsplit_once(word) else {
+        return Err(Error::Input(format!("its name has no {word:?}")));
+    };
+    let plain = format!("{before}{other}{}", after.trim_end_matches(".fz"));
+    [plain.clone(), format!("{plain}.fz")]
+        .map(|name| path.with_file_name(name))
+        .into_iter()
+        .find(|path| path.exists())
+        .ok_or_else(|| Error::Input(format!("{plain} is not beside it")))
+}
+
+/// Nanojanskys per unit of an image with an AB zero point.
+pub fn njy(zero_point: f64) -> f64 {
+    10_f64.powf((31.4 - zero_point) / 2.5)
+}

@@ -1,12 +1,17 @@
 use std::fs::File as Open;
 use std::path::Path;
 
-use roman::{File, Wcs, separation, unit_vector};
+use phot::roman::{File, Gwcs};
+use phot::{Wcs, separation, unit_vector};
 
-fn wcs() -> Wcs {
+fn gwcs() -> Gwcs {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/wcs.asdf");
     let file = File::read(Open::open(path).unwrap()).unwrap();
-    Wcs::from_node(file.tree().at("wcs").unwrap(), (4088, 4088)).unwrap()
+    Gwcs::from_node(file.tree().at("wcs").unwrap(), (4088, 4088)).unwrap()
+}
+
+fn wcs() -> Wcs {
+    Wcs::Roman(gwcs())
 }
 
 #[test]
@@ -34,9 +39,21 @@ fn positions_agree_with_the_gwcs_package() {
 #[test]
 fn a_part_of_the_image_has_the_same_sky() {
     let (wcs, at) = (wcs(), [1500.25, 700.75]);
-    let part = wcs.part([1400, 600]);
+    let part = Wcs::Roman(gwcs().part([1400, 600]));
     assert_eq!(part.sky([100.25, 100.75]), wcs.sky(at));
     assert!((part.pixel_area([100.25, 100.75]) / wcs.pixel_area(at) - 1.0).abs() < 1e-9);
+}
+
+#[test]
+fn coordinates_of_fits_files_work_the_same_way() {
+    let header = "CTYPE1  = 'RA---TAN'\nCTYPE2  = 'DEC--TAN'\nCRVAL1  = 244.0\nCRVAL2  = 22.0\n\
+                  CRPIX1  = 51.0\nCRPIX2  = 21.0\nCD1_1   = -2.8E-4\nCD2_2   = 2.8E-4\n";
+    let wcs = sfft::Wcs::from_header(&sfft::Header::new(header)).unwrap();
+    let wcs = Wcs::Fits(Box::new(wcs));
+    let back = wcs.pixel([244.0, 22.0]).unwrap();
+    assert!((back[0] - 20.0).hypot(back[1] - 50.0) < 1e-9);
+    let square = 2.8e-4_f64.to_radians().powi(2);
+    assert!((wcs.pixel_area([20.0, 50.0]) / square - 1.0).abs() < 1e-6);
 }
 
 #[test]

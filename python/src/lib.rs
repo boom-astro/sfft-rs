@@ -7,7 +7,7 @@ use numpy::{IntoPyArray, PyArray2, PyArrayMethods, PyReadonlyArray2, ToPyArray};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use sfft::{
-    Basis, Changes, Detection, Error, Interpolation, Layer, Mapping, Model, PairDifference,
+    Basis, Changes, Detection, Error, Header, Interpolation, Layer, Mapping, Model, PairDifference,
     Scaling, Selection, Wcs,
 };
 
@@ -47,7 +47,10 @@ impl Exposure<'_> {
     }
 
     fn wcs(&self) -> PyResult<Option<Wcs>> {
-        let wcs = self.header.as_deref().map(Wcs::from_header);
+        let wcs = self
+            .header
+            .as_deref()
+            .map(|h| Wcs::from_header(&Header::new(h)));
         wcs.transpose().map_err(to_python)
     }
 }
@@ -261,7 +264,7 @@ fn with_layers<T: Send>(
     shape: (usize, usize),
     work: impl FnOnce(&[Layer<f32>]) -> Result<T, Error> + Send,
 ) -> PyResult<T> {
-    let read = |header: &str| Wcs::from_header(header).map_err(to_python);
+    let read = |header: &str| Wcs::from_header(&Header::new(header)).map_err(to_python);
     let stack = header.map(read).transpose()?;
     let mappings = layers.iter().map(|layer| {
         Ok(match (&stack, &layer.header) {

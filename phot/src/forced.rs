@@ -1,22 +1,20 @@
 use ndarray::{Array2, ArrayView2};
-use sfft::{Basis, Interpolation, Mapping, Model, Scaling, match_pair};
+use sfft::{Basis, Mapping, Model, Scaling, match_pair};
 
-use crate::psf::{Psf, REACH as PSF_REACH, STAMP, solve3};
+use crate::psf::{Psf, solve3};
 use crate::sky::median;
 use crate::{Error, Exposure, Tie, separation, unit_vector};
 
-/// Half-width of the matching kernel, and the degree of its change across the
-/// image.
-const KERNEL: usize = 2;
+/// The degree of the matching kernel's change across the image.
 const KERNEL_DEGREE: usize = 2;
+
+// Lengths are in pixels, where the scale of both PSFs is 1.
 /// Pixels around the source that the kernel is not fitted to, as its change
 /// would pass for a mismatch.
 const SOURCE: f64 = 10.0;
-/// Half-width of the part of a difference that is kept.
-const REACH: isize = 27;
 /// The flux is fitted in a box of this half-width, above the sky between these
 /// distances from the source.
-const FIT: isize = 2;
+const FIT: f64 = 2.0;
 const SKY: std::ops::Range<f64> = 15.0..25.0;
 /// Without a missing pixel this close to it, a source can be measured.
 const CLEAN: f64 = 3.0;
@@ -33,8 +31,6 @@ const ZERO_POINT: f64 = 0.1;
 
 /// The least signal-to-noise ratio that a source is centred at.
 const CENTRED: f64 = 10.0;
-/// The farthest, in pixels, that a source is looked for: 0.6 arcseconds.
-const FARTHEST: f64 = 5.5;
 
 /// The flux of a source in one exposure less that in the templates.
 #[derive(Debug, Clone, PartialEq)]
@@ -131,7 +127,7 @@ pub fn light_curve(
         .filter(|(.., snr)| *snr >= CENTRED)
         .max_by(|a, b| a.2.total_cmp(&b.2))
         .and_then(|(placed, pair, _)| {
-            let at = pair.center(&placed.exposure.psf, placed.at(position)?)?;
+            let at = pair.center(placed.exposure, placed.at(position)?)?;
             Some(placed.sky(at))
         });
     let offset = found.map(|found| separation(unit_vector(found), unit_vector(position)));
@@ -261,6 +257,8 @@ struct Pair {
     variance: Array2<f64>,
     /// The first pixel `[y, x]` of those on the detector.
     first: [isize; 2],
+    /// The larger scale of the two PSFs.
+    wide: f64,
     /// What the exposure's PSF is convolved with in the difference.
     spread: Array2<f64>,
     /// The flux scale of the exposure over that of the template.
@@ -285,15 +283,16 @@ impl Pair {
             let q = template.wcs.locate(direction)?;
             Some([0, 1].map(|i| q[i] + shift[i] - target[i]))
         });
+        let wide = exposure.psf.scale().max(template.psf.scale());
         let mut sources = exposure.fit.clone();
         for ((y, x), source) in sources.indexed_iter_mut() {
             let from = [y as f64 + first[0] - at[0], x as f64 + first[1] - at[1]];
-            *source &= from[0].hypot(from[1]) > SOURCE;
+            *source &= from[0].hypot(from[1]) > SOURCE * wide;
         }
         let science = Noise::new(exposure);
         let reference = Noise::new(template);
         let model = Model {
-            half_width: KERNEL,
+            half_width: exposure.camera.half_width,
             kernel: Basis::Polynomial {
                 degree: KERNEL_DEGREE,
             },
@@ -306,23 +305,25 @@ impl Pair {
             &science.view(exposure, sources.view()),
             &reference.view(template, template.fit.view()),
             Some(&to_template),
-            Interpolation::Bilinear,
+            exposure.camera.interpolation,
             None,
         )?;
 
-        const SIDE: usize = 2 * REACH as usize + 1;
-        let first = [0, 1].map(|i| at[i].round() as isize - REACH);
+        // The sky around the source, wherever it is within a few pixels.
+        let reach = (SKY.end * wide).ceil() as isize + 2;
+        let side = 2 * reach as usize + 1;
+        let first = [0, 1].map(|i| at[i].round() as isize - reach);
         // The part of the images around the source, which may lie near an edge.
         let from = [0, 1].map(|i| first[i] - exposure.origin[i] as isize);
         let range = |from: isize, n: usize| {
             let on = |p: isize| p.clamp(0, n as isize) as usize;
-            on(from)..on(from + SIDE as isize)
+            on(from)..on(from + side as isize)
         };
         let (rows, columns) = (range(from[0], shape.0), range(from[1], shape.1));
         let start = [rows.start, columns.start];
         let difference = matched.decorrelate_part(rows, columns)?;
         let around = |image: &Array2<f32>| {
-            Array2::from_shape_fn((SIDE, SIDE), |(y, x)| {
+            Array2::from_shape_fn((side, side), |(y, x)| {
                 let on = |p: usize, i: usize| {
                     usize::try_from(p as isize + from[i] - start[i] as isize).ok()
                 };
@@ -331,14 +332,16 @@ impl Pair {
                     .map_or(f64::NAN, |v| f64::from(*v))
             })
         };
-        let mut point = Array2::zeros((STAMP, STAMP));
-        point[[PSF_REACH, PSF_REACH]] = 1.0;
+        let middle = exposure.psf.reach().max(template.psf.reach());
+        let mut point = Array2::zeros((2 * middle + 1, 2 * middle + 1));
+        point[[middle, middle]] = 1.0;
         let middle = [shape.0, shape.1].map(|n| (n as f64 - 1.0) / 2.0);
         Ok(Pair {
             template: j,
             image: around(&difference.image),
             variance: around(&difference.variance),
             first,
+            wide,
             spread: difference.psf(point.view())?,
             scale: difference.solution.scale_at(middle),
         })
@@ -377,10 +380,10 @@ impl Pair {
             let place = self.place(p);
             let r = (place[0] - at[0]).hypot(place[1] - at[1]);
             if v.is_nan() {
-                if r <= CLEAN {
+                if r <= CLEAN * self.wide {
                     return None;
                 }
-            } else if SKY.contains(&r) {
+            } else if SKY.contains(&(r / self.wide)) {
                 around.push(*v);
             }
         }
@@ -392,19 +395,21 @@ impl Pair {
     fn model(&self, psf: &Psf, at: [f64; 2]) -> Vec<([usize; 2], f64)> {
         let nearest = at.map(f64::round);
         let stamp = psf.stamp([at[0] - nearest[0], at[1] - nearest[1]]);
-        let middle = PSF_REACH as isize;
+        let middle = (self.spread.nrows() / 2) as isize;
+        let reach = psf.reach() as isize;
         let value = |dy: isize, dx: isize| -> f64 {
             self.spread
                 .indexed_iter()
                 .filter_map(|((y, x), spread)| {
                     let from = [dy - (y as isize - middle), dx - (x as isize - middle)];
-                    let p = from.map(|d| (d + middle) as usize);
+                    let p = from.map(|d| (d + reach) as usize);
                     Some(spread * stamp.get(p)?)
                 })
                 .sum()
         };
-        (-FIT..=FIT)
-            .flat_map(|dy| (-FIT..=FIT).map(move |dx| [dy, dx]))
+        let fit = (FIT * self.wide).round() as isize;
+        (-fit..=fit)
+            .flat_map(|dy| (-fit..=fit).map(move |dx| [dy, dx]))
             .map(|[dy, dx]| {
                 let p = [nearest[0] as isize + dy, nearest[1] as isize + dx];
                 let p = [0, 1].map(|i| (p[i] - self.first[i]) as usize);
@@ -414,13 +419,14 @@ impl Pair {
     }
 
     /// Where the source nearest to a position on the detector is.
-    fn center(&self, psf: &Psf, near: [f64; 2]) -> Option<[f64; 2]> {
+    fn center(&self, exposure: &Exposure, near: [f64; 2]) -> Option<[f64; 2]> {
+        let (psf, farthest) = (&exposure.psf, exposure.camera.farthest);
         let sky = self.sky(near)?;
         let distance = |at: [f64; 2]| (at[0] - near[0]).hypot(at[1] - near[1]);
         let (peak, _) = self
             .image
             .indexed_iter()
-            .filter(|(p, v)| !v.is_nan() && distance(self.place(*p)) <= FARTHEST)
+            .filter(|(p, v)| !v.is_nan() && distance(self.place(*p)) <= farthest)
             .max_by(|a, b| a.1.total_cmp(b.1))?;
         let mut at = self.place(peak);
         const STEP: f64 = 0.05;
@@ -453,7 +459,7 @@ impl Pair {
             let [flux, y, x] = solve3(a, b)?;
             let step = [y, x].map(|s| (s / flux).clamp(-0.5, 0.5));
             at = [at[0] + step[0], at[1] + step[1]];
-            if flux <= 0.0 || distance(at) > FARTHEST {
+            if flux <= 0.0 || distance(at) > farthest {
                 return None;
             }
             if step[0].hypot(step[1]) < 1e-4 {

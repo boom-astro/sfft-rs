@@ -1,9 +1,16 @@
-//! Light curves from simulated images, whose fluxes are known.
+//! Light curves from simulated images of Roman, whose fluxes are known.
+
+mod common;
 
 use std::path::Path;
 
+use common::Random;
 use ndarray::Array2;
-use roman::{Exposure, File, Image, LeftOut, Wcs, light_curve, separation, unit_vector};
+use phot::roman::{File, Gwcs};
+use phot::{
+    Camera, Exposure, Image, LeftOut, Light, Noise, Wcs, light_curve, separation, unit_vector,
+};
+use sfft::Interpolation;
 
 const SIDE: usize = 640;
 /// Nanojanskys per DN/s, and the area of a nominal pixel.
@@ -13,21 +20,6 @@ const NOISE: f64 = 0.02;
 
 /// The share of a simulated star's light within 10 pixels.
 const WITHIN_10: f64 = 1.0 - 1.0 / 201.0;
-
-struct Random(u64);
-
-impl Random {
-    fn uniform(&mut self) -> f64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        (self.0 >> 11) as f64 / (1_u64 << 53) as f64
-    }
-
-    fn normal(&mut self) -> f64 {
-        (0..12).map(|_| self.uniform()).sum::<f64>() - 6.0
-    }
-}
 
 /// An undersampled star of unit flux, integrated over the pixel this far from it.
 fn star(y: f64, x: f64) -> f64 {
@@ -47,8 +39,8 @@ type Source = ([f64; 2], f64);
 fn wcs(origin: [usize; 2]) -> Wcs {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/wcs.asdf");
     let file = File::open(&path).unwrap();
-    let wcs = Wcs::from_node(file.tree().at("wcs").unwrap(), (4088, 4088));
-    wcs.unwrap().part(origin)
+    let wcs = Gwcs::from_node(file.tree().at("wcs").unwrap(), (4088, 4088));
+    Wcs::Roman(wcs.unwrap().part(origin))
 }
 
 /// Stars all over the images, away from their middle.
@@ -86,13 +78,26 @@ fn image(sources: &[Source], origin: [usize; 2], shift: [f64; 2], seed: u64) -> 
     }
     Image {
         data: data.mapv(|v| v as f32),
-        error: variance.mapv(|v| v.sqrt() as f32),
+        noise: Noise::Error(variance.mapv(|v| v.sqrt() as f32)),
         wcs,
+        camera: Camera {
+            width: Some(0.64),
+            nearest: None,
+            sky_cell: 64,
+            cutout: 1024,
+            half_width: 2,
+            interpolation: Interpolation::Bilinear,
+            farthest: 5.5,
+        },
         band: "F158".into(),
-        detector: 2,
         mjd: 61_375.0,
         njy: NJY,
-        nominal_area: AREA,
+        nominal_area: Some(AREA),
+        linear: 1000.0,
+        light: Light::Within {
+            radius: 10.0,
+            share: WITHIN_10,
+        },
     }
 }
 
@@ -125,11 +130,9 @@ fn a_transient_is_measured_where_it_is() {
     let expected = on_template.sky([place[0] + 0.4, place[1] + 0.3]);
     let off = separation(unit_vector(curve.position), unit_vector(expected));
     assert!(off < 0.008, "{off} arcseconds off");
-    // Fluxes assume that 90.18% of the light falls within 10 pixels, as Roman's does.
-    let light = WITHIN_10 / 0.9018;
     for (point, flux) in curve.points.iter().zip([900.0, 450.0, 0.0]) {
         let point = point.as_ref().unwrap();
-        let off = (point.flux - flux * light) / point.error;
+        let off = (point.flux - flux) / point.error;
         assert!(off.abs() < 3.0, "{point:?}, and {flux} was put in");
         assert!((5.0..40.0).contains(&point.error), "{point:?}");
         assert_eq!(point.templates, [1]);

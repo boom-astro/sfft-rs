@@ -1,13 +1,13 @@
 use ndarray::{Array2, ArrayView2, Zip};
 use rayon::prelude::*;
 
-/// Side, in pixels, of the cells the sky is measured in.
-const CELL: usize = 64;
 const CLIP: f64 = 3.0;
 const CLIPS: usize = 10;
 
 /// The brightness of the sky and its noise, measured in cells of the image.
 pub struct Sky {
+    /// Side of a cell, in pixels.
+    cell: usize,
     /// With two more cells on every side, which continue the slope at the edge.
     level: Array2<f64>,
     noise: Array2<f64>,
@@ -15,14 +15,14 @@ pub struct Sky {
 
 impl Sky {
     /// From the pixels of an image that are not NaN.
-    pub fn measure(image: ArrayView2<f32>) -> Sky {
+    pub fn measure(image: ArrayView2<f32>, side: usize) -> Sky {
         let (ny, nx) = image.dim();
-        let cells = (ny.div_ceil(CELL), nx.div_ceil(CELL));
+        let cells = (ny.div_ceil(side), nx.div_ceil(side));
         let measured: Vec<(f64, f64)> = (0..cells.0 * cells.1)
             .into_par_iter()
             .map(|i| {
-                let (y, x) = (i / cells.1 * CELL, i % cells.1 * CELL);
-                let cell = image.slice(ndarray::s![y..(y + CELL).min(ny), x..(x + CELL).min(nx)]);
+                let (y, x) = (i / cells.1 * side, i % cells.1 * side);
+                let cell = image.slice(ndarray::s![y..(y + side).min(ny), x..(x + side).min(nx)]);
                 let values: Vec<f64> = cell
                     .iter()
                     .filter(|v| !v.is_nan())
@@ -48,6 +48,7 @@ impl Sky {
             Array2::from_shape_vec(cells, measured.iter().map(f).collect()).unwrap()
         };
         Sky {
+            cell: side,
             level: extend(&smooth(grid(|m| m.0))),
             noise: smooth(grid(|m| m.1)),
         }
@@ -55,9 +56,9 @@ impl Sky {
 
     /// Subtracts the sky from the image it was measured in.
     pub fn subtract(&self, image: &mut Array2<f32>) {
-        let along: Vec<_> = (0..image.ncols()).map(cubic).collect();
+        let along: Vec<_> = (0..image.ncols()).map(|x| cubic(x, self.cell)).collect();
         Zip::indexed(image.rows_mut()).par_for_each(|y, mut row| {
-            let wy = cubic(y);
+            let wy = cubic(y, self.cell);
             let line: Vec<f64> = self
                 .level
                 .columns()
@@ -71,9 +72,18 @@ impl Sky {
         });
     }
 
+    /// The error of every pixel of an image without its sky: that of the sky, and of
+    /// the sources' light at this many electrons per unit.
+    pub fn error(&self, image: &Array2<f32>, gain: f64) -> Array2<f32> {
+        Zip::indexed(image).par_map_collect(|(y, x), &v| {
+            let sky = self.noise[[y / self.cell, x / self.cell]];
+            (sky * sky + f64::from(v).max(0.0) / gain).sqrt() as f32
+        })
+    }
+
     /// The typical noise of a sky pixel in a part of the image.
     pub fn noise(&self, origin: [usize; 2], shape: (usize, usize)) -> f64 {
-        let cells = |start: usize, n: usize| start / CELL..(start + n).div_ceil(CELL);
+        let cells = |start: usize, n: usize| start / self.cell..(start + n).div_ceil(self.cell);
         let part = self.noise.slice(ndarray::s![
             cells(origin[0], shape.0),
             cells(origin[1], shape.1)
@@ -179,8 +189,8 @@ fn extend(grid: &Array2<f64>) -> Array2<f64> {
 
 /// The four cells around a pixel, as numbered in the extended grid, and their
 /// weights in a cubic between their centres.
-fn cubic(pixel: usize) -> [(usize, f64); 4] {
-    let position = (pixel as f64 + 0.5) / CELL as f64 + 1.5;
+fn cubic(pixel: usize, cell: usize) -> [(usize, f64); 4] {
+    let position = (pixel as f64 + 0.5) / cell as f64 + 1.5;
     let first = position.floor();
     let t = position - first;
     let weights = [
@@ -208,7 +218,7 @@ mod tests {
         image
             .slice_mut(ndarray::s![64..128, 128..192])
             .fill(f32::NAN);
-        let sky = Sky::measure(image.view());
+        let sky = Sky::measure(image.view(), 64);
         let noise = sky.noise([0, 0], (300, 420));
         assert!((noise - 0.1 / 12_f64.sqrt()).abs() < 0.03, "noise {noise}");
         sky.subtract(&mut image);

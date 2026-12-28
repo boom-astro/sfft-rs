@@ -9,8 +9,6 @@ const SAME: f64 = 0.5;
 const STEADY: f64 = 0.15;
 /// This many stars measured in both images place them better than all sources.
 const PRECISE: usize = 5;
-/// Pixels from the edge of an image where it has no stars.
-const EDGE: f64 = 13.0;
 
 /// How the stars of one image compare with those of another.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -30,11 +28,13 @@ pub struct Tie {
 impl Tie {
     /// `None` when no star of the first image falls near a source of the second.
     pub fn between(first: &Exposure, second: &Exposure) -> Option<Tie> {
+        // An image has no stars this close to its edge.
+        let edge = second.psf.reach() as f64 + 1.0;
         let inside = |at: &[f64; 2]| {
-            at[0] > EDGE
-                && at[1] > EDGE
-                && at[0] < second.shape.0 as f64 - 1.0 - EDGE
-                && at[1] < second.shape.1 as f64 - 1.0 - EDGE
+            at[0] > edge
+                && at[1] > edge
+                && at[0] < second.shape.0 as f64 - 1.0 - edge
+                && at[1] < second.shape.1 as f64 - 1.0 - edge
         };
         let placed: Vec<([f64; 2], f64)> = first
             .stars

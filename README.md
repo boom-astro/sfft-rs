@@ -18,12 +18,13 @@ A reference image is convolved with a kernel that varies over the field, so that
 - The transients in a difference or a stack, each with a measure of how much of its light does not fit the PSF, which tells stars from cosmic rays, satellite trails and badly subtracted sources.
 - A look at each transient in the two images before the subtraction, which finds those made by cosmic rays and by holes. The convolutions give both the shape of a star.
 - A check of the difference, whole or part by part: the share of their light that bright sources leave in it.
+- Reading of FITS images, also those compressed in tiles with Rice, PLIO or gzip.
 
-The PSFs and the noise are taken to be the same over the whole image. Still to come: PSFs that vary over the image, and reading FITS files.
+The PSFs and the noise are taken to be the same over the whole image. Still to come: PSFs that vary over the image.
 
-## Roman images
+## Light curves from Roman, ZTF and DECam images
 
-[`roman`](roman) holds `roman-phot`, a program that measures light curves of transients in images of the Roman Space Telescope, with everything that takes around the subtraction: reading the files, sky coordinates, PSFs from the stars, and checks of the pointing and the zero points.
+[`phot`](phot) holds `forced-phot`, a program that measures light curves of transients in the public images of the Roman Space Telescope, the Zwicky Transient Facility and the Dark Energy Camera. It does everything that takes around the subtraction: reading the files, sky coordinates, PSFs from the stars, and checks of the pointing and the zero points.
 
 ## Use
 
@@ -101,7 +102,7 @@ difference = sfft_rs.subtract(science, reference, half_width=1, device="gpu")
 
 ### Containers
 
-`ghcr.io/boom-astro/sfft-rs` holds `roman-phot` and the Python package. `ghcr.io/boom-astro/sfft-rs-gpu` adds the CUDA library, and also runs on a machine without a GPU.
+`ghcr.io/boom-astro/sfft-rs` holds `forced-phot` and the Python package. `ghcr.io/boom-astro/sfft-rs-gpu` adds the CUDA library, and also runs on a machine without a GPU.
 
 ## Tests
 

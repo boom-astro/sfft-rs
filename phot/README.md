@@ -1,0 +1,62 @@
+# forced-phot
+
+Light curves of supernovae and other transients in public images. It reads calibrated images, subtracts earlier ones of the same place with [sfft-rs](..), and measures the flux at a position. It runs on CPUs and needs nothing but the images: no calibration files, models or Python.
+
+| Camera | Images | Beside them |
+|---|---|---|
+| Roman, Wide Field Instrument | calibrated (L2) images, `*_cal.asdf` | |
+| [ZTF](https://irsa.ipac.caltech.edu/ibe/docs/ztf) | exposures, `*_sciimg.fits`, and references, `*_refimg.fits` | the mask of each exposure, `*_mskimg.fits` |
+| [DECam](https://astroarchive.noirlab.edu) | InstCal images, `*_ooi_*.fits.fz` | the mask of each, `*_ood_*.fits.fz` |
+
+```
+$ forced-phot 264.251933 73.207569
+exposure r0108413002001002001_0007_wfi02_f158_cal.asdf
+{"image":"r0108413002001002001_0007_wfi02_f158_cal.asdf","stars":140}
+template r0108410002001001002_0003_wfi18_f158_cal.asdf
+{"image":"r0108410002001001002_0003_wfi18_f158_cal.asdf","stars":111}
+measure
+{"points":[…],"left_out":[],"position":[264.25192,73.20757],"offset":0.023}
+```
+
+Each command takes a line and is answered with a line of JSON, so that a program can fetch the images one by one and delete each once it is read. All images must be from the same camera and in the same filter, and the templates must be without the transient's light. Of a DECam file, the detector with the position is read. Fluxes are in nanojanskys, an AB zero point of 31.4.
+
+`roman-phot` is the same program under another name.
+
+## How a flux is measured
+
+1. **Sky.** Each image's sky is measured in cells over the whole detector and subtracted. For ZTF and DECam its scatter is the noise, with the noise of the sources' own light from the gain; Roman's files have the noise of each pixel.
+2. **PSF.** Bright, isolated stars of the detector give its PSF, as a smooth curve on a grid finer than the pixels. ZTF and DECam use the 100 stars nearest to the source, because stars change across their detectors. It takes 25 stars.
+3. **Same sky.** The same stars tell whether another image shows the same place, by how much their coordinates differ, and whether their zero points agree. A template that does not match is not used, and pointing errors are taken out.
+4. **Subtraction.** The part of the image around the source is aligned, matched and subtracted with a small kernel that varies over the field. It is fitted to sources without saturated stars, and not to the transient itself.
+5. **Flux.** The PSF is fitted at the position in the difference. If a source is detected there with a signal-to-noise ratio of 10 or more, all images are measured at its centre. Fluxes against several templates are averaged, and so are their errors, because they share the exposure's noise.
+
+An exposure is left out, with the reason, if it has a bad pixel within 3 pixels of the source (more where stars are wider than Roman's), if its zero point is off by more than 0.1 magnitudes, if no template matches it, or if it has too few stars.
+
+If no exposure is left, because the templates have a bad pixel there or do not match, other templates can be tried with another `measure`.
+
+## What the zero points mean
+
+A zero point holds for a certain part of a star's light, and the PSF is scaled to that part:
+
+- **Roman**: all of it. The share within 10 pixels is that of the [STPSF](https://stpsf.readthedocs.io) model in the image's filter.
+- **ZTF**: the flux of IPAC's PSF fits, which the header compares with the light within 7 pixels.
+- **DECam**: all of it. NOIRLab does not say so, so compare fluxes with a catalogue before you rely on them to better than a few percent.
+
+The fluxes have no colour corrections.
+
+## How well it works
+
+Real stars were dimmed and added to real images at empty places, and measured against another image:
+
+| | Measured over added flux |
+|---|---|
+| ZTF, three nights, 27 stars | 1.005, 1.002 and 0.993 |
+| DECam, one pair, 12 stars | 0.990 |
+
+A ZTF light curve of five nights takes 9 s on one core and 0.6 GB of memory.
+
+## Use
+
+The container image `ghcr.io/boom-astro/sfft-rs` holds the program.
+
+As a library, `Image`, `Exposure` and `light_curve` do the same, and `Wcs`, `Sky` and `Psf` are useful on their own. For another camera, fill in an `Image` from its files, with the `Camera` that says how to treat them.

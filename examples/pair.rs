@@ -12,7 +12,9 @@ use std::time::Instant;
 
 use ndarray::{Array0, Array1, Array2, Zip};
 use ndarray_npy::{NpzReader, NpzWriter};
-use sfft::{Basis, Changes, Exposure, Interpolation, Mapping, Model, Scaling, Wcs, subtract_pair};
+use sfft::{
+    Basis, Changes, Exposure, Header, Interpolation, Mapping, Model, Scaling, Wcs, subtract_pair,
+};
 
 struct Input {
     image: Array2<f64>,
@@ -41,7 +43,7 @@ impl Input {
             sources: file.by_name("sources")?,
             rms: rms.into_scalar(),
             psf: file.by_name("psf")?,
-            wcs: Wcs::from_header(&String::from_utf8(header.to_vec())?)?,
+            wcs: Wcs::from_header(&Header::new(&String::from_utf8(header.to_vec())?))?,
         })
     }
 

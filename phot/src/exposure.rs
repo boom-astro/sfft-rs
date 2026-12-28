@@ -2,10 +2,8 @@ use ndarray::{Array2, s};
 
 use crate::psf::Psf;
 use crate::sky::Sky;
-use crate::{Error, Image, Wcs, fit_pixels, stars};
+use crate::{Camera, Error, Image, Noise, Wcs, fit_pixels, stars};
 
-/// Pixels on a side of the part of an image that is subtracted.
-const CUTOUT: usize = 1024;
 /// Pixels between the positions where the pixel area is computed.
 const AREA_STEP: usize = 64;
 
@@ -13,8 +11,8 @@ const AREA_STEP: usize = 64;
 /// around it, in nanojanskys per pixel, and the stars of the whole detector.
 #[derive(Clone)]
 pub struct Exposure {
+    pub camera: Camera,
     pub band: String,
-    pub detector: usize,
     pub mjd: f64,
     /// Of the whole detector.
     pub wcs: Wcs,
@@ -53,17 +51,37 @@ impl Exposure {
             .filter(|at| (0..2).all(|i| at[i] >= 0.0 && at[i] < [shape.0, shape.1][i] as f64))
             .ok_or_else(|| Error::Input("the position is not on the image".into()))?;
         let Image {
-            mut data, error, ..
+            mut data,
+            noise,
+            camera,
+            ..
         } = image;
-        let sky = Sky::measure(data.view());
+        let sky = Sky::measure(data.view(), camera.sky_cell);
         sky.subtract(&mut data);
+        let error = match noise {
+            Noise::Error(error) => error,
+            Noise::Gain(gain) => sky.error(&data, gain),
+        };
 
         let whole = sky.noise([0, 0], shape);
-        let sources = stars::sources(data.view(), whole);
-        let candidates = stars::find(data.view(), whole, &sources);
-        let within = crate::light::within(&image.band)?;
-        let (psf, stars) = Psf::from_stars(data.view(), error.view(), &candidates, within)?;
-        let scale = |at| image.njy * image.wcs.pixel_area(at) / image.nominal_area;
+        let width = match camera.width {
+            Some(width) => width,
+            None => stars::width(data.view(), whole)
+                .ok_or_else(|| Error::Psf("no star shows its width".into()))?,
+        };
+        let sources = stars::sources(data.view(), whole, width);
+        let mut candidates = stars::find(data.view(), whole, &sources, width);
+        if let Some(n) = camera.nearest {
+            let distance = |star: &stars::Star| (star.at[0] - at[0]).hypot(star.at[1] - at[1]);
+            candidates.sort_by(|a, b| distance(a).total_cmp(&distance(b)));
+            candidates.truncate(n);
+        }
+        let (psf, stars) =
+            Psf::from_stars(data.view(), error.view(), &candidates, width, image.light)?;
+        let scale = |at| match image.nominal_area {
+            Some(nominal) => image.njy * image.wcs.pixel_area(at) / nominal,
+            None => image.njy,
+        };
         let stars = stars
             .into_iter()
             .map(|star| CatalogStar {
@@ -72,7 +90,7 @@ impl Exposure {
             })
             .collect();
 
-        let size = (CUTOUT.min(shape.0), CUTOUT.min(shape.1));
+        let size = (camera.cutout.min(shape.0), camera.cutout.min(shape.1));
         let first = |at: f64, size: usize, n: usize| {
             (at.round() as usize).saturating_sub(size / 2).min(n - size)
         };
@@ -81,7 +99,7 @@ impl Exposure {
         let noise = sky.noise(origin, size);
         let mut cut = data.slice(part).to_owned();
         let mut cut_error = error.slice(part).to_owned();
-        let fit = fit_pixels(cut.view(), noise);
+        let fit = fit_pixels(cut.view(), noise, image.linear, psf.scale());
         let scales = Scales::new(size, |[y, x]| {
             scale([y + origin[0] as f64, x + origin[1] as f64])
         });
@@ -91,8 +109,8 @@ impl Exposure {
             cut_error[p] *= scale;
         }
         Ok(Exposure {
+            camera,
             band: image.band,
-            detector: image.detector,
             mjd: image.mjd,
             noise: noise * scale(at),
             wcs: image.wcs,

@@ -1,7 +1,8 @@
-//! The sky coordinates of an image, stored as a chain of transforms (gWCS).
+//! Sky coordinates stored as a chain of transforms (gWCS).
 
+use super::asdf::Node;
 use crate::Error;
-use crate::asdf::Node;
+use crate::coordinates::{dot, minus, unit_vector};
 
 /// Steps of the inverse before it is given up.
 const MAX_STEPS: usize = 20;
@@ -10,7 +11,7 @@ const CONVERGED: f64 = 1e-7;
 
 /// The sky coordinates of an image or of a part of it.
 #[derive(Debug, Clone)]
-pub struct Wcs {
+pub struct Gwcs {
     steps: Vec<Transform>,
     /// The position `[y, x]` of the part's first pixel on the detector.
     origin: [f64; 2],
@@ -18,15 +19,15 @@ pub struct Wcs {
     center: [f64; 2],
 }
 
-impl Wcs {
+impl Gwcs {
     /// From the `wcs` of an image of the given shape.
-    pub fn from_node(node: &Node, shape: (usize, usize)) -> Result<Wcs, Error> {
+    pub fn from_node(node: &Node, shape: (usize, usize)) -> Result<Gwcs, Error> {
         let steps = node.at("steps")?.list();
         let transforms = steps
             .iter()
             .filter_map(|step| step.get("transform"))
             .filter(|t| !t.kind().is_empty());
-        let wcs = Wcs {
+        let wcs = Gwcs {
             steps: transforms
                 .map(Transform::from_node)
                 .collect::<Result<_, _>>()?,
@@ -51,8 +52,8 @@ impl Wcs {
     }
 
     /// The coordinates of a part of the image whose first pixel is `[y, x]`.
-    pub fn part(&self, origin: [usize; 2]) -> Wcs {
-        Wcs {
+    pub fn part(&self, origin: [usize; 2]) -> Gwcs {
+        Gwcs {
             origin: std::array::from_fn(|i| self.origin[i] + origin[i] as f64),
             ..self.clone()
         }
@@ -65,24 +66,14 @@ impl Wcs {
         [end[0].rem_euclid(360.0), end[1]]
     }
 
-    /// The unit vector toward a position `[y, x]`.
-    pub fn direction(&self, position: [f64; 2]) -> [f64; 3] {
-        unit_vector(self.sky(position))
-    }
-
-    /// The position `[y, x]` of a right ascension and declination in degrees;
-    /// `None` where the coordinates do not reach.
-    pub fn pixel(&self, sky: [f64; 2]) -> Option<[f64; 2]> {
-        self.locate(unit_vector(sky))
-    }
-
     /// The position a unit vector points to.
     pub fn locate(&self, target: [f64; 3]) -> Option<[f64; 2]> {
         let mut at: [f64; 2] = std::array::from_fn(|i| self.center[i] - self.origin[i]);
+        let direction = |at| unit_vector(self.sky(at));
         for _ in 0..MAX_STEPS {
-            let here = self.direction(at);
-            let along_y = minus(self.direction([at[0] + 1.0, at[1]]), here);
-            let along_x = minus(self.direction([at[0], at[1] + 1.0]), here);
+            let here = direction(at);
+            let along_y = minus(direction([at[0] + 1.0, at[1]]), here);
+            let along_x = minus(direction([at[0], at[1] + 1.0]), here);
             let miss = minus(target, here);
             let (yy, xy, xx) = (
                 dot(along_y, along_y),
@@ -107,41 +98,6 @@ impl Wcs {
         }
         None
     }
-
-    /// The solid angle, in steradians, of the pixel at a position.
-    pub fn pixel_area(&self, [y, x]: [f64; 2]) -> f64 {
-        let along_y = minus(self.direction([y + 0.5, x]), self.direction([y - 0.5, x]));
-        let along_x = minus(self.direction([y, x + 0.5]), self.direction([y, x - 0.5]));
-        let [a, b, c] = cross(along_y, along_x);
-        (a * a + b * b + c * c).sqrt()
-    }
-}
-
-/// The angle in arcseconds between two unit vectors.
-pub fn separation(a: [f64; 3], b: [f64; 3]) -> f64 {
-    let chord = minus(a, b);
-    (2.0 * (dot(chord, chord).sqrt() / 2.0).asin()).to_degrees() * 3600.0
-}
-
-pub fn unit_vector([ra, dec]: [f64; 2]) -> [f64; 3] {
-    let ((sr, cr), (sd, cd)) = (ra.to_radians().sin_cos(), dec.to_radians().sin_cos());
-    [cd * cr, cd * sr, sd]
-}
-
-fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-fn minus(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    std::array::from_fn(|i| a[i] - b[i])
-}
-
-fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
 }
 
 /// The transforms that Roman's coordinates are made of; angles are in degrees.

@@ -3,7 +3,9 @@
 
 use ndarray::{Array1, Array2, ArrayView2, s};
 use ndarray_npy::NpzReader;
-use sfft::{Decorrelation, Interpolation, Mapping, NoisePart, Wcs, compose, convolve, psf_flux};
+use sfft::{
+    Decorrelation, Header, Interpolation, Mapping, NoisePart, Wcs, compose, convolve, psf_flux,
+};
 
 struct Data(std::cell::RefCell<NpzReader<std::fs::File>>);
 
@@ -24,7 +26,7 @@ impl Data {
     }
 
     fn wcs(&self, name: &str) -> Wcs {
-        Wcs::from_header(&self.header(name)).unwrap()
+        Wcs::from_header(&Header::new(&self.header(name))).unwrap()
     }
 
     /// From the target's pixels to the template's.
@@ -72,7 +74,7 @@ fn headers_that_cannot_be_read_are_refused() {
         ("CRVAL1", "XXVAL1", "CRVAL1"),
         ("RA---", "GLON-", "CTYPE1"),
     ] {
-        let error = Wcs::from_header(&header.replace(from, to)).unwrap_err();
+        let error = Wcs::from_header(&Header::new(&header.replace(from, to))).unwrap_err();
         assert!(error.to_string().contains(why), "{error}");
     }
 }

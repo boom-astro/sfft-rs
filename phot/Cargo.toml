@@ -1,15 +1,15 @@
 [package]
-name = "roman-phot"
+name = "forced-phot"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
-description = "Forced photometry on Roman WFI images by image subtraction"
+description = "Forced photometry by image subtraction, on images of Roman, ZTF and DECam"
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/boom-astro/sfft-rs"
 
 [lib]
-name = "roman"
+name = "phot"
 
 [dependencies]
 half = "2.7.1"

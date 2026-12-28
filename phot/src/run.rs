@@ -1,21 +1,26 @@
-//! Measures the light curve of a source in Roman images:
+//! The program: it measures the light curve of a source in images of one filter:
 //!
-//!     roman-phot RIGHT_ASCENSION DECLINATION
+//! ```text
+//! forced-phot RIGHT_ASCENSION DECLINATION
+//! ```
 //!
 //! It takes one command per line and answers each with a line of JSON. An image
 //! is not needed any more once its command is answered.
 //!
-//!     exposure FILE   an image to measure the source in
-//!     template FILE   an image from before the source, in the same filter
-//!     measure         the light curve, against the templates since the last one
+//! ```text
+//! exposure FILE   an image to measure the source in
+//! template FILE   an image without the source's light, in the same filter
+//! measure         the light curve, against the templates since the last one
+//! ```
 //!
 //! If it measures no points, another `measure` can follow with other templates.
 
 use std::io::{BufRead, Write};
 use std::path::Path;
 
-use roman::{Error, Exposure, Image, light_curve};
 use serde::Serialize;
+
+use crate::{Error, Exposure, Image, light_curve};
 
 #[derive(Serialize)]
 struct Read<'a> {
@@ -69,11 +74,14 @@ impl Images {
     }
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+/// Runs the program with its arguments, on the standard input and output.
+pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = std::env::args();
+    let program = args.next().unwrap_or_default();
+    let args: Vec<String> = args.collect();
     let position: Vec<f64> = args.iter().filter_map(|a| a.parse().ok()).collect();
     let (&[ra, dec], 2) = (position.as_slice(), args.len()) else {
-        return Err("usage: roman-phot RIGHT_ASCENSION DECLINATION".into());
+        return Err(format!("usage: {program} RIGHT_ASCENSION DECLINATION").into());
     };
     let mut out = std::io::stdout().lock();
     let mut exposures = Images::default();
@@ -118,7 +126,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn open(path: &Path, position: [f64; 2], band: Option<&str>) -> Result<Exposure, Error> {
-    let image = Image::open(path)?;
+    let image = Image::open(path, position)?;
     match band {
         Some(band) if band != image.band => Err(Error::Input(format!(
             "it is in {}, and the others in {band}",

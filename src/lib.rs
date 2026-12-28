@@ -41,6 +41,7 @@ pub mod cuda;
 mod decorrelate;
 mod error;
 mod fit;
+mod fits;
 mod fourier;
 mod model;
 mod pair;
@@ -57,6 +58,7 @@ pub use check::{Doubts, check_transients, find_cosmic_rays};
 pub use decorrelate::{Decorrelation, NoisePart, compose, convolve, psf_flux};
 pub use error::Error;
 pub use fit::{Noise, Solution};
+pub use fits::{Fits, Header};
 pub use model::{Model, Regularization, Scaling};
 pub use pair::{
     Changes, Exposure, MatchedPair, PairDifference, match_pair, residual, residuals, subtract_pair,
