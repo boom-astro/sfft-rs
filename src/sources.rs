@@ -3,7 +3,7 @@ use std::f64::consts::PI;
 use ndarray::{Array2, ArrayView2, Axis, Zip};
 use rayon::prelude::*;
 
-use crate::system::add_convolved;
+use crate::system::{add_convolved, add_rows};
 use crate::{Error, Pixel};
 
 /// Touching sources are apart when the light between them drops by this share.
@@ -110,13 +110,11 @@ pub(crate) fn smoothed(
     Zip::indexed(out.axis_iter_mut(Axis(0))).par_for_each(|y, mut out| {
         // The sum along y, with room for the taper on both sides.
         let mut line = vec![0.0; nx + 2 * half];
-        for (i, t) in taper.iter().enumerate() {
-            let from = (y + i).checked_sub(half).filter(|from| *from < ny);
-            if let Some(from) = from {
-                let row = &values[from * nx..(from + 1) * nx];
-                add_convolved(&mut line[half..half + nx], row, &[*t]);
-            }
-        }
+        let rows = taper.iter().enumerate().filter_map(|(i, t)| {
+            let from = (y + i).checked_sub(half).filter(|from| *from < ny)?;
+            Some((&values[from * nx..(from + 1) * nx], *t))
+        });
+        add_rows(&mut line[half..half + nx], &rows.collect::<Vec<_>>());
         let mut sum = vec![0.0; nx];
         add_convolved(&mut sum, &line, taper);
         out.iter_mut().zip(sum).for_each(|(out, v)| *out = v as f32);

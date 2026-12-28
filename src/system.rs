@@ -3,13 +3,14 @@
 //! function, shifted by a kernel pixel.
 
 use faer::linalg::matmul::triangular;
-use ndarray::{Array2, ArrayView2, Zip, s};
+use ndarray::{Array2, ArrayView1, ArrayView2, Zip, s};
 use rayon::prelude::*;
 use rustfft::num_complex::Complex64;
 
 use crate::basis::Term;
 use crate::fourier::{Fft2, Spectrum};
 use crate::model::{Unknown, Unknowns};
+use crate::wide::with_avx2;
 use crate::{Error, Model, Pixel};
 
 pub(crate) struct System {
@@ -196,18 +197,38 @@ impl System {
         let (pixels, exact) = self.sample(reference, weights, wanted);
         let mut sums = vec![0.0; columns * columns];
         let mut values = vec![0.0; CHUNK.min(pixels.len()) * columns];
+        let mut centers = vec![0.0; CHUNK.min(pixels.len()) * self.planes.len()];
         for pixels in pixels.chunks(CHUNK) {
             let values = &mut values[..pixels.len() * columns];
             let roots: Vec<f64> = pixels.iter().map(|(_, weight)| weight.sqrt()).collect();
+            let runs = runs(pixels);
+            let centers = &mut centers[..pixels.len() * self.planes.len()];
+            for (plane, center) in self.planes.iter().zip(centers.chunks_mut(pixels.len())) {
+                products(reference, plane, &runs, [0, 0], center);
+            }
+            let center = |plane: usize| &centers[plane * pixels.len()..][..pixels.len()];
             values
                 .par_chunks_mut(pixels.len())
                 .enumerate()
                 .for_each(|(i, column)| {
-                    if i < n {
-                        self.column(reference, pixels, self.unknowns.get(i), column);
-                    } else {
-                        let positions = column.iter_mut().zip(pixels);
-                        positions.for_each(|(out, (p, _))| *out = science[*p].value());
+                    let positions = column.iter_mut().zip(pixels);
+                    match (i < n).then(|| self.unknowns.get(i)) {
+                        Some(Unknown::Pixel { term, pixel }) => {
+                            let m = self.half_width() as isize;
+                            let side = self.unknowns.side;
+                            let shift = [pixel / side, pixel % side].map(|p| m - p as isize);
+                            products(reference, &self.planes[term], &runs, shift, column);
+                            let pairs = column.iter_mut().zip(center(term));
+                            pairs.for_each(|(out, center)| *out -= center);
+                        }
+                        Some(Unknown::Scale { term }) => {
+                            column.copy_from_slice(center(self.scaling[term]));
+                        }
+                        Some(Unknown::Background { term }) => {
+                            let term = &self.background[term];
+                            positions.for_each(|(out, ([y, x], _))| *out = term.y[*y] * term.x[*x]);
+                        }
+                        None => positions.for_each(|(out, (p, _))| *out = science[*p].value()),
                     }
                     column.iter_mut().zip(&roots).for_each(|(v, r)| *v *= r);
                 });
@@ -225,39 +246,6 @@ impl System {
             );
         }
         WeightedNormal::new(&sums, n, exact)
-    }
-
-    /// The values of one of the system's images at some pixels.
-    fn column<P: Pixel>(
-        &self,
-        reference: ArrayView2<P>,
-        pixels: &[([usize; 2], f64)],
-        unknown: Unknown,
-        out: &mut [f64],
-    ) {
-        let product = |plane: &Term, [y, x]: [usize; 2]| {
-            let value = reference.get([y, x]);
-            value.map_or(0.0, |v| v.value() * plane.y[y] * plane.x[x])
-        };
-        let positions = out.iter_mut().zip(pixels.iter().map(|(p, _)| *p));
-        match unknown {
-            Unknown::Pixel { term, pixel } => {
-                let (plane, m) = (&self.planes[term], self.half_width());
-                let (up, left) = (pixel / self.unknowns.side, pixel % self.unknowns.side);
-                for (out, [y, x]) in positions {
-                    let from = [(y + m).wrapping_sub(up), (x + m).wrapping_sub(left)];
-                    *out = product(plane, from) - product(plane, [y, x]);
-                }
-            }
-            Unknown::Scale { term } => {
-                let plane = &self.planes[self.scaling[term]];
-                positions.for_each(|(out, p)| *out = product(plane, p));
-            }
-            Unknown::Background { term } => {
-                let term = &self.background[term];
-                positions.for_each(|(out, [y, x])| *out = term.y[y] * term.x[x]);
-            }
-        }
     }
 
     /// About `wanted` of the pixels of nonzero weight, with their weights
@@ -397,9 +385,7 @@ impl System {
                                     *tap += k * plane.y[from];
                                 }
                             }
-                            for ((v, r), f) in line[m..].iter_mut().zip(row).zip(*factor) {
-                                *v = r.value() * f;
-                            }
+                            multiply_row(row, factor, &mut line[m..m + nx]);
                             // Beyond its edges the grid wraps around.
                             for i in 0..m {
                                 let at = |x: usize| {
@@ -495,18 +481,80 @@ impl System {
     }
 }
 
+/// Pixels that follow each other along a row: the first one, and how many.
+type Run = ([usize; 2], usize);
+
+fn runs(pixels: &[([usize; 2], f64)]) -> Vec<Run> {
+    let mut runs: Vec<Run> = Vec::new();
+    for &([y, x], _) in pixels {
+        match runs.last_mut() {
+            Some(([row, first], n)) if *row == y && *first + *n == x => *n += 1,
+            _ => runs.push(([y, x], 1)),
+        }
+    }
+    runs
+}
+
+with_avx2! {
+/// The products of the reference and a plane at pixels a `shift` away from those
+/// of the runs; zero outside the image.
+fn products[P: Pixel](
+    reference: ArrayView2<P>,
+    plane: &Term,
+    runs: &[Run],
+    shift: [isize; 2],
+    out: &mut [f64],
+) {
+    let (ny, nx) = reference.dim();
+    let pixels = reference.as_slice();
+    let mut rest = out;
+    for &([y, x], n) in runs {
+        let (out, after) = rest.split_at_mut(n);
+        rest = after;
+        let y = y.wrapping_add_signed(shift[0]);
+        let first = x.wrapping_add_signed(shift[1]);
+        if let Some(pixels) = pixels
+            && y < ny
+            && first < nx
+            && first + n <= nx
+        {
+            let row = &pixels[y * nx + first..][..n];
+            let factor = plane.y[y];
+            for ((out, v), x) in out.iter_mut().zip(row).zip(&plane.x[first..first + n]) {
+                *out = v.value() * factor * x;
+            }
+        } else {
+            for (i, out) in out.iter_mut().enumerate() {
+                let x = (x + i).wrapping_add_signed(shift[1]);
+                let value = reference.get([y, x]);
+                *out = value.map_or(0.0, |v| v.value() * plane.y[y] * plane.x[x]);
+            }
+        }
+    }
+}
+
+fn multiply_row[P: Pixel](row: ArrayView1<P>, factor: &[f64], out: &mut [f64]) {
+    Zip::from(out).and(row).and(factor).for_each(|out, v, f| *out = v.value() * f);
+}
+
 /// Adds `sum_b taps[b] * line[x + taps.len() - 1 - b]` to each `out[x]`.
 pub(crate) fn add_convolved(out: &mut [f64], line: &[f64], taps: &[f64]) {
-    #[cfg(target_arch = "x86_64")]
-    if is_x86_feature_detected!("avx2") {
-        #[target_feature(enable = "avx2")]
-        fn wide(out: &mut [f64], line: &[f64], taps: &[f64]) {
-            add_in_groups(out, line, taps);
-        }
-        // SAFETY: the processor has these instructions.
-        return unsafe { wide(out, line, taps) };
-    }
     add_in_groups(out, line, taps);
+}
+
+/// Adds the rows, each times its factor.
+pub(crate) fn add_rows(out: &mut [f64], rows: &[(&[f64], f64)]) {
+    let (fours, rest) = rows.as_chunks::<4>();
+    for [(a, ka), (b, kb), (c, kc), (d, kd)] in fours {
+        let rows = a.iter().zip(*b).zip(c.iter().zip(*d));
+        for (out, ((a, b), (c, d))) in out.iter_mut().zip(rows) {
+            *out += ka * a + kb * b + kc * c + kd * d;
+        }
+    }
+    for (row, factor) in rest {
+        out.iter_mut().zip(*row).for_each(|(out, v)| *out += factor * v);
+    }
+}
 }
 
 /// Several taps at a time, to load and store `out` less often.
