@@ -46,7 +46,7 @@ impl Decorrelation {
         let blocks = if reach <= MAX_REACH {
             Blocks::new(image, reach)
         } else {
-            Blocks::whole(image, reach)
+            Blocks::whole(image, room(reach))
         };
         Self::on_blocks(shape, blocks, parts, kernels)
     }
@@ -56,6 +56,19 @@ impl Decorrelation {
     pub(crate) fn margin(parts: &[NoisePart]) -> Result<Option<usize>, Error> {
         let reach = filter_reach(parts, &kernels(parts)?)?;
         Ok((reach <= MAX_REACH).then_some(reach + FILL_DEPTH))
+    }
+
+    /// The least that [`padding`](Self::padding) gives.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn least_padding() -> usize {
+        MAX_REACH
+    }
+
+    /// The pixels to add to an image for the filter to be applied to all of it
+    /// at once.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn padding(parts: &[NoisePart]) -> Result<usize, Error> {
+        Ok(room(filter_reach(parts, &kernels(parts)?)?))
     }
 
     /// [`new`](Self::new) for images that wrap around at their edges, as in SFFT.
@@ -192,6 +205,15 @@ fn kernels(parts: &[NoisePart]) -> Result<Vec<Array2<f64>>, Error> {
         .iter()
         .map(|p| p.kernel.map_or_else(|| delta.clone(), |k| k.to_owned()))
         .collect())
+}
+
+/// A few sizes for all reaches, so that a grid serves many images.
+fn room(reach: usize) -> usize {
+    if reach <= MAX_REACH {
+        MAX_REACH
+    } else {
+        reach.next_multiple_of(PROBE / 2)
+    }
 }
 
 /// How far the filter that decorrelates the noise of `parts` reaches.
@@ -335,7 +357,7 @@ pub fn psf_flux<P: Pixel>(
     Ok((flux, error))
 }
 
-fn check_shape(
+pub(crate) fn check_shape(
     what: &'static str,
     found: (usize, usize),
     expected: (usize, usize),
@@ -351,7 +373,7 @@ fn check_shape(
     }
 }
 
-fn check_kernel(kernel: ArrayView2<f64>, grid: [usize; 2]) -> Result<(), Error> {
+pub(crate) fn check_kernel(kernel: ArrayView2<f64>, grid: [usize; 2]) -> Result<(), Error> {
     let (ny, nx) = kernel.dim();
     if ny.is_multiple_of(2) || nx.is_multiple_of(2) || ny > grid[0] || nx > grid[1] {
         return Err(Error::Model(format!(

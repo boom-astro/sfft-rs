@@ -5,6 +5,8 @@ use rayon::prelude::*;
 
 use crate::fourier::fast_size;
 use crate::model::{Penalty, Unknown};
+#[cfg(feature = "cuda")]
+use crate::system::WeightedNormal;
 use crate::system::{Factor, System, conjugate_gradients, multiply, symmetric_product};
 use crate::{Error, Model, Pixel};
 
@@ -24,7 +26,7 @@ pub struct Solution {
     model: Model,
     shape: [usize; 2],
     grid: [usize; 2],
-    unknowns: Vec<f64>,
+    pub(crate) unknowns: Vec<f64>,
     scale_covariance: Option<Array2<f64>>,
     iterations: usize,
 }
@@ -118,6 +120,27 @@ impl Model {
             })
             .transpose()?;
         self.solution(shape, grid, unknowns, scale_covariance, iterations)
+    }
+
+    /// The solution from the sums over all `total` pixels of the fit; `None` when
+    /// they are so close to singular that their rounding errors matter.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn fit_sums(
+        &self,
+        system: &System,
+        shape: [usize; 2],
+        sums: WeightedNormal,
+        total: f64,
+    ) -> Result<Option<Solution>, Error> {
+        let matrix = normalized(sums.matrix, total, self.penalty(shape).as_ref(), system);
+        let near = Factor::new(matrix.clone(), system.unknowns.len())?;
+        if !near.steady {
+            return Ok(None);
+        }
+        let b: Vec<f64> = sums.right.iter().map(|v| v / total).collect();
+        let (x, iterations) = conjugate_gradients(|x| symmetric_product(&matrix, x), &near, &b)?;
+        let grid = shape.map(|n| fast_size(n + 2 * self.half_width));
+        self.solution(shape, grid, x, None, iterations).map(Some)
     }
 
     /// Fits the model over every pixel of images that wrap around at their

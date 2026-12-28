@@ -1,5 +1,7 @@
 [workspace]
 members = ["roman"]
+# Built by maturin.
+exclude = ["python"]
 
 [package]
 name = "sfft-rs"
@@ -16,8 +18,13 @@ categories = ["science", "mathematics"]
 [lib]
 name = "sfft"
 
+[features]
+# Subtraction on NVIDIA GPUs, with the library that `cuda/Makefile` builds.
+cuda = ["dep:libloading"]
+
 [dependencies]
 faer = "0.24.4"
+libloading = { version = "0.8", optional = true }
 ndarray = { version = "0.17.2", features = ["rayon"] }
 rayon = "1.12.0"
 realfft = "3.5.1"

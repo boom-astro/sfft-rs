@@ -54,9 +54,25 @@ The two convolutions already match the PSFs, so a `half_width` of 1 or 2 is enou
 
 `examples/subtract.rs` and `examples/pair.rs` do the same for images in `.npy` and `.npz` files.
 
+### On a GPU
+
+`cuda::Gpu::subtract_pair` does the same on an NVIDIA GPU, with the feature `cuda`. The CUDA code is in [`cuda`](cuda), a library that is looked for when the program runs, so that one build serves machines with and without a GPU. `make -C cuda` builds it with the CUDA toolkit; give its path in `SFFT_CUDA_LIBRARY`. To use it, a machine needs only the NVIDIA driver.
+
+A pair of 4094 × 2046 pixels (one CCD of DECam) takes 0.15 s on an RTX A5000 and 2.5 s on one CPU core beside it. Several threads can share a GPU, each with its own `Gpu`: with four, an H100 takes 0.06 s a pair.
+
+### From Python
+
+[`python`](python) holds the package `sfft_rs`, which runs on a GPU if there is one and on the CPU otherwise:
+
+```python
+difference = sfft_rs.subtract(science, reference, half_width=1, device="gpu")
+```
+
 ## Tests
 
 `cargo test` compares every step with the answers of SFFT's own Python code, and the sky coordinates with astropy's, stored in `tests/data`. It also runs the whole chain on simulated images and checks a transient's flux and the noise against the truth.
+
+`cargo test --features cuda` also compares the GPU's differences with the CPU's, on a machine that has one.
 
 ## Citation and license
 

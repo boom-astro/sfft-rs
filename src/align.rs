@@ -48,9 +48,9 @@ impl Interpolation {
 /// Where the pixels of one image fall on another.
 #[derive(Debug, Clone)]
 pub struct Mapping {
-    shape: (usize, usize),
+    pub(crate) shape: (usize, usize),
     /// Positions of every `STEP`th pixel, from one step before the first.
-    lattice: Array2<[f64; 2]>,
+    pub(crate) lattice: Array2<[f64; 2]>,
 }
 
 impl Mapping {

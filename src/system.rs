@@ -18,10 +18,10 @@ pub(crate) struct System {
     fft: Fft2,
     /// The distinct smooth functions that multiply the reference; the kernel's
     /// come first.
-    planes: Vec<Term>,
+    pub planes: Vec<Term>,
     /// The plane of each flux-scale term.
-    scaling: Vec<usize>,
-    background: Vec<Term>,
+    pub scaling: Vec<usize>,
+    pub background: Vec<Term>,
 }
 
 impl System {
@@ -217,12 +217,7 @@ impl System {
                 faer::get_global_parallelism(),
             );
         }
-        let columns = || sums.chunks_exact(columns).take(n);
-        WeightedNormal {
-            matrix: columns().flat_map(|c| &c[..n]).copied().collect(),
-            right: columns().map(|c| c[n]).collect(),
-            exact,
-        }
+        WeightedNormal::new(&sums, n, exact)
     }
 
     /// The value of each of the system's images at one pixel.
@@ -314,7 +309,7 @@ impl System {
     }
 
     /// The kernel that multiplies each plane, for a vector of unknowns.
-    fn kernels(&self, x: &[f64]) -> Vec<Array2<f64>> {
+    pub fn kernels(&self, x: &[f64]) -> Vec<Array2<f64>> {
         let side = self.unknowns.side;
         let center = self.unknowns.center();
         let mut kernels = vec![Array2::<f64>::zeros((side, side)); self.planes.len()];
@@ -531,6 +526,19 @@ pub(crate) struct WeightedNormal {
     pub right: Vec<f64>,
     /// False when they are estimates from a sample of the pixels.
     pub exact: bool,
+}
+
+impl WeightedNormal {
+    /// `sums` holds the lower triangle, column by column, of the products of
+    /// the `n` images of the system and the science image, which comes last.
+    pub fn new(sums: &[f64], n: usize, exact: bool) -> Self {
+        let columns = || sums.chunks_exact(n + 1).take(n);
+        WeightedNormal {
+            matrix: columns().flat_map(|c| &c[..n]).copied().collect(),
+            right: columns().map(|c| c[n]).collect(),
+            exact,
+        }
+    }
 }
 
 /// The factors of a symmetric positive matrix, scaled to a unit diagonal.

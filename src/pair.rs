@@ -10,7 +10,7 @@ use crate::{Error, Model, Pixel, Solution};
 
 /// The least part of a pixel that a reference source must cover for the fit to
 /// use it.
-const SOURCE_SHARE: f64 = 0.1;
+pub(crate) const SOURCE_SHARE: f64 = 0.1;
 
 /// One image of a pair, on its own pixels.
 #[derive(Debug, Clone, Copy)]
@@ -41,8 +41,8 @@ pub struct PairDifference<P = f64> {
     pub solution: Solution,
     /// The number of pixels that entered the fit.
     pub fitted: usize,
-    reference_psf: Array2<f64>,
-    decorrelation: Decorrelation,
+    pub(crate) reference_psf: Array2<f64>,
+    pub(crate) decorrelation: Decorrelation,
 }
 
 impl<P> PairDifference<P> {
@@ -100,13 +100,7 @@ pub fn match_pair<'a, P: Pixel>(
             reference.sources.to_owned(),
         ),
     };
-    let psf = match to_reference {
-        Some(map) => map.resample_psf(reference.psf, center, interpolation),
-        None => reference.psf.to_owned(),
-    };
-    let unit = |psf: ArrayView2<f64>| psf.as_standard_layout().into_owned() / psf.sum();
-    let (science_psf, reference_psf) = (unit(science.psf), unit(psf.view()));
-
+    let [science_psf, reference_psf] = psfs(science, reference, to_reference, interpolation);
     let half = |psf: &Array2<f64>| psf.nrows().max(psf.ncols()) / 2;
     let mut filled_science = science.image.to_owned();
     let missing_science = fill_in_place(&mut filled_science, half(&reference_psf));
@@ -180,6 +174,22 @@ pub fn match_pair<'a, P: Pixel>(
             (reference.sky_sigma, reference_kernel),
         ],
     })
+}
+
+/// Both PSFs at the centre of the science image, on its pixels and of unit sum.
+pub(crate) fn psfs<P>(
+    science: &Exposure<P>,
+    reference: &Exposure<P>,
+    to_reference: Option<&Mapping>,
+    interpolation: Interpolation,
+) -> [Array2<f64>; 2] {
+    let (ny, nx) = science.image.dim();
+    let center = [ny, nx].map(|n| (n as f64 - 1.0) / 2.0);
+    let psf = match to_reference {
+        Some(map) => map.resample_psf(reference.psf, center, interpolation),
+        None => reference.psf.to_owned(),
+    };
+    [science.psf, psf.view()].map(|psf| psf.as_standard_layout().into_owned() / psf.sum())
 }
 
 /// A pair whose reference is subtracted, before the decorrelation.

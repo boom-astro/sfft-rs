@@ -20,4 +20,7 @@ pub enum Error {
         "the weighted fit did not converge in {iterations} iterations (residual {residual:.1e})"
     )]
     NotConverged { iterations: usize, residual: f64 },
+    #[cfg(feature = "cuda")]
+    #[error("the GPU: {0}")]
+    Gpu(String),
 }

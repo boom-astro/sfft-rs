@@ -20,4 +20,25 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --all-targets --features cuda -- -D warnings
       - run: cargo test --workspace --release
+
+  # The GPU itself is not tested: GitHub's machines have none.
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: python
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: cargo fmt --check && cargo clippy -- -D warnings
+        working-directory: python
+      - run: pip install ./python pytest ruff
+      - run: ruff check --line-length 100 python && ruff format --line-length 100 --check python
+      - run: pytest python/tests

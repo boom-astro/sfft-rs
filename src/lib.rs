@@ -35,6 +35,8 @@
 mod align;
 mod basis;
 mod blocks;
+#[cfg(feature = "cuda")]
+pub mod cuda;
 mod decorrelate;
 mod error;
 mod fit;
