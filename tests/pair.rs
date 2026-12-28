@@ -2,7 +2,7 @@
 
 use ndarray::{Array2, s};
 use sfft::{
-    Basis, Exposure, Interpolation, Mapping, Model, Scaling, match_pair, near, psf_flux,
+    Basis, Changes, Exposure, Interpolation, Mapping, Model, Scaling, match_pair, near, psf_flux,
     subtract_pair,
 };
 
@@ -129,6 +129,7 @@ fn a_transient_keeps_its_flux_and_the_noise_is_as_predicted() {
         &reference.exposure(),
         Some(&map),
         Interpolation::Bilinear,
+        None,
     )
     .unwrap();
     let scale = d.solution.scale_at([200.0, 200.0]);
@@ -203,6 +204,7 @@ fn broad_stars_and_missing_pixels_leave_the_noise_as_predicted_up_to_the_border(
         &reference.exposure(),
         None,
         Interpolation::Bilinear,
+        None,
     )
     .unwrap();
 
@@ -251,7 +253,7 @@ fn a_part_and_single_precision_give_the_same_difference() {
         };
         let bilinear = Interpolation::Bilinear;
         let pair = [&science, &reference].map(Image::exposure);
-        let whole = match_pair(&model, &pair[0], &pair[1], None, bilinear).unwrap();
+        let whole = match_pair(&model, &pair[0], &pair[1], None, bilinear, None).unwrap();
         // One reaches the empty border, the other the missing rows.
         let parts = [(0..60, 340..400), (190..240, 100..171)].map(|(rows, columns)| {
             let part = whole.decorrelate_part(rows.clone(), columns.clone());
@@ -289,11 +291,142 @@ fn a_part_and_single_precision_give_the_same_difference() {
             sky_sigma: e.sky_sigma,
             sources: e.sources,
         });
-        let single = subtract_pair(&model, &a, &b, None, bilinear).unwrap();
+        let single = subtract_pair(&model, &a, &b, None, bilinear, None).unwrap();
         let apart = largest(&whole.image, &single.image.mapv(f64::from));
         assert!(
             apart < 1e-3,
             "stars of {widths:?}, single precision: {apart:e}"
         );
     }
+}
+
+/// Supernovae in many of the galaxies that the kernel is fitted to.
+#[test]
+fn a_repeated_fit_leaves_transients_their_light() {
+    let mut random = Random(2718281828459045);
+    let galaxies: Vec<[f64; 2]> = (0..64)
+        .map(|i| [i / 8, i % 8].map(|k| 47.0 + 44.0 * k as f64 + 4.0 * random.uniform()))
+        .collect();
+    let lit = |at: &[f64; 2]| {
+        [(0.0, 0.0), (0.0, 3.0), (3.0, 0.0), (-3.0, 0.0), (0.0, -3.0)]
+            .map(|(y, x)| ([at[0] + y, at[1] + x], 800.0))
+    };
+    let mut stars: Vec<_> = galaxies.iter().flat_map(lit).collect();
+    let reference = Image::new(&stars, 1.3, 1.0, &mut random);
+    let transients: Vec<_> = galaxies
+        .iter()
+        .step_by(4)
+        .map(|at| ([at[0] + 1.0, at[1] - 1.0], 1000.0))
+        .collect();
+    stars.extend(&transients);
+    let science = Image::new(&stars, 1.5, 1.4, &mut random);
+    let model = Model {
+        half_width: 1,
+        kernel: Basis::Polynomial { degree: 0 },
+        scaling: Scaling::Constant,
+        background: None,
+        regularization: None,
+    };
+    let measure = |changes: Option<&Changes>| {
+        let d = subtract_pair(
+            &model,
+            &science.exposure(),
+            &reference.exposure(),
+            None,
+            Interpolation::Bilinear,
+            changes,
+        )
+        .unwrap();
+        let fluxes = transients.iter().map(|&(at, flux)| {
+            let phase = at.map(|v| v - v.round());
+            let psf = d.psf(psf(phase, 1.5).view()).unwrap();
+            let (found, error) = psf_flux(d.image.view(), d.variance.view(), psf.view()).unwrap();
+            let at = at.map(|v| v.round() as usize);
+            (found[at] / flux, error[at] / flux)
+        });
+        let (sum, error2) = fluxes.fold((0.0, 0.0), |(f, e), (found, error)| {
+            (f + found, e + error * error)
+        });
+        let n = transients.len() as f64;
+        (sum / n, error2.sqrt() / n, d)
+    };
+    let (once, _, all) = measure(None);
+    let (share, error, d) = measure(Some(&Changes::default()));
+    println!("{once:.4} of the light, then {share:.4} +- {error:.4}");
+    assert!(once < 0.97 && (share - 1.0).abs() < 3.0 * error);
+    assert!((d.solution.scale_at([200.0, 200.0]) - 1.0).abs() < 0.004);
+    assert!(all.changed == 0 && d.changed > 1000 && d.changed + d.fitted == all.fitted);
+
+    // Images that differ by noise alone are fitted once.
+    let again = Image::new(&stars, 1.5, 1.4, &mut random);
+    let pair = (science.exposure(), again.exposure());
+    let changes = Some(&Changes::default());
+    let d = subtract_pair(
+        &model,
+        &pair.0,
+        &pair.1,
+        None,
+        Interpolation::Bilinear,
+        changes,
+    );
+    assert!(d.unwrap().changed < 100);
+}
+
+/// Star fields that are turned against each other, with a gap in each image and
+/// one star in nine half as bright again in the second pair.
+#[test]
+fn gaps_and_changed_stars_leave_the_flux_scale_right() {
+    let mut random = Random(88172645463325252);
+    let (sin, cos) = 0.3_f64.sin_cos();
+    let turn = |[y, x]: [f64; 2]| {
+        let (y, x) = (y - 200.0, x - 200.0);
+        [203.2 + cos * y + sin * x, 198.7 - sin * y + cos * x]
+    };
+    let stars: Vec<([f64; 2], f64)> = (0..270)
+        .map(|_| {
+            let at = [random.uniform(), random.uniform()].map(|u| u * SIZE as f64);
+            (at, 10f64.powf(2.0 + 2.0 * random.uniform()))
+        })
+        .collect();
+    let there: Vec<_> = stars.iter().map(|&(at, f)| (turn(at), f / 0.8)).collect();
+    let mut now = stars.clone();
+    let bright = now.iter_mut().filter(|star| star.1 > 1000.0);
+    bright.step_by(9).for_each(|star| star.1 *= 1.5);
+    let mut image = |stars: &[_], width, sigma| {
+        let mut image = Image::new(stars, width, sigma, &mut random);
+        image.pixels.slice_mut(s![130..150, ..]).fill(f64::NAN);
+        image
+    };
+    let reference = image(&there, 1.0, 1.0);
+    let (same, changed) = (image(&stars, 1.1, 1.4), image(&now, 1.1, 1.4));
+    let model = Model {
+        half_width: 2,
+        kernel: Basis::Polynomial { degree: 2 },
+        scaling: Scaling::Constant,
+        background: None,
+        regularization: None,
+    };
+    let map = Mapping::new((SIZE, SIZE), |p| Some(turn(p)));
+    let fit = |science: &Image, changes: Option<&Changes>| {
+        let (science, reference) = (science.exposure(), reference.exposure());
+        let lanczos = Interpolation::Lanczos3;
+        let d = subtract_pair(&model, &science, &reference, Some(&map), lanczos, changes).unwrap();
+        let scale = d.solution.scale_at([200.0, 200.0]);
+        println!(
+            "scale {scale:.4}, {} of {} left out",
+            d.changed,
+            d.changed + d.fitted
+        );
+        (
+            scale - 0.8,
+            d.changed as f64 / (d.changed + d.fitted) as f64,
+        )
+    };
+    let changes = Some(&Changes::default());
+    assert!(fit(&same, None).0.abs() < 0.004);
+    let (error, share) = fit(&same, changes);
+    assert!(error.abs() < 0.004 && share < 0.01);
+    assert!(fit(&changed, None).0 > 0.02);
+    let (error, share) = fit(&changed, changes);
+    assert!(error.abs() < 0.004 && share > 0.02 && share < 0.2);
 }

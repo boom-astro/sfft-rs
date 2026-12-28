@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use ndarray::{Array0, Array1, Array2, Zip};
 use ndarray_npy::{NpzReader, NpzWriter};
-use sfft::{Basis, Exposure, Interpolation, Mapping, Model, Scaling, Wcs, subtract_pair};
+use sfft::{Basis, Changes, Exposure, Interpolation, Mapping, Model, Scaling, Wcs, subtract_pair};
 
 struct Input {
     image: Array2<f64>,
@@ -79,13 +79,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &reference.exposure(),
         Some(&map),
         Interpolation::Bilinear,
+        Some(&Changes::default()),
     )?;
     let (ny, nx) = science.image.dim();
     let center = [ny as f64 / 2.0, nx as f64 / 2.0];
     println!(
-        "{:.2} s, {} pixels fitted, flux scale {:.4}",
+        "{:.2} s, {} pixels fitted, {} left out, flux scale {:.4}",
         start.elapsed().as_secs_f64(),
         d.fitted,
+        d.changed,
         d.solution.scale_at(center)
     );
     let mut file = NpzWriter::new(File::create(out)?);

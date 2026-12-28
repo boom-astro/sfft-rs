@@ -105,6 +105,43 @@ def test_wrong_input_is_refused(pair):
         sfft_rs.subtract(small, small, device="cpu")
 
 
+def test_sources_are_found_and_left_out(pair):
+    science, _ = pair
+    find = lambda **kwargs: sfft_rs.find_sources(
+        science.image, science.sky_sigma, science.psf, **kwargs
+    )
+    found = find()
+    assert found.dtype == bool and found.shape == SHAPE
+    assert 0.05 < found.mean() < 0.6
+    assert found[science.sources & np.isfinite(science.image)].mean() > 0.95
+    y, x, _ = TRANSIENT
+    assert found[y, x] and not find(exclude=[(y, x), (np.nan, 3.0)])[y, x]
+    peak = np.nanmax(science.image)
+    assert not find(saturation=peak)[science.image == peak].any()
+    assert find(threshold=50).sum() < found.sum()
+
+
+def test_a_repeated_fit_leaves_out_what_changed(pair):
+    science, reference = (
+        sfft_rs.Exposure(
+            e.image,
+            e.variance,
+            e.psf,
+            e.sky_sigma,
+            sfft_rs.find_sources(e.image, e.sky_sigma, e.psf),
+            e.header,
+        )
+        for e in pair
+    )
+    y, x, flux = TRANSIENT
+    science.image[y - 12 : y + 13, x - 12 : x + 13] += np.float32(20 * flux) * science.psf
+    once = sfft_rs.subtract(science, reference, change_sigma=None, device="cpu")
+    again = sfft_rs.subtract(science, reference, device="cpu")
+    assert once.changed == 0 < again.changed
+    assert again.changed + again.fitted == once.fitted
+    assert abs(again.scale_at(150, 180) - 0.8) < 0.01
+
+
 def test_the_device_can_be_chosen():
     try:
         sfft_rs.set_device("cpu")

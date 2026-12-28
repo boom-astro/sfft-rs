@@ -14,11 +14,11 @@ use ndarray::{Array2, ArrayView2, CowArray, Ix2};
 
 use crate::align::{Interpolation, Mapping};
 use crate::basis::Term;
-use crate::decorrelate::{Decorrelation, NoisePart, check_kernel, check_shape, compose};
+use crate::decorrelate::{Decorrelation, NoisePart, check_kernel, compose};
 use crate::fourier::{even_fast_size, fast_size};
-use crate::pair::{SOURCE_SHARE, psfs};
+use crate::pair::{REPEATS, SOURCE_SHARE, Search, UNUSUAL, check_pair, psfs, settled};
 use crate::system::{System, WeightedNormal};
-use crate::{Error, Exposure, Model, PairDifference, Solution};
+use crate::{Changes, Error, Exposure, Model, PairDifference, Solution};
 
 /// The grid on which the PSFs of a difference are worked out.
 const PSF_GRID: (usize, usize) = (512, 512);
@@ -69,6 +69,20 @@ struct RawMatch {
 }
 
 #[repr(C)]
+struct RawChanges {
+    kernels: *const f64,
+    background: *const f64,
+    taper: *const f64,
+    n_taper: i64,
+    variances: [f64; 2],
+    share: f64,
+    unusual: f64,
+    reach: i64,
+    usable: i64,
+    settled: i64,
+}
+
+#[repr(C)]
 struct RawSubtract {
     kernels: *const f64,
     background: *const f64,
@@ -83,6 +97,13 @@ struct Functions {
     close: unsafe extern "C" fn(*mut c_void),
     error: unsafe extern "C" fn() -> *const c_char,
     fit: unsafe extern "C" fn(*mut c_void, *const RawMatch, *mut f64, *mut i64) -> i32,
+    refit: unsafe extern "C" fn(
+        *mut c_void,
+        *const RawMatch,
+        *const RawChanges,
+        *mut f64,
+        *mut i64,
+    ) -> i32,
     matched: unsafe extern "C" fn(*mut c_void, *mut f64, *mut f64, *mut bool) -> i32,
     subtract:
         unsafe extern "C" fn(*mut c_void, *const RawSubtract, *mut f32, *mut f32, *mut f32) -> i32,
@@ -102,6 +123,7 @@ impl Functions {
                 close: *library.get(b"sfft_close\0")?,
                 error: *library.get(b"sfft_error\0")?,
                 fit: *library.get(b"sfft_match\0")?,
+                refit: *library.get(b"sfft_refit\0")?,
                 matched: *library.get(b"sfft_matched\0")?,
                 subtract: *library.get(b"sfft_subtract\0")?,
             })
@@ -175,18 +197,12 @@ impl Gpu {
         reference: &Exposure<f32>,
         to_reference: Option<&Mapping>,
         interpolation: Interpolation,
+        changes: Option<&Changes>,
     ) -> Result<PairDifference<f32>, Error> {
         let (ny, nx) = science.image.dim();
         let shape = [ny, nx];
         model.check(shape)?;
-        check_exposure(science, (ny, nx))?;
-        check_exposure(
-            reference,
-            to_reference.map_or((ny, nx), |_| reference.image.dim()),
-        )?;
-        if let Some(map) = to_reference {
-            check_shape("the mapping", map.shape, (ny, nx))?;
-        }
+        check_pair(science, reference, to_reference)?;
         let [science_psf, reference_psf] = psfs(science, reference, to_reference, interpolation);
         check_kernel(science_psf.view(), shape)?;
         check_kernel(reference_psf.view(), shape)?;
@@ -226,21 +242,48 @@ impl Gpu {
         self.functions.check(unsafe {
             (self.functions.fit)(self.state, &input, sums.as_mut_ptr(), &mut fitted)
         })?;
-        if fitted == 0 {
-            return Err(Error::Weights);
-        }
-        let sums = WeightedNormal::new(&sums, n, true);
-        let solution = match model.fit_sums(&system, shape, sums, fitted as f64)? {
-            Some(solution) => solution,
-            None => self.fit_on_cpu(model, (ny, nx))?,
-        };
+        let mut solution = self.solution(model, &system, shape, &sums, fitted)?;
+        let usable = fitted;
 
-        let kernels = system.kernels(&solution.unknowns);
-        let kernels: Vec<f64> = kernels.iter().flatten().copied().collect();
         let center = shape.map(|n| (n as f64 - 1.0) / 2.0);
-        let reference_kernel = compose(science_psf.view(), solution.kernel_at(center).view())
-            .as_standard_layout()
-            .into_owned();
+        let kernels = |solution: &Solution| -> (Vec<f64>, Array2<f64>) {
+            let kernels = system.kernels(&solution.unknowns);
+            let at_center = compose(science_psf.view(), solution.kernel_at(center).view());
+            (
+                kernels.iter().flatten().copied().collect(),
+                at_center.as_standard_layout().into_owned(),
+            )
+        };
+        let first_background = n - system.background.len();
+        let search = changes.map(|c| Search::new(c, &science_psf, &reference_psf));
+        let rounds = search.iter().flat_map(|search| [search; REPEATS]);
+        for (round, search) in rounds.enumerate() {
+            let (kernels, reference_kernel) = kernels(&solution);
+            let changes = RawChanges {
+                kernels: kernels.as_ptr(),
+                background: solution.unknowns[first_background..].as_ptr(),
+                taper: search.taper.as_ptr(),
+                n_taper: search.taper.len() as i64,
+                variances: search.variances(&reference_psf, &reference_kernel),
+                share: search.share,
+                unusual: UNUSUAL,
+                reach: search.reach as i64,
+                usable,
+                settled: settled(round, usable as usize) as i64,
+            };
+            let mut again = 0;
+            // SAFETY: as above.
+            self.functions.check(unsafe {
+                (self.functions.refit)(self.state, &input, &changes, sums.as_mut_ptr(), &mut again)
+            })?;
+            if again < 0 {
+                break;
+            }
+            fitted = again;
+            solution = self.solution(model, &system, shape, &sums, fitted)?;
+        }
+
+        let (kernels, reference_kernel) = kernels(&solution);
         let parts = [
             (science.sky_sigma, &reference_psf),
             (reference.sky_sigma, &reference_kernel),
@@ -251,7 +294,7 @@ impl Gpu {
         });
         let input = RawSubtract {
             kernels: kernels.as_ptr(),
-            background: solution.unknowns[n - system.background.len()..].as_ptr(),
+            background: solution.unknowns[first_background..].as_ptr(),
             sigma: parts.map(|p| p.0),
             noise: parts.map(|p| raw_kernel(p.1)),
             grid: grid(Decorrelation::padding(&noise)?),
@@ -273,10 +316,30 @@ impl Gpu {
             variance,
             science,
             fitted: fitted as usize,
+            changed: (usable - fitted) as usize,
             decorrelation: Decorrelation::periodic(PSF_GRID, &noise)?,
             solution,
             reference_psf,
         })
+    }
+
+    /// The solution from the sums over the `fitted` pixels of the last fit.
+    fn solution(
+        &mut self,
+        model: &Model,
+        system: &System,
+        shape: [usize; 2],
+        sums: &[f64],
+        fitted: i64,
+    ) -> Result<Solution, Error> {
+        if fitted == 0 {
+            return Err(Error::Weights);
+        }
+        let sums = WeightedNormal::new(sums, system.unknowns.len(), true);
+        match model.fit_sums(system, shape, sums, fitted as f64)? {
+            Some(solution) => Ok(solution),
+            None => self.fit_on_cpu(model, (shape[0], shape[1])),
+        }
     }
 
     /// The fit for a system that is nearly singular, which takes many products
@@ -297,12 +360,6 @@ impl Gpu {
         let weights = fitted.mapv(|fit| f32::from(u8::from(fit)));
         model.fit_from_sample(reference.view(), science.view(), weights.view(), None, None)
     }
-}
-
-fn check_exposure(exposure: &Exposure<f32>, expected: (usize, usize)) -> Result<(), Error> {
-    check_shape("an image of the pair", exposure.image.dim(), expected)?;
-    check_shape("a variance image", exposure.variance.dim(), expected)?;
-    check_shape("a mask of sources", exposure.sources.dim(), expected)
 }
 
 /// An exposure whose images are stored row by row without gaps.

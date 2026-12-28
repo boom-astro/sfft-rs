@@ -11,9 +11,11 @@ A reference image is convolved with a kernel that varies over the field, so that
 - A penalty on rough kernels, and the error of the flux scale for given noise.
 - Alignment through the sky coordinates of the two images (TAN, TAN-SIP and TPV headers, or any function that maps positions), with bilinear or Lanczos interpolation of the images and the PSFs.
 - Matching of the PSFs by convolving each image with the other's, and removal of the noise correlation that this leaves in the difference, with its variance and its PSF.
+- The choice of the pixels to fit: the sources of each image, without saturated stars and without any others that you name.
+- A repeated fit without what changed between the images, so that a supernova on a galaxy does not pull the fit and lose light to it.
 - The flux of a point source and its error at every pixel.
 
-The PSFs and the noise are taken to be the same over the whole image. Still to come: PSFs that vary over the image, choosing the pixels to fit, and reading FITS files.
+The PSFs and the noise are taken to be the same over the whole image. Still to come: PSFs that vary over the image, and reading FITS files.
 
 ## Roman images
 
@@ -40,17 +42,21 @@ println!("flux scale {}", d.solution.scale_at([512.0, 512.0]));
 `subtract_pair` runs the whole chain on two images with their own pixels and PSFs:
 
 ```rust
-use sfft::{Exposure, Interpolation, Mapping, Wcs, psf_flux, subtract_pair};
+use sfft::{Changes, Exposure, Interpolation, Mapping, Selection, find_sources, psf_flux, subtract_pair};
 
+let sources = find_sources(image.view(), sky_sigma, psf.view(), &Selection::default())?;
+let science = Exposure { image: image.view(), variance: variance.view(), psf: psf.view(), sky_sigma, sources: sources.view() };
+// The same for `reference`.
 let to_reference = Mapping::between(&science_wcs, &reference_wcs, science.image.dim());
-let d = subtract_pair(&model, &science, &reference, Some(&to_reference), Interpolation::Bilinear)?;
+let changes = Changes::default();
+let d = subtract_pair(&model, &science, &reference, Some(&to_reference), Interpolation::Lanczos3, Some(&changes))?;
 let psf = d.psf(science.psf)?;
 let (flux, error) = psf_flux(d.image.view(), d.variance.view(), psf.view())?;
 ```
 
-`science` and `reference` are `Exposure`s: an image with its variance, its PSF and the pixels its sources cover. Leave saturated stars and their wings out of those pixels, because they bias the flux scale. The images can be in single precision, which takes less memory. When only a part of the difference is needed, `match_pair` and then `decorrelate_part` take less time.
+`science` and `reference` are `Exposure`s: an image with its variance, its PSF and the pixels its sources cover. Leave saturated stars and their wings out of those pixels, because they bias the flux scale: `Selection` takes the level at which stars saturate, and positions to leave out. With `Changes`, the fit is repeated without sources whose light changed by more than 5% and five times the noise; `None` fits once. The images can be in single precision, which takes less memory. When only a part of the difference is needed, `match_pair` and then `decorrelate_part` take less time.
 
-The two convolutions already match the PSFs, so a `half_width` of 1 or 2 is enough here. With stars several pixels wide, as in most images from the ground, a larger kernel that varies over the image leaves the noise larger than its variance says. The difference is empty in a border as wide as the PSF.
+The two convolutions already match the PSFs, so a `half_width` of 1 or 2 is enough here. Where stars are only about two pixels wide, as in ZTF images, use 2 and Lanczos interpolation: bilinear interpolation blurs such stars by different amounts. With stars several pixels wide, as in most images from the ground, a larger kernel that varies over the image leaves the noise larger than its variance says. The difference is empty in a border as wide as the PSF.
 
 `examples/subtract.rs` and `examples/pair.rs` do the same for images in `.npy` and `.npz` files.
 
@@ -58,7 +64,7 @@ The two convolutions already match the PSFs, so a `half_width` of 1 or 2 is enou
 
 `cuda::Gpu::subtract_pair` does the same on an NVIDIA GPU, with the feature `cuda`. The CUDA code is in [`cuda`](cuda), a library that is looked for when the program runs, so that one build serves machines with and without a GPU. `make -C cuda` builds it with the CUDA toolkit; give its path in `SFFT_CUDA_LIBRARY`. To use it, a machine needs only the NVIDIA driver.
 
-A pair of 4094 × 2046 pixels (one CCD of DECam) takes 0.15 s on an RTX A5000 and 2.5 s on one CPU core beside it. Several threads can share a GPU, each with its own `Gpu`: with four, an H100 takes 0.06 s a pair.
+A pair of 4094 × 2046 pixels (one CCD of DECam) takes 0.15 s on an RTX A5000 and 2.5 s on one CPU core beside it, with a single fit. Repeating the fit costs little on a GPU and about 40% more time on a CPU. Several threads can share a GPU, each with its own `Gpu`: with four, an H100 takes 0.06 s a pair.
 
 ### From Python
 

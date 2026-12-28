@@ -1,16 +1,27 @@
 use std::ops::Range;
 
 use ndarray::parallel::prelude::*;
-use ndarray::{Array2, ArrayView2, Axis, CowArray, Ix2, s};
+use ndarray::{Array2, ArrayView2, Axis, CowArray, Ix2, Zip, s};
 
 use crate::align::{Interpolation, Mapping};
-use crate::decorrelate::{Decorrelation, NoisePart, compose, convolve_filled};
+use crate::decorrelate::{Decorrelation, NoisePart, check_shape, compose, convolve_filled};
+use crate::sources::{grow, psf_radius, smoothed, taper};
 use crate::subtract::{difference_of_filled, fill_in_place, keep_missing};
 use crate::{Error, Model, Pixel, Solution};
 
 /// The least part of a pixel that a reference source must cover for the fit to
 /// use it.
 pub(crate) const SOURCE_SHARE: f64 = 0.1;
+/// The most times that a fit is repeated without what changed.
+pub(crate) const REPEATS: usize = 5;
+/// How many times the usual scatter of bright sources a change is at least. The
+/// sources that changed can pull the first fit away from all the others.
+pub(crate) const UNUSUAL: f64 = 3.0;
+
+/// A fit is not repeated for a change of so few of its pixels.
+pub(crate) fn settled(round: usize, pixels: usize) -> usize {
+    if round == 0 { 0 } else { pixels / 1000 }
+}
 
 /// One image of a pair, on its own pixels.
 #[derive(Debug, Clone, Copy)]
@@ -24,7 +35,29 @@ pub struct Exposure<'a, P = f64> {
     pub sky_sigma: f64,
     /// True on sources; the fit uses the pixels where both images have one.
     /// Leave out saturated stars with their wings, which bias the flux scale.
+    /// [`find_sources`](crate::find_sources) makes such a mask.
     pub sources: ArrayView2<'a, bool>,
+}
+
+/// What to take for a change between two images. The fit is repeated without the
+/// pixels around it, so that a transient on a galaxy keeps all of its light.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Changes {
+    /// The least change, in units of the noise once the difference is smoothed to
+    /// the width of a star.
+    pub sigma: f64,
+    /// The least change relative to the light there, above what imperfect PSFs
+    /// leave on bright sources.
+    pub share: f64,
+}
+
+impl Default for Changes {
+    fn default() -> Self {
+        Changes {
+            sigma: 5.0,
+            share: 0.05,
+        }
+    }
 }
 
 /// The difference of a pair, on the pixels and the flux scale of the science
@@ -41,6 +74,8 @@ pub struct PairDifference<P = f64> {
     pub solution: Solution,
     /// The number of pixels that entered the fit.
     pub fitted: usize,
+    /// The number left out of it as they changed.
+    pub changed: usize,
     pub(crate) reference_psf: Array2<f64>,
     pub(crate) decorrelation: Decorrelation,
 }
@@ -60,7 +95,8 @@ impl<P> PairDifference<P> {
 /// The reference is brought to the science pixels (`to_reference` maps those to
 /// the reference's; `None` when they are the same), each image is convolved with
 /// the other's PSF, the reference is matched to the science image with `model`,
-/// and the noise of the difference is decorrelated. The PSFs, the kernel's effect
+/// again without the `changes` if they are given, and the noise of the difference
+/// is decorrelated. The PSFs, the kernel's effect
 /// on the noise and the noise itself are taken to be those at the centre of the
 /// image throughout. With stars several pixels wide that takes a small kernel, or
 /// one that does not vary: a `half_width` of 1 is enough, because the PSFs are
@@ -71,8 +107,17 @@ pub fn subtract_pair<P: Pixel>(
     reference: &Exposure<P>,
     to_reference: Option<&Mapping>,
     interpolation: Interpolation,
+    changes: Option<&Changes>,
 ) -> Result<PairDifference<P>, Error> {
-    match_pair(model, science, reference, to_reference, interpolation)?.decorrelate()
+    match_pair(
+        model,
+        science,
+        reference,
+        to_reference,
+        interpolation,
+        changes,
+    )?
+    .decorrelate()
 }
 
 /// The steps of [`subtract_pair`] up to the fit and the subtraction. The noise
@@ -83,7 +128,9 @@ pub fn match_pair<'a, P: Pixel>(
     reference: &Exposure<P>,
     to_reference: Option<&Mapping>,
     interpolation: Interpolation,
+    changes: Option<&Changes>,
 ) -> Result<MatchedPair<'a, P>, Error> {
+    check_pair(science, reference, to_reference)?;
     let shape = science.image.dim();
     let center = [shape.0, shape.1].map(|n| (n as f64 - 1.0) / 2.0);
     let (mut filled_reference, variance, sources) = match to_reference {
@@ -111,9 +158,24 @@ pub fn match_pair<'a, P: Pixel>(
     clear(&mut filled_science, border, P::from_value(0.0));
     clear(&mut filled_reference, border, P::from_value(0.0));
     let edge = border + half(&science_psf);
+    let ratio = brightness_ratio(
+        [&filled_science, &filled_reference],
+        [&missing_science, &missing],
+        [science.sources, sources.view()],
+    );
     let assumed = [
-        Assumed::new(&missing_science, &filled_science, &reference_psf),
-        Assumed::new(&missing, &filled_reference, &science_psf),
+        Assumed::new(
+            &missing_science,
+            &filled_science,
+            (&filled_reference, ratio),
+            &reference_psf,
+        ),
+        Assumed::new(
+            &missing,
+            &filled_reference,
+            (&filled_science, ratio.recip()),
+            &science_psf,
+        ),
     ];
     // In double precision, because the noise filter amplifies rounding errors.
     let matched_science = convolve_filled::<_, f64>(filled_science.view(), reference_psf.view())?;
@@ -150,17 +212,60 @@ pub fn match_pair<'a, P: Pixel>(
             },
         );
     drop((assumed, sources));
-    let d = difference_of_filled(
-        model,
-        matched_reference.into(),
-        matched_science.view(),
-        fit_pixels,
-    )?;
+    let fit = |pixels: &Array2<bool>| {
+        let reference = matched_reference.view().into();
+        difference_of_filled(model, reference, matched_science.view(), pixels.clone())
+    };
+    let kernel =
+        |solution: &Solution| compose(science_psf.view(), solution.kernel_at(center).view());
+    let mut d = fit(&fit_pixels)?;
+    let usable = d.fitted;
+    if let Some(changes) = changes {
+        let search = Search::new(changes, &science_psf, &reference_psf);
+        // Without the others, whose values are partly made up.
+        let smooth = |image: &Array2<f64>| {
+            let value = |at| if fit_pixels[at] { image[at] } else { 0.0 };
+            smoothed(shape, &search.taper, value)
+        };
+        let light = smooth(&matched_science);
+        let mut fitted = fit_pixels.clone();
+        for round in 0..REPEATS {
+            let variances = search.variances(&reference_psf, &kernel(&d.solution));
+            let differences = smooth(&d.image);
+            let noise = |a: P, b: P| variances[0] * a.value() + variances[1] * b.value();
+            let images = || {
+                let variances = Zip::from(&science.variance).and(&variance);
+                variances.and(&light).and(&differences)
+            };
+            let mut shares = Vec::new();
+            images().and(&fit_pixels).for_each(|a, b, light, d, fit| {
+                let (light, d) = (f64::from(*light), f64::from(*d));
+                if *fit && search.share * light * light > noise(*a, *b) {
+                    shares.push(d / light);
+                }
+            });
+            let (usual, share) = search.usual(&mut shares, usable);
+            let changed = images().par_map_collect(|a, b, light, d| {
+                let (light, d) = (f64::from(*light), f64::from(*d));
+                (d - usual * light).powi(2) > noise(*a, *b) + share * light * light
+            });
+            let mut kept = grow(changed.view(), search.reach);
+            kept.zip_mut_with(&fit_pixels, |near, fit| *near = *fit && !*near);
+            let left = kept.iter().filter(|kept| **kept).count();
+            let differ = Zip::from(&kept).and(&fitted);
+            let differ = differ.fold(0, |n, a, b| n + usize::from(a != b));
+            if differ <= settled(round, usable) || 2 * left < usable {
+                break;
+            }
+            d = fit(&kept)?;
+            fitted = kept;
+        }
+    }
+    drop(matched_reference);
     missing.zip_mut_with(&missing_science, |a, b| *a |= b);
     clear(&mut missing, edge, true);
 
-    let kernel = d.solution.kernel_at(center);
-    let reference_kernel = compose(science_psf.view(), kernel.view());
+    let reference_kernel = kernel(&d.solution);
     Ok(MatchedPair {
         image: d.image,
         variances: [science.variance.into(), variance.into()],
@@ -169,11 +274,83 @@ pub fn match_pair<'a, P: Pixel>(
         missing_science,
         solution: d.solution,
         fitted: d.fitted,
+        changed: usable - d.fitted,
         noise: [
             (science.sky_sigma, reference_psf),
             (reference.sky_sigma, reference_kernel),
         ],
     })
+}
+
+/// How to find [`Changes`]. Smoothed to the width of their stars, the images show
+/// how much the light of a source changed, whatever happened to its shape.
+#[derive(Debug, Clone)]
+pub(crate) struct Search {
+    pub taper: Vec<f64>,
+    /// The squares of the limits.
+    pub sigma: f64,
+    pub share: f64,
+    /// How far around the pixels that show a change to leave others out.
+    pub reach: usize,
+}
+
+impl Search {
+    pub fn new(changes: &Changes, science_psf: &Array2<f64>, reference_psf: &Array2<f64>) -> Self {
+        let radius = psf_radius(compose(science_psf.view(), reference_psf.view()).view());
+        Search {
+            taper: taper(radius / 2.0),
+            sigma: changes.sigma * changes.sigma,
+            share: changes.share * changes.share,
+            reach: radius.ceil() as usize,
+        }
+    }
+
+    /// What to multiply the variances of the images with for the square of the
+    /// limit that noise sets, given what each was convolved with. The variance is
+    /// taken to be the same as far as that reaches.
+    pub fn variances(&self, science: &Array2<f64>, reference: &Array2<f64>) -> [f64; 2] {
+        let taper = ArrayView2::from_shape((1, self.taper.len()), &self.taper).expect("a row");
+        let taper = compose(taper, taper.t());
+        [science, reference].map(|kernel| {
+            let kernel = compose(kernel.view(), taper.view());
+            self.sigma * kernel.iter().map(|v| v * v).sum::<f64>()
+        })
+    }
+
+    /// The usual residual relative to the light, and the square of the least
+    /// change from it, given those of sources so bright that this is their limit.
+    /// A few bright pixels among all that are fitted do not tell what is usual.
+    fn usual(&self, residuals: &mut [f64], pixels: usize) -> (f64, f64) {
+        if residuals.len() <= pixels / 100 {
+            return (0.0, self.share);
+        }
+        let middle = residuals.len() / 2;
+        let median = |values: &mut [f64]| *values.select_nth_unstable_by(middle, f64::total_cmp).1;
+        let usual = median(residuals);
+        residuals.iter_mut().for_each(|v| *v = (*v - usual).abs());
+        (usual, self.share.max((UNUSUAL * median(residuals)).powi(2)))
+    }
+}
+
+pub(crate) fn check_pair<P: Pixel>(
+    science: &Exposure<P>,
+    reference: &Exposure<P>,
+    to_reference: Option<&Mapping>,
+) -> Result<(), Error> {
+    let shape = science.image.dim();
+    if let Some(map) = to_reference {
+        check_shape("the mapping", map.shape, shape)?;
+    }
+    let check = |exposure: &Exposure<P>, expected| {
+        check_shape("an image of the pair", exposure.image.dim(), expected)?;
+        check_shape("a variance image", exposure.variance.dim(), expected)?;
+        check_shape("a mask of sources", exposure.sources.dim(), expected)
+    };
+    check(science, shape)?;
+    check(
+        reference,
+        to_reference.map_or(shape, |_| reference.image.dim()),
+    )
 }
 
 /// Both PSFs at the centre of the science image, on its pixels and of unit sum.
@@ -197,6 +374,8 @@ pub struct MatchedPair<'a, P: Pixel> {
     pub solution: Solution,
     /// The number of pixels that entered the fit.
     pub fitted: usize,
+    /// The number left out of it as they changed.
+    pub changed: usize,
     image: Array2<f64>,
     /// Pixels to take out after the noise filter, which would spread their edges.
     missing: Array2<bool>,
@@ -229,6 +408,7 @@ impl<P: Pixel> MatchedPair<'_, P> {
             science,
             solution: self.solution,
             fitted: self.fitted,
+            changed: self.changed,
             reference_psf,
             decorrelation,
         })
@@ -265,9 +445,32 @@ impl<P: Pixel> MatchedPair<'_, P> {
             science,
             solution: self.solution.clone(),
             fitted: self.fitted,
+            changed: self.changed,
             reference_psf: self.noise[0].1.clone(),
             decorrelation,
         })
+    }
+}
+
+/// About how much brighter the sources of the first image are, from the pixels
+/// that both images have.
+fn brightness_ratio<P: Pixel>(
+    images: [&Array2<P>; 2],
+    missing: [&Array2<bool>; 2],
+    sources: [ArrayView2<bool>; 2],
+) -> f64 {
+    let mut fit = &sources[0] & &sources[1];
+    for missing in missing {
+        fit.zip_mut_with(missing, |fit, missing| *fit &= !missing);
+    }
+    let light = images.map(|image| {
+        let pixels = image.iter().zip(&fit).filter(|(_, fit)| **fit);
+        pixels.map(|(v, _)| v.value()).sum::<f64>()
+    });
+    if light.iter().all(|light| *light > 0.0) {
+        light[0] / light[1]
+    } else {
+        1.0
     }
 }
 
@@ -280,19 +483,24 @@ struct Assumed<'a> {
 }
 
 impl<'a> Assumed<'a> {
-    fn new<P: Pixel>(missing: &Array2<bool>, filled: &Array2<P>, psf: &'a Array2<f64>) -> Self {
+    /// The `other` image, times its factor, may show a star that is hidden here.
+    fn new<P: Pixel>(
+        missing: &Array2<bool>,
+        filled: &Array2<P>,
+        (other, factor): (&Array2<P>, f64),
+        psf: &'a Array2<f64>,
+    ) -> Self {
         let rows = missing.axis_iter(Axis(0)).into_par_iter();
         let values = rows
-            .zip(filled.axis_iter(Axis(0)))
-            .map(|(row, filled)| {
-                let assumed = |(x, (missing, f)): (usize, (&bool, &P))| {
-                    (*missing && f.value() != 0.0).then_some((x, f.value().abs()))
+            .enumerate()
+            .map(|(y, row)| {
+                let light = |x| {
+                    let there = factor * other[[y, x]].value();
+                    filled[[y, x]].value().abs().max(there.abs())
                 };
-                row.iter()
-                    .zip(filled)
-                    .enumerate()
-                    .filter_map(assumed)
-                    .collect()
+                let holes = row.iter().enumerate().filter(|(_, missing)| **missing);
+                let values = holes.map(|(x, _)| (x, light(x)));
+                values.filter(|(_, light)| *light != 0.0).collect()
             })
             .collect();
         Assumed { values, psf }

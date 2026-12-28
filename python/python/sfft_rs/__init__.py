@@ -2,6 +2,7 @@
 
     import sfft_rs
 
+    sources = sfft_rs.find_sources(image, sky_sigma, psf, saturation=60000)
     science = sfft_rs.Exposure(image, variance, psf, sky_sigma, sources, header)
     difference = sfft_rs.subtract(science, reference)
     difference.image, difference.variance
@@ -23,9 +24,18 @@ if _library.exists():
     os.environ.setdefault("SFFT_CUDA_LIBRARY", str(_library))
 
 from ._native import Difference, Gpu, device_count
+from ._native import find_sources as _find_sources
 from ._native import subtract as _subtract
 
-__all__ = ["Difference", "Exposure", "device_count", "get_device", "set_device", "subtract"]
+__all__ = [
+    "Difference",
+    "Exposure",
+    "device_count",
+    "find_sources",
+    "get_device",
+    "set_device",
+    "subtract",
+]
 
 _device = None
 _gpus = threading.local()
@@ -74,7 +84,7 @@ class Exposure:
     #: The noise of a pixel of blank sky.
     sky_sigma: float
     #: True on sources; the fit uses the pixels where both images have one. Leave
-    #: out saturated stars with their wings, and any transient.
+    #: out saturated stars with their wings, as ``find_sources`` does.
     sources: np.ndarray
     #: A FITS header with the sky coordinates, as text or from astropy. Not
     #: needed when both images have the same pixels.
@@ -94,6 +104,27 @@ class Exposure:
         )
 
 
+def find_sources(image, sky_sigma, psf, *, threshold=5.0, saturation=None, exclude=()):
+    """The pixels that the sources of an image cover, for ``Exposure``.
+
+    The image has no background, and NaN where a pixel has no value. Its sources
+    are found where, smoothed to the width of the PSF, it is ``threshold`` times
+    as bright as the noise. Those with a pixel of at least ``saturation`` are left
+    out, as are those whose brightest pixels are missing and those at the positions
+    in ``exclude``: rows of ``(y, x)``, zero at the centre of the first pixel. A
+    source that touches one of these is kept.
+    """
+    exclude = np.asarray(exclude, np.float64).reshape(-1, 2)
+    return _find_sources(
+        np.asarray(image, np.float32),
+        float(sky_sigma),
+        np.asarray(psf, np.float64),
+        threshold,
+        saturation,
+        exclude[np.isfinite(exclude).all(axis=1)].tolist(),
+    )
+
+
 def subtract(
     science,
     reference,
@@ -102,7 +133,9 @@ def subtract(
     kernel_degree=2,
     scale_degree=0,
     background_degree=None,
-    interpolation="bilinear",
+    interpolation="lanczos",
+    change_sigma=5.0,
+    change_share=0.05,
     device=None,
 ):
     """Subtract a reference from a science image.
@@ -112,6 +145,11 @@ def subtract(
     fitted to what still differs, and the noise is decorrelated. The kernel, the
     flux scale and the background difference vary over the image as polynomials
     of the degrees given; no background is fitted by default.
+
+    The fit is then repeated without what changed between the images, so that a
+    transient on a galaxy keeps its light: pixels where the difference is more
+    than ``change_sigma`` times the noise and ``change_share`` of the light there.
+    With ``change_sigma=None`` there is one fit, to all pixels.
     """
     if interpolation not in ("bilinear", "lanczos"):
         raise ValueError(f"unknown interpolation {interpolation!r}: choose 'bilinear' or 'lanczos'")
@@ -124,5 +162,6 @@ def subtract(
         scale_degree,
         background_degree,
         interpolation == "lanczos",
+        None if change_sigma is None else (change_sigma, change_share),
         None if number is None else _gpu(number),
     )

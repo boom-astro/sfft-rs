@@ -1,4 +1,5 @@
-use ndarray::{Array2, ArrayView2, Axis, Zip};
+use ndarray::{Array2, ArrayView2, Zip};
+use sfft::grow;
 
 /// A source is this many times brighter than the sky noise, in this many
 /// neighbouring pixels.
@@ -76,57 +77,9 @@ fn large(mut mask: Array2<bool>, least: usize) -> Array2<bool> {
     out
 }
 
-/// The pixels within a distance of a set pixel.
-fn grow(mask: ArrayView2<bool>, radius: usize) -> Array2<bool> {
-    let (ny, nx) = mask.dim();
-    let half_widths: Vec<usize> = (0..=radius)
-        .map(|dy| (radius * radius - dy * dy).isqrt())
-        .collect();
-    let set: Vec<Vec<usize>> = mask
-        .rows()
-        .into_iter()
-        .map(|row| {
-            row.iter()
-                .enumerate()
-                .filter(|(_, set)| **set)
-                .map(|(x, _)| x)
-                .collect()
-        })
-        .collect();
-    let mut out = Array2::from_elem((ny, nx), false);
-    Zip::indexed(out.axis_iter_mut(Axis(0))).par_for_each(|y, mut row| {
-        for from in y.saturating_sub(radius)..(y + radius + 1).min(ny) {
-            let half = half_widths[from.abs_diff(y)];
-            // The first pixel that no earlier set pixel has reached.
-            let mut done = 0;
-            for &x in &set[from] {
-                let end = (x + half + 1).min(nx);
-                for x in x.saturating_sub(half).max(done)..end {
-                    row[x] = true;
-                }
-                done = done.max(end);
-            }
-        }
-    });
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn growth_is_a_disc() {
-        let mut mask = Array2::from_elem((40, 50), false);
-        let set = [(20, 25), (0, 0), (20, 27), (39, 49)];
-        set.iter().for_each(|&p| mask[p] = true);
-        for ((y, x), grown) in grow(mask.view(), 6).indexed_iter() {
-            let expected = set
-                .iter()
-                .any(|&(a, b)| y.abs_diff(a).pow(2) + x.abs_diff(b).pow(2) <= 36);
-            assert_eq!(*grown, expected, "{y} {x}");
-        }
-    }
 
     #[test]
     fn small_groups_are_dropped() {

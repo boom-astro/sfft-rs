@@ -4,10 +4,15 @@
 #include <cufft.h>
 #include <thrust/copy.h>
 #include <thrust/functional.h>
+#include <thrust/inner_product.h>
 #include <thrust/iterator/counting_iterator.h>
+#include <thrust/reduce.h>
+#include <thrust/remove.h>
+#include <thrust/sort.h>
 #include <thrust/system/cuda/execution_policy.h>
 
 #include <algorithm>
+#include <cmath>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -186,7 +191,9 @@ struct SfftGpu {
   Shape shape{0, 0};
   int half_width = 0, edge = 0, planes = 0, backgrounds = 0;
   Buffer<float> science, science_variance, reference, reference_variance;
-  Buffer<uint8_t> science_sources, reference_sources, science_missing, reference_missing, fit;
+  Buffer<uint8_t> science_sources, reference_sources, science_missing, reference_missing;
+  // The pixels of the last fit, and those that could enter one.
+  Buffer<uint8_t> fit, usable;
   Buffer<double> matched_science, matched_reference, difference;
   Buffer<double> plane_y, plane_x, background_y, background_x;
   // The reference on its own pixels.
@@ -196,7 +203,7 @@ struct SfftGpu {
   Buffer<double> grid, lattice, kernel, kernels, factors, means, rows, sums, filter;
   Buffer<int> holes, pixels, scaling;
   Buffer<Complex> spectrum, total, kernel_spectra[2];
-  Buffer<float> out;
+  Buffer<float> out, smooth_light, smooth_difference;
 
   explicit SfftGpu(int device) : device(device) {
     check(cudaSetDevice(device));
@@ -384,11 +391,31 @@ struct SfftGpu {
     });
   }
 
+  // About how much brighter the sources of the science image are, from the
+  // pixels that both images have.
+  double brightness_ratio() {
+    size_t n = shape.size();
+    const float* images[2] = {science.data(), reference.data()};
+    const uint8_t *a = science_sources.data(), *b = reference_sources.data();
+    const uint8_t *c = science_missing.data(), *d = reference_missing.data();
+    double* values = grid.of(n);
+    double light[2];
+    for (int i : {0, 1}) {
+      const float* image = images[i];
+      run(n, [=] __device__(size_t i) {
+        values[i] = a[i] && b[i] && !c[i] && !d[i] ? double(image[i]) : 0.0;
+      });
+      light[i] = thrust::reduce(thrust::cuda::par.on(stream), values, values + n);
+    }
+    return light[0] > 0 && light[1] > 0 ? light[0] / light[1] : 1.0;
+  }
+
   // Convolves a filled image with a kernel given by its transform. Also finds
   // where the light assumed for its missing pixels is more than `least`, and
   // takes those pixels out of the fit.
   void convolve(const Grid& g, const float* image, const uint8_t* missing, size_t n_missing,
-                const Complex* kernel, double least, double* to) {
+                const float* other, double factor, const Complex* kernel, double least,
+                double* to) {
     Complex* s = spectrum.of(g.frequencies());
     auto multiply = [&] {
       run(g.frequencies(), [=] __device__(size_t i) { s[i] = cuCmul(s[i], kernel[i]); });
@@ -397,7 +424,10 @@ struct SfftGpu {
     multiply();
     inverse(g, s, shape, [=] __device__(size_t i, double v) { to[i] = v; });
     if (n_missing == 0) return;
-    forward(g, shape, [=] __device__(size_t i) { return missing[i] ? fabs(double(image[i])) : 0.0; },
+    forward(g, shape,
+            [=] __device__(size_t i) {
+              return missing[i] ? fmax(fabs(double(image[i])), fabs(factor * other[i])) : 0.0;
+            },
             s);
     multiply();
     uint8_t* fitted = fit.data();
@@ -442,13 +472,114 @@ struct SfftGpu {
     Grid g = grid_of(m.grid);
     double* to_science = matched_science.of(n);
     double* to_reference = matched_reference.of(n);
-    convolve(g, science, missing, n_missing, transform_kernel(g, m.reference_psf, kernel_spectra[0]),
-             m.science.sky_sigma, to_science);
-    convolve(g, reference, also_missing, n_also,
+    double ratio = n_missing + n_also > 0 ? brightness_ratio() : 1.0;
+    convolve(g, science, missing, n_missing, reference, ratio,
+             transform_kernel(g, m.reference_psf, kernel_spectra[0]), m.science.sky_sigma,
+             to_science);
+    convolve(g, reference, also_missing, n_also, science, 1.0 / ratio,
              transform_kernel(g, m.science_psf, kernel_spectra[0]), m.reference.sky_sigma,
              to_reference);
+    check(cudaMemcpyAsync(usable.of(n), fitted, n, cudaMemcpyDeviceToDevice, stream));
     *n_fitted = add_up(m, to_sums);
-    check(cudaStreamSynchronize(stream));
+  }
+
+  // An image convolved with a taper along both axes, without the pixels that
+  // cannot enter a fit.
+  const float* smooth(const double* image, const double* taper, int half, Buffer<float>& to) {
+    Shape s = shape;
+    size_t n = s.size();
+    const uint8_t* usable = this->usable.data();
+    double* lines = grid.of(n);
+    run(n, [=] __device__(size_t i) {
+      int y = i / s.nx, x = i % s.nx;
+      double sum = 0;
+      for (int k = max(half - y, 0); k <= min(2 * half, s.ny - 1 - y + half); k++) {
+        size_t from = size_t(y + k - half) * s.nx + x;
+        if (usable[from]) sum += taper[k] * image[from];
+      }
+      lines[i] = sum;
+    });
+    float* out = to.of(n);
+    run(n, [=] __device__(size_t i) {
+      int x = i % s.nx;
+      double sum = 0;
+      for (int k = max(half - x, 0); k <= min(2 * half, s.nx - 1 - x + half); k++)
+        sum += taper[k] * lines[i + k - half];
+      out[i] = sum;
+    });
+    return out;
+  }
+
+  void refit(const SfftMatch& m, const SfftChanges& c, double* to_sums, int64_t* n_fitted) {
+    subtract_reference(c.kernels, c.background);
+    Shape s = shape;
+    size_t n = s.size();
+    const double* taper = upload(kernel, c.taper, c.n_taper);
+    const float* light = smooth(matched_science.data(), taper, c.n_taper / 2, smooth_light);
+    const float* d = smooth(difference.data(), taper, c.n_taper / 2, smooth_difference);
+    const float *science = science_variance.data(), *reference = reference_variance.data();
+    const uint8_t* usable = this->usable.data();
+    double a = c.variances[0], b = c.variances[1], share = c.share;
+
+    double* shares = grid.of(n);
+    run(n, [=] __device__(size_t i) {
+      double of = light[i];
+      bool bright = usable[i] && share * of * of > a * science[i] + b * reference[i];
+      shares[i] = bright ? double(d[i]) / of : NAN;
+    });
+    auto policy = thrust::cuda::par.on(stream);
+    size_t bright = thrust::remove_if(policy, shares, shares + n,
+                                      [=] __device__(double v) { return isnan(v); }) -
+                    shares;
+    double usual = 0;
+    if (bright > size_t(c.usable) / 100) {
+      auto median = [&] {
+        thrust::sort(policy, shares, shares + bright);
+        double value;
+        download(&value, shares + bright / 2, 1);
+        check(cudaStreamSynchronize(stream));
+        return value;
+      };
+      double middle = usual = median();
+      run(bright, [=] __device__(size_t i) { shares[i] = fabs(shares[i] - middle); });
+      share = std::max(share, std::pow(c.unusual * median(), 2));
+    }
+
+    uint8_t* changed = given_missing.of(n);
+    run(n, [=] __device__(size_t i) {
+      double of = light[i], by = d[i] - usual * of;
+      changed[i] = by * by > a * science[i] + b * reference[i] + share * of * of;
+    });
+    // How far each pixel is from a change along its row, up to one more than
+    // the reach.
+    int* across = holes.of(n);
+    int reach = c.reach;
+    run(n, [=] __device__(size_t i) {
+      int x = i % s.nx, distance = 0;
+      auto at = [&](int x) { return x >= 0 && x < s.nx && changed[i / s.nx * s.nx + x]; };
+      while (distance <= reach && !at(x - distance) && !at(x + distance)) distance++;
+      across[i] = distance;
+    });
+    uint8_t* fitted = fit.data();
+    uint8_t* kept = given_sources.of(n);
+    run(n, [=] __device__(size_t i) {
+      int y = i / s.nx, x = i % s.nx;
+      bool keep = usable[i];
+      for (int row = max(y - reach, 0); keep && row <= min(y + reach, s.ny - 1); row++) {
+        int distance = across[size_t(row) * s.nx + x];
+        keep = distance * distance + (row - y) * (row - y) > reach * reach;
+      }
+      kept[i] = keep;
+    });
+    size_t differ = thrust::inner_product(policy, kept, kept + n, fitted, size_t(0),
+                                          thrust::plus<size_t>(), thrust::not_equal_to<uint8_t>());
+    size_t left = thrust::reduce(policy, kept, kept + n, size_t(0));
+    if (differ <= size_t(c.settled) || 2 * left < size_t(c.usable)) {
+      *n_fitted = -1;
+      return;
+    }
+    check(cudaMemcpyAsync(fitted, kept, n, cudaMemcpyDeviceToDevice, stream));
+    *n_fitted = add_up(m, to_sums);
   }
 
   size_t add_up(const SfftMatch& m, double* to_sums) {
@@ -513,7 +644,7 @@ struct SfftGpu {
   }
 
   void subtract(const SfftSubtract& d, float* to_image, float* to_variance, float* to_science) {
-    subtract_reference(d);
+    subtract_reference(d.kernels, d.background);
     Grid g = grid_of(d.grid);
     const double* filter = make_filter(g, d);
     size_t n = shape.size();
@@ -540,11 +671,11 @@ struct SfftGpu {
     check(cudaStreamSynchronize(stream));
   }
 
-  void subtract_reference(const SfftSubtract& d) {
+  void subtract_reference(const double* to_kernels, const double* to_factors) {
     Shape s = shape;
     int hw = half_width, side = 2 * hw + 1, n_planes = planes, n_background = backgrounds;
-    const double* kernel = upload(kernels, d.kernels, size_t(n_planes) * side * side);
-    const double* factor = upload(factors, d.background, n_background);
+    const double* kernel = upload(kernels, to_kernels, size_t(n_planes) * side * side);
+    const double* factor = upload(factors, to_factors, n_background);
     const double *plane_y = this->plane_y.data(), *plane_x = this->plane_x.data();
     const double *background_y = this->background_y.data(), *background_x = this->background_x.data();
     const double *science = matched_science.data(), *reference = matched_reference.data();
@@ -669,6 +800,11 @@ const char* sfft_error() { return last_error.c_str(); }
 
 int32_t sfft_match(SfftGpu* gpu, const SfftMatch* match, double* sums, int64_t* fitted) {
   return attempt(gpu, [&] { gpu->match(*match, sums, fitted); });
+}
+
+int32_t sfft_refit(SfftGpu* gpu, const SfftMatch* match, const SfftChanges* changes, double* sums,
+                   int64_t* fitted) {
+  return attempt(gpu, [&] { gpu->refit(*match, *changes, sums, fitted); });
 }
 
 int32_t sfft_matched(SfftGpu* gpu, double* reference, double* science, uint8_t* fitted) {

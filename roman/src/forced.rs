@@ -307,6 +307,7 @@ impl Pair {
             &reference.view(template, template.fit.view()),
             Some(&to_template),
             Interpolation::Bilinear,
+            None,
         )?;
 
         const SIDE: usize = 2 * REACH as usize + 1;

@@ -6,7 +6,9 @@ use ndarray::Array2;
 use numpy::{IntoPyArray, PyArray2, PyReadonlyArray2};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use sfft::{Basis, Error, Interpolation, Mapping, Model, PairDifference, Scaling, Wcs};
+use sfft::{
+    Basis, Changes, Error, Interpolation, Mapping, Model, PairDifference, Scaling, Selection, Wcs,
+};
 
 fn to_python(error: Error) -> PyErr {
     match error {
@@ -75,6 +77,9 @@ struct Difference {
     /// The number of pixels that the fit used.
     #[pyo3(get)]
     fitted: usize,
+    /// The number that it left out as they changed.
+    #[pyo3(get)]
+    changed: usize,
     rest: PairDifference<f32>,
 }
 
@@ -117,6 +122,7 @@ fn subtract(
     scale_degree: usize,
     background_degree: Option<usize>,
     lanczos: bool,
+    changes: Option<(f64, f64)>,
     gpu: Option<&Gpu>,
 ) -> PyResult<Difference> {
     let polynomial = |degree| Basis::Polynomial { degree };
@@ -141,17 +147,19 @@ fn subtract(
             ));
         }
     };
+    let changes = changes.map(|(sigma, share)| Changes { sigma, share });
     let (a, b) = (science.view(), reference.view());
     let shape = a.image.dim();
     // Other Python threads go on meanwhile.
     let result = py.detach(|| {
         let map = mapping.map(|(from, to)| Mapping::between(&from, &to, shape));
+        let (map, changes) = (map.as_ref(), changes.as_ref());
         match gpu {
             Some(gpu) => {
                 let mut gpu = gpu.0.lock().unwrap_or_else(|broken| broken.into_inner());
-                gpu.subtract_pair(&model, &a, &b, map.as_ref(), interpolation)
+                gpu.subtract_pair(&model, &a, &b, map, interpolation, changes)
             }
-            None => sfft::subtract_pair(&model, &a, &b, map.as_ref(), interpolation),
+            None => sfft::subtract_pair(&model, &a, &b, map, interpolation, changes),
         }
     });
     let mut rest = result.map_err(to_python)?;
@@ -163,8 +171,29 @@ fn subtract(
         variance: take(|d| &mut d.variance),
         science: take(|d| &mut d.science),
         fitted: rest.fitted,
+        changed: rest.changed,
         rest,
     })
+}
+
+#[pyfunction]
+fn find_sources<'py>(
+    py: Python<'py>,
+    image: PyReadonlyArray2<'py, f32>,
+    sky_sigma: f64,
+    psf: PyReadonlyArray2<'py, f64>,
+    threshold: f64,
+    saturation: Option<f64>,
+    exclude: Vec<[f64; 2]>,
+) -> PyResult<Bound<'py, PyArray2<bool>>> {
+    let (image, psf) = (image.as_array(), psf.as_array());
+    let selection = Selection {
+        threshold,
+        saturation,
+        exclude: &exclude,
+    };
+    let sources = py.detach(|| sfft::find_sources(image, sky_sigma, psf, &selection));
+    Ok(sources.map_err(to_python)?.into_pyarray(py))
 }
 
 #[pymodule]
@@ -172,5 +201,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Gpu>()?;
     m.add_class::<Difference>()?;
     m.add_function(wrap_pyfunction!(device_count, m)?)?;
+    m.add_function(wrap_pyfunction!(find_sources, m)?)?;
     m.add_function(wrap_pyfunction!(subtract, m)?)
 }

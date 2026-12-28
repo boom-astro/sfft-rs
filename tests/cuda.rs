@@ -5,7 +5,8 @@
 use ndarray::{Array2, ArrayView2, s};
 use sfft::cuda::{Gpu, device_count};
 use sfft::{
-    Basis, Exposure, Interpolation, Mapping, Model, PairDifference, Scaling, near, subtract_pair,
+    Basis, Changes, Exposure, Interpolation, Mapping, Model, PairDifference, Scaling, near,
+    subtract_pair,
 };
 
 /// Repeatable noise, by xorshift and Box and Muller's transform.
@@ -86,6 +87,8 @@ impl Image {
     }
 }
 
+const SINGULAR: &str = "a nearly singular fit";
+
 /// The largest difference between two images, in units of the noise. Their
 /// missing pixels must be the same.
 fn apart(a: &Array2<f32>, b: &Array2<f32>, variance: ArrayView2<f32>) -> f32 {
@@ -100,7 +103,11 @@ fn apart(a: &Array2<f32>, b: &Array2<f32>, variance: ArrayView2<f32>) -> f32 {
 }
 
 fn check(gpu: &PairDifference<f32>, cpu: &PairDifference<f32>, psf: ArrayView2<f64>, case: &str) {
-    assert_eq!(gpu.fitted, cpu.fitted, "{case}");
+    assert_eq!(
+        (gpu.fitted, gpu.changed),
+        (cpu.fitted, cpu.changed),
+        "{case}"
+    );
     let image = apart(&gpu.image, &cpu.image, cpu.variance.view());
     let science = apart(&gpu.science, &cpu.science, cpu.variance.view());
     let mut variance = &gpu.variance / &cpu.variance - 1.0;
@@ -115,7 +122,9 @@ fn check(gpu: &PairDifference<f32>, cpu: &PairDifference<f32>, psf: ArrayView2<f
     println!(
         "{case}: image {image:.1e} science {science:.1e} variance {variance:.1e} PSF {psfs:.1e}"
     );
-    assert!(image < 1e-3 && science < 1e-3, "{case}");
+    // A nearly singular fit magnifies the last digits of the images.
+    let least = if case == SINGULAR { 1e-2 } else { 1e-3 };
+    assert!(image < least && science < least, "{case}");
     assert!(variance < 1e-5 && psfs < 1e-8, "{case}");
 }
 
@@ -172,7 +181,7 @@ fn a_gpu_gives_the_same_differences() {
         ),
         // The GPU leaves this fit to the CPU.
         (
-            "a nearly singular fit",
+            SINGULAR,
             (420, 400),
             [2.6, 2.5],
             Some(bilinear),
@@ -206,16 +215,24 @@ fn a_gpu_gives_the_same_differences() {
             })
             .collect();
         let there: Vec<_> = stars.iter().map(|&(at, f)| (turn(at), f / 0.8)).collect();
-        let science = Image::new(shape, &stars, widths[0], 1.4);
+        // Some of them are brighter in the science image.
+        let mut now = stars.clone();
+        let brighter = now.iter_mut().filter(|s| s.1 > 1000.0).step_by(9);
+        brighter.for_each(|star| star.1 *= 1.5);
+        let science = Image::new(shape, &now, widths[0], 1.4);
         let reference = Image::new(shape, &there, widths[1], 1.0);
         let map = interpolation.map(|_| Mapping::new(shape, |p| Some(turn(p))));
         let (a, b) = (science.exposure(), reference.exposure());
         let interpolation = interpolation.unwrap_or_default();
-        let on_cpu = subtract_pair(&model, &a, &b, map.as_ref(), interpolation).unwrap();
-        // Twice, for what is kept from one pair to the next.
-        for _ in 0..2 {
-            let on_gpu = gpu.subtract_pair(&model, &a, &b, map.as_ref(), interpolation);
-            check(&on_gpu.unwrap(), &on_cpu, science.psf.view(), case);
+        for changes in [None, Some(&Changes::default())] {
+            let map = map.as_ref();
+            let on_cpu = subtract_pair(&model, &a, &b, map, interpolation, changes).unwrap();
+            assert_eq!(on_cpu.changed > 100, changes.is_some(), "{case}");
+            // Twice, for what is kept from one pair to the next.
+            for _ in 0..2 {
+                let on_gpu = gpu.subtract_pair(&model, &a, &b, map, interpolation, changes);
+                check(&on_gpu.unwrap(), &on_cpu, science.psf.view(), case);
+            }
         }
     }
 }

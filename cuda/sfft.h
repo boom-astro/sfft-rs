@@ -51,6 +51,28 @@ struct SfftMatch {
   int64_t grid[2];
 };
 
+struct SfftChanges {
+  // One kernel for each plane, then the factors of the background's terms.
+  const double* kernels;
+  const double* background;
+  // What to convolve the images with along both axes, of an odd length.
+  const double* taper;
+  int64_t n_taper;
+  // A change is then a difference, less the usual one of bright sources, whose
+  // square is more than the sum of these times the images' variances and of
+  // `share` times the square of the science image. `share` is at least the
+  // square of `unusual` times the usual scatter of bright sources.
+  double variances[2];
+  double share;
+  double unusual;
+  // The pixels around a change that go with it.
+  int64_t reach;
+  // The pixels of the first fit, of which at least half must stay.
+  int64_t usable;
+  // The change of the pixels for which another fit is not worth it.
+  int64_t settled;
+};
+
 struct SfftSubtract {
   // One kernel for each plane, then the factors of the background's terms.
   const double* kernels;
@@ -75,7 +97,12 @@ SFFT_API const char* sfft_error();
 // over them the products of every pair of the system's images, the science
 // image last: the lower triangle, column by column.
 SFFT_API int32_t sfft_match(SfftGpu* gpu, const SfftMatch* match, double* sums, int64_t* fitted);
-// The convolved images and the fitted pixels of the last sfft_match.
+// Leaves out of the fit what changes the solution so far shows, and sums over
+// the other pixels of the last sfft_match, whose input it takes again. `fitted`
+// is -1, without any sums, if those are about the pixels of the last fit or too few.
+SFFT_API int32_t sfft_refit(SfftGpu* gpu, const SfftMatch* match, const SfftChanges* changes,
+                            double* sums, int64_t* fitted);
+// The convolved images and the pixels of the last fit.
 SFFT_API int32_t sfft_matched(SfftGpu* gpu, double* reference, double* science, uint8_t* fitted);
 // Subtracts the reference of the last sfft_match and decorrelates the noise.
 SFFT_API int32_t sfft_subtract(SfftGpu* gpu, const SfftSubtract* subtract, float* image,
