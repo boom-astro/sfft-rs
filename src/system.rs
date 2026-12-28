@@ -195,24 +195,30 @@ impl System {
         let columns = n + 1;
         let (pixels, exact) = self.sample(reference, weights, wanted);
         let mut sums = vec![0.0; columns * columns];
-        let mut rows = vec![0.0; CHUNK.min(pixels.len()) * columns];
+        let mut values = vec![0.0; CHUNK.min(pixels.len()) * columns];
         for pixels in pixels.chunks(CHUNK) {
-            let rows = &mut rows[..pixels.len() * columns];
-            rows.par_chunks_mut(columns)
-                .zip(pixels)
-                .for_each(|(row, &(position, weight))| {
-                    self.row(reference, position, &mut row[..n]);
-                    row[n] = science[position].value();
-                    row.iter_mut().for_each(|v| *v *= weight.sqrt());
+            let values = &mut values[..pixels.len() * columns];
+            let roots: Vec<f64> = pixels.iter().map(|(_, weight)| weight.sqrt()).collect();
+            values
+                .par_chunks_mut(pixels.len())
+                .enumerate()
+                .for_each(|(i, column)| {
+                    if i < n {
+                        self.column(reference, pixels, self.unknowns.get(i), column);
+                    } else {
+                        let positions = column.iter_mut().zip(pixels);
+                        positions.for_each(|(out, (p, _))| *out = science[*p].value());
+                    }
+                    column.iter_mut().zip(&roots).for_each(|(v, r)| *v *= r);
                 });
-            let rows = faer::MatRef::from_row_major_slice(rows, pixels.len(), columns);
+            let values = faer::MatRef::from_column_major_slice(values, pixels.len(), columns);
             triangular::matmul(
                 faer::MatMut::from_column_major_slice_mut(&mut sums, columns, columns),
                 triangular::BlockStructure::TriangularLower,
                 faer::Accum::Add,
-                rows.transpose(),
+                values.transpose(),
                 triangular::BlockStructure::Rectangular,
-                rows,
+                values,
                 triangular::BlockStructure::Rectangular,
                 1.0,
                 faer::get_global_parallelism(),
@@ -221,35 +227,36 @@ impl System {
         WeightedNormal::new(&sums, n, exact)
     }
 
-    /// The value of each of the system's images at one pixel.
-    fn row<P: Pixel>(&self, reference: ArrayView2<P>, [y, x]: [usize; 2], out: &mut [f64]) {
-        let side = self.unknowns.side;
-        let free = side * side - 1;
-        let (pixels, rest) = out.split_at_mut(self.unknowns.n_pixels());
-        let (scales, backgrounds) = rest.split_at_mut(self.unknowns.scaling);
-        let here = reference[[y, x]].value();
-        let center = self.unknowns.center();
-        for (column, a) in (0..side * side).filter(|a| *a != center).enumerate() {
-            let from = [
-                (y + side / 2).checked_sub(a / side),
-                (x + side / 2).checked_sub(a % side),
-            ];
-            let shifted = match from {
-                [Some(y), Some(x)] if y < self.shape[0] && x < self.shape[1] => {
-                    Some((reference[[y, x]].value(), y, x))
+    /// The values of one of the system's images at some pixels.
+    fn column<P: Pixel>(
+        &self,
+        reference: ArrayView2<P>,
+        pixels: &[([usize; 2], f64)],
+        unknown: Unknown,
+        out: &mut [f64],
+    ) {
+        let product = |plane: &Term, [y, x]: [usize; 2]| {
+            let value = reference.get([y, x]);
+            value.map_or(0.0, |v| v.value() * plane.y[y] * plane.x[x])
+        };
+        let positions = out.iter_mut().zip(pixels.iter().map(|(p, _)| *p));
+        match unknown {
+            Unknown::Pixel { term, pixel } => {
+                let (plane, m) = (&self.planes[term], self.half_width());
+                let (up, left) = (pixel / self.unknowns.side, pixel % self.unknowns.side);
+                for (out, [y, x]) in positions {
+                    let from = [(y + m).wrapping_sub(up), (x + m).wrapping_sub(left)];
+                    *out = product(plane, from) - product(plane, [y, x]);
                 }
-                _ => None,
-            };
-            for (k, plane) in self.planes[..self.unknowns.kernel].iter().enumerate() {
-                let there = shifted.map_or(0.0, |(v, y, x)| v * plane.y[y] * plane.x[x]);
-                pixels[k * free + column] = there - here * plane.y[y] * plane.x[x];
             }
-        }
-        for (out, plane) in scales.iter_mut().zip(&self.scaling) {
-            *out = here * self.planes[*plane].y[y] * self.planes[*plane].x[x];
-        }
-        for (out, term) in backgrounds.iter_mut().zip(&self.background) {
-            *out = term.y[y] * term.x[x];
+            Unknown::Scale { term } => {
+                let plane = &self.planes[self.scaling[term]];
+                positions.for_each(|(out, p)| *out = product(plane, p));
+            }
+            Unknown::Background { term } => {
+                let term = &self.background[term];
+                positions.for_each(|(out, [y, x])| *out = term.y[y] * term.x[x]);
+            }
         }
     }
 
