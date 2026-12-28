@@ -60,7 +60,7 @@ impl System {
     fn product<P: Pixel>(&self, term: &Term, image: Option<ArrayView2<P>>) -> Spectrum {
         self.fft.forward(|y, out| {
             if y >= self.shape[0] {
-                return;
+                return false;
             }
             let out = &mut out[..self.shape[1]];
             for (out, x) in out.iter_mut().zip(&term.x) {
@@ -71,6 +71,7 @@ impl System {
                     *out *= v.value();
                 }
             }
+            true
         })
     }
 
@@ -454,13 +455,7 @@ impl System {
     /// The sum over the image of `values` times each term.
     pub fn project<P: Pixel>(&self, planes: &[Spectrum], values: ArrayView2<P>) -> Vec<f64> {
         let m = self.half_width();
-        let spectrum = self.fft.forward(|y, out| {
-            if y < self.shape[0] {
-                for (out, v) in out.iter_mut().zip(values.row(y)) {
-                    *out = v.value();
-                }
-            }
-        });
+        let spectrum = self.fft.image(values);
         let shifted: Vec<Array2<f64>> = planes
             .iter()
             .map(|plane| self.fft.correlation(&spectrum, plane, m))
