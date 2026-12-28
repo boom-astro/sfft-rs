@@ -27,6 +27,8 @@ const CAMERA: Camera = Camera {
     sky_cell: 64,
     cutout: 1024,
     half_width: 2,
+    // Too few stars to fit a change to.
+    kernel_degree: 0,
     interpolation: Interpolation::Bilinear,
     // 0.6 arcseconds.
     farthest: 5.5,

@@ -87,6 +87,7 @@ fn image(sources: &[Source], origin: [usize; 2], shift: [f64; 2], seed: u64) -> 
             sky_cell: 64,
             cutout: 1024,
             half_width: 2,
+            kernel_degree: 0,
             interpolation: Interpolation::Bilinear,
             farthest: 5.5,
         },
