@@ -15,6 +15,11 @@ const DIM: f64 = 10.0;
 /// The distance to another source of more than this share of a star's brightness,
 /// and to a bad pixel.
 const ALONE: f64 = 10.0;
+/// Crowded images have too few such stars, but enough at one of these distances.
+const NEARER: [f64; 3] = [7.5, 6.0, 4.5];
+/// It takes so many stars once the light of their neighbours is taken out, as some of it
+/// remains.
+const PLENTY: usize = 200;
 const FAINT: f32 = 0.05;
 const CLEAN: f64 = 4.0;
 /// The share of a star's light in its brightest pixel, roughly, if it is as sharp
@@ -43,8 +48,61 @@ pub struct Star {
 /// image has its sky subtracted and is NaN where it has no value. Positions are
 /// good to a tenth of a pixel, and fluxes to a factor of two.
 pub fn find(image: ArrayView2<f32>, noise: f64, sources: &[Source], width: f64) -> Vec<Star> {
+    find_enough(image, noise, sources, width, ENOUGH)
+}
+
+/// More of the stars of a crowded image, with neighbours nearer to them.
+pub fn find_plenty(
+    image: ArrayView2<f32>,
+    noise: f64,
+    sources: &[Source],
+    width: f64,
+) -> Vec<Star> {
+    find_enough(image, noise, sources, width, PLENTY)
+}
+
+fn find_enough(
+    image: ArrayView2<f32>,
+    noise: f64,
+    sources: &[Source],
+    width: f64,
+    enough: usize,
+) -> Vec<Star> {
+    let crowded = are_crowded(sources, image.len(), width);
     let scale = scale(width);
-    let alone = isolated(sources, ALONE * scale);
+    let alone = room(sources, ALONE * scale);
+    let nearer = if crowded { &NEARER[..] } else { &[] };
+    let mut most = Vec::new();
+    for &distance in std::iter::once(&ALONE).chain(nearer) {
+        let alone = alone.iter().map(|room| *room >= distance * scale);
+        let stars = among(image, noise, sources, alone, width, enough);
+        if stars.len() > most.len() {
+            most = stars;
+        }
+        if most.len() >= enough {
+            break;
+        }
+    }
+    most
+}
+
+/// Whether a source of an image with this many pixels usually has another so near that
+/// it matters.
+pub fn are_crowded(sources: &[Source], pixels: usize, width: f64) -> bool {
+    let around = std::f64::consts::PI * (ALONE * scale(width)).powi(2);
+    sources.len() as f64 * around > pixels as f64
+}
+
+/// The stars among the sources that are `alone`.
+fn among(
+    image: ArrayView2<f32>,
+    noise: f64,
+    sources: &[Source],
+    alone: impl Iterator<Item = bool>,
+    width: f64,
+    enough: usize,
+) -> Vec<Star> {
+    let scale = scale(width);
     let (reach, clean) = (reach(scale), (CLEAN * scale).round() as usize);
     let peak_share = PEAK_SHARE * (SHARP / width).powi(2);
     // A wider star is as well measured with a lower peak.
@@ -71,14 +129,14 @@ pub fn find(image: ArrayView2<f32>, noise: f64, sources: &[Source], width: f64) 
         .collect();
     candidates.sort_by(|a, b| b.0.flux.total_cmp(&a.0.flux));
     let bright = |c: &(Star, f64)| c.0.flux * peak_share > least(BRIGHT);
-    let first = candidates.partition_point(bright).max(ENOUGH);
+    let first = candidates.partition_point(bright).max(enough);
     let skipped = (BRIGHTEST * first.min(candidates.len()) as f64) as usize;
     candidates.drain(..skipped);
     let Some(typical) = commonest(candidates.iter().take(first).map(|c| c.1)) else {
         return Vec::new();
     };
     candidates.retain(|(_, share)| (share - typical).abs() < 0.05);
-    candidates.truncate(candidates.partition_point(bright).max(ENOUGH));
+    candidates.truncate(candidates.partition_point(bright).max(enough));
     candidates.into_iter().map(|(star, _)| star).collect()
 }
 
@@ -86,8 +144,8 @@ pub fn find(image: ArrayView2<f32>, noise: f64, sources: &[Source], width: f64) 
 /// a Gaussian with the same peak; `None` without a bright one.
 pub fn width(image: ArrayView2<f32>, noise: f64) -> Option<f64> {
     let sources = sources(image, noise, 1.0);
-    let alone = isolated(&sources, ALONE);
-    let bright = sources.iter().zip(alone).filter(|(_, alone)| *alone);
+    let room = room(&sources, ALONE);
+    let bright = sources.iter().zip(room).filter(|(_, room)| *room >= ALONE);
     let widths: Vec<f64> = bright
         .filter_map(|(source, _)| {
             let [y, x] = source.at.map(|v| v.round() as usize);
@@ -181,20 +239,22 @@ fn smoothed(image: ArrayView2<f32>, taper: &[f32]) -> Array2<f32> {
     out
 }
 
-/// Whether each source has none within a distance that matters next to it.
-fn isolated(sources: &[Source], distance: f64) -> Vec<bool> {
+/// How far each source is from the nearest that matters next to it, up to `most`.
+fn room(sources: &[Source], most: f64) -> Vec<f64> {
     // The order of the rows is that of the pixels the sources were found in.
     let row = |i: usize| sources[i].at[0];
     (0..sources.len())
         .into_par_iter()
         .map(|i| {
-            let near = |j: &usize| (row(*j) - row(i)).abs() < distance + 2.0;
-            let close = |j: usize| {
+            let near = |j: &usize| (row(*j) - row(i)).abs() < most + 2.0;
+            let distance = |j: usize| {
                 let [dy, dx] = [0, 1].map(|k| sources[i].at[k] - sources[j].at[k]);
-                sources[j].height > FAINT * sources[i].height && dy.hypot(dx) < distance
+                let matters = sources[j].height > FAINT * sources[i].height;
+                matters.then(|| dy.hypot(dx))
             };
-            !(0..i).rev().take_while(near).any(close)
-                && !(i + 1..sources.len()).take_while(near).any(close)
+            let before = (0..i).rev().take_while(near).filter_map(distance);
+            let after = (i + 1..sources.len()).take_while(near).filter_map(distance);
+            before.chain(after).fold(most, f64::min)
         })
         .collect()
 }
