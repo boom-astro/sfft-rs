@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
@@ -70,6 +71,10 @@ CREATE TABLE IF NOT EXISTS forced (
     flux REAL NOT NULL, error REAL NOT NULL, PRIMARY KEY (object, image)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS forced_image ON forced (image);
+CREATE TABLE IF NOT EXISTS retired (
+    id INTEGER PRIMARY KEY, object INTEGER REFERENCES objects
+);
+CREATE INDEX IF NOT EXISTS retired_object ON retired (object);
 ";
 
 /// A part of the sky between two right ascensions and two declinations, in degrees.
@@ -253,6 +258,106 @@ impl Store {
         }
         work.commit()?;
         Ok(new.len())
+    }
+
+    /// Gives objects the numbers that they have in an earlier store, and other objects and
+    /// all detections numbers that it does not use. Each takes that of the nearest, one to
+    /// one. Earlier objects that are now one keep the first of their numbers, to which the
+    /// others lead. Gives how many objects take an earlier number.
+    pub fn follow(&mut self, earlier: &Store) -> Result<usize, Error> {
+        let work = self.db.transaction()?;
+        let mine = objects(&work)?;
+        let mut pairs = Vec::new();
+        for (id, at, weight) in &mine {
+            let error2 = |weight: f64| 1.0 / (weight * 3600.0 * 3600.0);
+            for (far, (old, _, other)) in near(&earlier.db, *at, 2.0 * SAME)? {
+                if far <= same((error2(*weight) + error2(other)).sqrt()) {
+                    pairs.push((far, *id, old));
+                }
+            }
+        }
+        pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // The object that each earlier one is now, first by the pairs.
+        let (mut number, mut now) = (HashMap::new(), HashMap::new());
+        for (_, id, old) in &pairs {
+            if !number.contains_key(id) && !now.contains_key(old) {
+                number.insert(*id, *old);
+                now.insert(*old, *id);
+            }
+        }
+        let kept = number.len();
+        for (_, id, old) in &pairs {
+            now.entry(*old).or_insert(*id);
+        }
+        for (old, id) in &now {
+            number
+                .entry(*id)
+                .and_modify(|n: &mut i64| *n = (*n).min(*old));
+        }
+        let leads: HashMap<i64, i64> = now.iter().map(|(old, id)| (*old, number[id])).collect();
+        // The last number of each part that the earlier store used, and that any did.
+        let mut used: HashMap<i64, [i64; 2]> = HashMap::new();
+        for (id, ..) in &mine {
+            let part = part_of(*id);
+            if let Entry::Vacant(none) = used.entry(part) {
+                let before = last(&earlier.db, "objects", part)?;
+                none.insert([before, before.max(last(&work, "objects", part)?)]);
+            }
+            if let (Entry::Vacant(free), Some([before, last])) =
+                (number.entry(*id), used.get_mut(&part))
+            {
+                *last += i64::from(id <= before);
+                free.insert(if id <= before { *last } else { *id });
+            }
+        }
+        work.execute_batch(
+            "PRAGMA defer_foreign_keys = ON;
+             CREATE TEMP TABLE number (id INTEGER PRIMARY KEY, now INTEGER NOT NULL);",
+        )?;
+        for (id, now) in &number {
+            let mut put = work.prepare_cached("INSERT INTO number VALUES (?1, ?2)")?;
+            put.execute([id, now])?;
+        }
+        // Through negative numbers, so that no two are the same on the way.
+        work.execute_batch(
+            "UPDATE objects SET id = -(SELECT now FROM number n WHERE n.id = objects.id);
+             UPDATE objects SET id = -id;
+             UPDATE sources SET object = (SELECT now FROM number n WHERE n.id = object);
+             UPDATE forced SET object = -(SELECT now FROM number n WHERE n.id = object);
+             UPDATE forced SET object = -object;
+             UPDATE retired SET object = (SELECT now FROM number n WHERE n.id = object);
+             DROP TABLE number;",
+        )?;
+        let retire = |id: i64, object: Option<i64>| {
+            let sql = "INSERT INTO retired VALUES (?1, ?2) ON CONFLICT DO NOTHING";
+            work.prepare_cached(sql)?.execute(params![id, object])?;
+            Ok::<(), Error>(())
+        };
+        for (old, ..) in objects(&earlier.db)? {
+            let now = leads.get(&old).copied();
+            if now != Some(old) {
+                retire(old, now)?;
+            }
+        }
+        let mut ask = earlier.db.prepare("SELECT id, object FROM retired")?;
+        let old = ask.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        for old in old {
+            let (id, object): (i64, Option<i64>) = old?;
+            retire(id, object.and_then(|object| leads.get(&object).copied()))?;
+        }
+        let sql = "SELECT DISTINCT (id - ?1 - 1) / ?2 FROM sources";
+        let mut ask = work.prepare(sql)?;
+        let parts = ask.query_map([FIRST, PART], |row| row.get(0))?;
+        for part in parts.collect::<Result<Vec<i64>, _>>()? {
+            let before = FIRST + PART * part;
+            let used = last(&earlier.db, "sources", part)? - before;
+            let sql = "UPDATE sources SET id = -(id + ?1) WHERE id > ?2 AND id <= ?2 + ?3";
+            work.execute(sql, [used, before, PART])?;
+        }
+        work.execute("UPDATE sources SET id = -id", [])?;
+        drop(ask);
+        work.commit()?;
+        Ok(kept)
     }
 
     /// Links what registered images show in an area, as `add` does with new images, and
@@ -481,11 +586,31 @@ fn points(db: &Connection, object: i64) -> Result<Vec<Point>, Error> {
 }
 
 fn next(db: &Connection, table: &str) -> Result<i64, Error> {
-    let sql = format!(
-        "SELECT coalesce(max(id), {FIRST} + {PART} * (SELECT user_version FROM pragma_user_version))
-         + 1 FROM {table}"
-    );
-    Ok(db.prepare_cached(&sql)?.query_row([], |row| row.get(0))?)
+    let part = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    Ok(last(db, table, part)? + 1)
+}
+
+/// The last number of a part that a table has used, or the one before its first.
+fn last(db: &Connection, table: &str, part: i64) -> Result<i64, Error> {
+    let before = FIRST + PART * part;
+    let of = |table: &str| {
+        let sql = format!(
+            "SELECT id FROM {table} WHERE id > ?1 AND id <= ?1 + {PART} ORDER BY id DESC LIMIT 1"
+        );
+        let mut ask = db.prepare_cached(&sql)?;
+        let last = ask.query_row([before], |row| row.get(0)).optional()?;
+        Ok::<i64, Error>(last.unwrap_or(before))
+    };
+    Ok(if table == "objects" {
+        of(table)?.max(of("retired")?)
+    } else {
+        of(table)?
+    })
+}
+
+/// The part of the sky that a number was given for.
+fn part_of(id: i64) -> i64 {
+    (id - FIRST - 1).div_euclid(PART)
 }
 
 fn insert_image(work: &Transaction, path: &Path, header: &Header) -> Result<Stored, Error> {
@@ -541,6 +666,11 @@ fn moved([ra, dec]: [f64; 2], [north, east]: [f64; 2]) -> [f64; 2] {
     [ra.rem_euclid(360.0), dec + north]
 }
 
+/// How far apart what is the same can be, by the error of the distance, in degrees.
+fn same(error: f64) -> f64 {
+    (SAME_SIGMA * error).clamp(SAME, 2.0 * SAME)
+}
+
 /// Degrees between positions close to each other.
 fn separation(a: [f64; 2], b: [f64; 2]) -> f64 {
     let east = (a[0] - b[0] + 540.0).rem_euclid(360.0) - 180.0;
@@ -561,21 +691,10 @@ fn link(
         .hypot(candidate.at_error[1])
         .hypot(0.05)
         * scale;
-    let near = (SAME_SIGMA * error).clamp(SAME, 2.0 * SAME);
+    let near = same(error);
     let zone = (sky[1] / ZONE).floor() as i64;
-    let width = near / sky[1].to_radians().cos().max(1e-6);
-    let sql = "SELECT id, ra, dec, weight FROM objects
-               WHERE zone BETWEEN ?1 AND ?2 AND ra BETWEEN ?3 AND ?4";
-    let range = params![zone - 1, zone + 1, sky[0] - width, sky[0] + width];
-    let mut ask = work.prepare_cached(sql)?;
-    let found = ask.query_map(range, |row| {
-        Ok((row.get(0)?, [row.get(1)?, row.get(2)?], row.get(3)?))
-    })?;
-    let found: Vec<(i64, [f64; 2], f64)> = found.collect::<Result<_, _>>()?;
-    let nearest = found
+    let nearest = self::near(work, sky, near)?
         .into_iter()
-        .map(|object| (separation(sky, object.1), object))
-        .filter(|(distance, _)| *distance <= near)
         .min_by(|a, b| a.0.total_cmp(&b.0));
     let weight = 1.0 / (error * 3600.0).powi(2);
     let object = match nearest {
@@ -631,6 +750,33 @@ fn images(work: &Transaction) -> Result<Vec<Stored>, Error> {
     let mut ask = work.prepare(&format!("SELECT {IMAGE} FROM images i"))?;
     let images = ask.query_map([], |row| stored(row, 0))?;
     Ok(images.collect::<Result<_, _>>()?)
+}
+
+/// The number, place and weight of an object.
+type Placed = (i64, [f64; 2], f64);
+
+/// The objects at most this far from a place, in degrees, and how far they are.
+fn near(db: &Connection, sky: [f64; 2], most: f64) -> Result<Vec<(f64, Placed)>, Error> {
+    let zone = (sky[1] / ZONE).floor() as i64;
+    let width = most / sky[1].to_radians().cos().max(1e-6);
+    let sql = "SELECT id, ra, dec, weight FROM objects
+               WHERE zone BETWEEN ?1 AND ?2 AND ra BETWEEN ?3 AND ?4";
+    let range = params![zone - 1, zone + 1, sky[0] - width, sky[0] + width];
+    let mut ask = db.prepare_cached(sql)?;
+    let found = ask.query_map(range, |row| {
+        Ok((row.get(0)?, [row.get(1)?, row.get(2)?], row.get(3)?))
+    })?;
+    let found: Vec<Placed> = found.collect::<Result<_, _>>()?;
+    let far = found.into_iter().map(|o| (separation(sky, o.1), o));
+    Ok(far.filter(|(far, _)| *far <= most).collect())
+}
+
+fn objects(db: &Connection) -> Result<Vec<Placed>, Error> {
+    let mut ask = db.prepare("SELECT id, ra, dec, weight FROM objects")?;
+    let all = ask.query_map([], |row| {
+        Ok((row.get(0)?, [row.get(1)?, row.get(2)?], row.get(3)?))
+    })?;
+    Ok(all.collect::<Result<_, _>>()?)
 }
 
 /// The objects of detections and where they are, by their numbers.
@@ -967,5 +1113,75 @@ mod tests {
         let at = moved([359.9999, 60.0], [0.0, 1e-4]);
         assert!((separation(at, [359.9999, 60.0]) - 1e-4).abs() < 1e-9);
         assert!(at[0] < 1.0);
+    }
+
+    /// A store with objects at these distances east, in arcseconds, seen once each.
+    fn stored_objects(part: u16, places: &[f64]) -> Store {
+        let store = Store::with(Connection::open_in_memory().unwrap()).unwrap();
+        store.part(part).unwrap();
+        let image = "INSERT INTO images VALUES (1, 'a', 'F158', 1, 0, 0, 0, 0, 0, 0, '')";
+        store.db.execute(image, []).unwrap();
+        for (i, east) in places.iter().enumerate() {
+            let [id, seen] = ["objects", "sources"].map(|t| next(&store.db, t).unwrap());
+            let sql = "INSERT INTO objects VALUES (?1, 0, ?2, 0, ?2, 0, 1e4)";
+            let at = 150.0 + east / 3600.0;
+            store.db.execute(sql, params![id, at]).unwrap();
+            let sql = "INSERT INTO sources VALUES
+                       (?1, ?2, 1, ?3, ?4, 0, ?4, 1, 1, 1, NULL, NULL, NULL, NULL)";
+            let row = params![seen, id, i as i64, at];
+            store.db.execute(sql, row).unwrap();
+            let sql = "INSERT INTO forced VALUES (?1, 1, ?2, 1)";
+            store.db.execute(sql, params![id, at]).unwrap();
+        }
+        store
+    }
+
+    #[test]
+    fn uncertain_objects_are_the_same_further_away() {
+        for (weight, kept) in [(1e4, 0), (800.0, 1)] {
+            let [first, mut second] = [0.0, 0.12].map(|east| stored_objects(3, &[east]));
+            for store in [&first, &second] {
+                let sql = "UPDATE objects SET weight = ?1";
+                store.db.execute(sql, [weight]).unwrap();
+            }
+            assert_eq!(second.follow(&first).unwrap(), kept);
+        }
+    }
+
+    #[test]
+    fn objects_keep_their_numbers_in_a_new_run() {
+        let at = |part: i64, i: i64| FIRST + PART * part + i;
+        let rows = |store: &Store, sql: &str| -> Vec<(i64, Option<i64>)> {
+            let mut ask = store.db.prepare(sql).unwrap();
+            let rows = ask.query_map([], |row| Ok((row.get(0)?, row.get(1)?)));
+            rows.unwrap().collect::<Result<_, _>>().unwrap()
+        };
+        let first = stored_objects(3, &[0.0, 5.08, 5.0, 20.0]);
+        let mut second = stored_objects(3, &[5.01, 9.0, 0.03]);
+        assert_eq!(second.follow(&first).unwrap(), 2);
+        // The rows are in the order of the detections, which have new numbers.
+        let linked = "SELECT id, object FROM sources ORDER BY candidate";
+        let sources = rows(&second, linked);
+        let of = |i, o| (at(3, i), Some(at(3, o)));
+        assert_eq!(sources, [of(5, 2), of(6, 5), of(7, 1)]);
+        let moved = "SELECT o.id, s.object FROM objects o JOIN sources s ON s.object = o.id
+                     JOIN forced f ON f.object = o.id WHERE o.ra = s.ra AND f.flux = s.ra";
+        assert_eq!(rows(&second, moved).len(), 3);
+        // Two objects became one with the first number, and nothing is left of another.
+        let retired = "SELECT id, object FROM retired ORDER BY id";
+        assert_eq!(rows(&second, retired), [of(3, 2), (at(3, 4), None)]);
+        assert_eq!(next(&second.db, "objects").unwrap(), at(3, 6));
+
+        // What was retired leads on, and no number is used again.
+        let mut third = stored_objects(4, &[5.0, 30.0]);
+        assert_eq!(third.follow(&second).unwrap(), 1);
+        let sources = rows(&third, linked);
+        assert_eq!(
+            sources,
+            [(at(4, 1), Some(at(3, 2))), (at(4, 2), Some(at(4, 2)))]
+        );
+        let gone = [1, 4, 5].map(|i| (at(3, i), None));
+        assert_eq!(rows(&third, retired), [gone[0], of(3, 2), gone[1], gone[2]]);
+        assert_eq!(next(&third.db, "objects").unwrap(), at(4, 3));
     }
 }
