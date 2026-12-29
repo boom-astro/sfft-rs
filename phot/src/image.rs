@@ -72,6 +72,9 @@ pub struct Camera {
     /// The degree of that kernel's change across the image.
     pub kernel_degree: usize,
     pub interpolation: Interpolation,
+    /// Whether stars are too sharp for `interpolation`, so that those of the templates are
+    /// taken out of both images before.
+    pub sharp: bool,
     /// How far a source may be from the position asked for.
     pub farthest: f64,
 }

@@ -29,6 +29,13 @@ const ZERO_POINT: f64 = 0.1;
 /// The least signal-to-noise ratio that a source is centred at.
 const CENTRED: f64 = 10.0;
 
+/// The width of the light of a galaxy around its nucleus.
+const HOST: f64 = 1.5;
+/// How far a star may be from where it was found, or from the source to be the source.
+const CLOSE: f64 = 1.0;
+/// The error of a star's flux next to the same star in another image.
+const INEXACT: f64 = 0.02;
+
 /// The flux of a source in one exposure less that in the templates.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Point {
@@ -124,9 +131,15 @@ pub fn light_curve(
         .filter(|(.., snr)| *snr >= CENTRED)
         .max_by(|a, b| a.2.total_cmp(&b.2))
         .and_then(|(placed, pair, _)| {
-            let at = pair.center(placed.exposure, placed.at(position)?)?;
+            let Exposure { psf, camera, .. } = placed.exposure;
+            let near = placed.at(position)?;
+            let at = pair.around.center(psf, near, camera.farthest)?;
             Some(placed.sky(at))
         });
+    let found = found.or_else(|| {
+        let stars = measured.iter().filter_map(|placed| placed.star(position));
+        stars.min_by(|a, b| a.1.total_cmp(&b.1)).map(|star| star.0)
+    });
     let offset = found.map(|found| separation(unit_vector(found), unit_vector(position)));
     let position = found.unwrap_or(position);
     LightCurve {
@@ -199,11 +212,20 @@ impl Placed<'_> {
         self.exposure.wcs.sky(at)
     }
 
+    /// The star of the templates that is the source, and how far it is from a position.
+    fn star(&self, position: [f64; 2]) -> Option<([f64; 2], f64)> {
+        let at = self.at(position)?;
+        let stars = self.pairs.iter().flat_map(|pair| &pair.stars);
+        let stars = stars.map(|star| (*star, (star[0] - at[0]).hypot(star[1] - at[1])));
+        let (star, distance) = stars.min_by(|a, b| a.1.total_cmp(&b.1))?;
+        let close = CLOSE * self.exposure.psf.scale();
+        (distance <= close).then(|| (self.sky(star), distance))
+    }
+
     fn subtract(&mut self, j: usize, template: &Exposure, tie: Option<Tie>, position: [f64; 2]) {
-        let shift = tie.map_or([0.0; 2], |tie| tie.shift);
         let pair = self
             .at(position)
-            .map(|at| Pair::new(self.exposure, j, template, shift, at));
+            .map(|at| Pair::new(self.exposure, j, template, tie, at));
         match pair {
             Some(Ok(pair)) => self.pairs.push(pair),
             _ => self.failed = true,
@@ -249,30 +271,59 @@ impl Placed<'_> {
 /// What the subtraction of a template leaves for the photometry.
 struct Pair {
     template: usize,
-    /// The difference around the source and its variance, NaN outside the image.
-    image: Array2<f64>,
-    variance: Array2<f64>,
-    /// The first pixel `[y, x]` of those on the detector.
-    first: [isize; 2],
-    /// The larger scale of the two PSFs.
-    wide: f64,
-    /// What the exposure's PSF is convolved with in the difference.
-    spread: Array2<f64>,
+    /// The difference around the source.
+    around: Around,
+    /// The light of the template's stars, which was taken out, and where they are.
+    steady: Around,
+    stars: Vec<[f64; 2]>,
     /// The flux scale of the exposure over that of the template.
     scale: f64,
 }
 
+/// The part of an image around a source.
+struct Around {
+    /// The pixels and their variance, NaN outside the image.
+    image: Array2<f64>,
+    variance: Array2<f64>,
+    /// The first pixel `[y, x]` of those on the detector.
+    first: [isize; 2],
+    /// The larger scale of the PSFs.
+    wide: f64,
+    /// What the exposure's PSF is convolved with in the image.
+    spread: Array2<f64>,
+}
+
 impl Pair {
-    /// `shift` is where the template has the exposure's stars, less where the
-    /// coordinates place them; the source is at `at` on the exposure.
+    /// The source is at `at` on the exposure.
     fn new(
         exposure: &Exposure,
         j: usize,
         template: &Exposure,
-        shift: [f64; 2],
+        tie: Option<Tie>,
         at: [f64; 2],
     ) -> Result<Pair, Error> {
         let shape = exposure.image.dim();
+        let shift = tie.map_or([0.0; 2], |tie| tie.shift);
+        let ratio = tie
+            .and_then(|tie| tie.ratio)
+            .filter(|r| r.1 >= STARS)
+            .map_or(1.0, |r| r.0);
+        // Resampling blurs a star by where it falls on the pixels, so the template's stars
+        // are taken out of both images first.
+        let mut rest = template.image.clone();
+        let mut steady = Array2::zeros(shape);
+        let mut stars = Vec::new();
+        let there = template.wcs.locate(exposure.wcs.direction(at));
+        let there = there.map(|q| [q[0] + shift[0], q[1] + shift[1]]);
+        let there = there.filter(|_| template.camera.sharp);
+        for (star, flux) in there.map_or(Vec::new(), |at| take_stars(&mut rest, template, at)) {
+            let direction = [star[0] - shift[0], star[1] - shift[1]];
+            let here = exposure.wcs.locate(template.wcs.direction(direction));
+            let here = here.ok_or_else(|| Error::Input("a star is not on the image".into()))?;
+            add_star(&mut steady, exposure, here, flux / ratio);
+            stars.push(here);
+        }
+        let left = &exposure.image - &steady;
         let corner = |e: &Exposure| e.origin.map(|o| o as f64);
         let (first, target) = (corner(exposure), corner(template));
         let to_template = Mapping::new(shape, |[y, x]| {
@@ -287,7 +338,12 @@ impl Pair {
             *source &= from[0].hypot(from[1]) > SOURCE * wide;
         }
         let science = Noise::new(exposure);
-        let reference = Noise::new(template);
+        let mut reference = Noise::new(template);
+        for (p, variance) in reference.variance.indexed_iter_mut() {
+            if template.image[p].is_nan() && !rest[p].is_nan() {
+                *variance = (template.noise * template.noise) as f32;
+            }
+        }
         let model = Model {
             half_width: exposure.camera.half_width,
             kernel: Basis::Polynomial {
@@ -299,53 +355,157 @@ impl Pair {
         };
         let matched = match_pair(
             &model,
-            &science.view(exposure, sources.view()),
-            &reference.view(template, template.fit.view()),
+            &science.view(exposure, left.view(), sources.view()),
+            &reference.view(template, rest.view(), template.fit.view()),
             Some(&to_template),
             exposure.camera.interpolation,
             None,
         )?;
 
-        // The sky around the source, wherever it is within a few pixels.
-        let reach = (SKY.end * wide).ceil() as isize + 2;
-        let side = 2 * reach as usize + 1;
-        let first = [0, 1].map(|i| at[i].round() as isize - reach);
-        // The part of the images around the source, which may lie near an edge.
-        let from = [0, 1].map(|i| first[i] - exposure.origin[i] as isize);
-        let range = |from: isize, n: usize| {
-            let on = |p: isize| p.clamp(0, n as isize) as usize;
-            on(from)..on(from + side as isize)
-        };
-        let (rows, columns) = (range(from[0], shape.0), range(from[1], shape.1));
+        let place = Place::new(exposure, at, wide);
+        let (rows, columns) = place.on(shape);
         let start = [rows.start, columns.start];
         let difference = matched.decorrelate_part(rows, columns)?;
-        let around = |image: &Array2<f32>| {
-            Array2::from_shape_fn((side, side), |(y, x)| {
-                let on = |p: usize, i: usize| {
-                    usize::try_from(p as isize + from[i] - start[i] as isize).ok()
-                };
-                let p = on(y, 0).zip(on(x, 1));
-                p.and_then(|p| image.get(p))
-                    .map_or(f64::NAN, |v| f64::from(*v))
-            })
-        };
         let middle = exposure.psf.reach().max(template.psf.reach());
         let mut point = Array2::zeros((2 * middle + 1, 2 * middle + 1));
         point[[middle, middle]] = 1.0;
         let middle = [shape.0, shape.1].map(|n| (n as f64 - 1.0) / 2.0);
         Ok(Pair {
             template: j,
-            image: around(&difference.image),
-            variance: around(&difference.variance),
-            first,
-            wide,
-            spread: difference.psf(point.view())?,
+            around: Around {
+                image: place.cut(&difference.image, start),
+                variance: place.cut(&difference.variance, start),
+                first: place.first,
+                wide,
+                spread: difference.psf(point.view())?,
+            },
+            steady: Around::of(exposure, &steady, at),
+            stars,
             scale: difference.solution.scale_at(middle),
         })
     }
 
     fn is_matching(&self) -> bool {
         (self.scale - 1.0).abs() <= SCALE
+    }
+
+    /// The flux of a source at a position on the detector and its error; `None`
+    /// if there are bad pixels under it.
+    fn flux(&self, psf: &Psf, at: [f64; 2]) -> Option<(f64, f64)> {
+        let (flux, error) = self.around.flux(psf, at)?;
+        let steady = self.steady.flux(psf, at).map_or(0.0, |(flux, _)| flux);
+        Some((flux, error.hypot(INEXACT * steady)))
+    }
+}
+
+/// Where the part of an image around a source is.
+struct Place {
+    first: [isize; 2],
+    side: usize,
+    /// The first pixel on the part of the image that is kept, and that one's.
+    from: [isize; 2],
+}
+
+impl Place {
+    fn new(exposure: &Exposure, at: [f64; 2], wide: f64) -> Place {
+        // The sky around the source, wherever it is within a few pixels.
+        let reach = (SKY.end * wide).ceil() as isize + 2;
+        let first = at.map(|at| at.round() as isize - reach);
+        Place {
+            first,
+            side: 2 * reach as usize + 1,
+            from: [0, 1].map(|i| first[i] - exposure.origin[i] as isize),
+        }
+    }
+
+    /// Its rows and columns on the image, whose edge may be near.
+    fn on(&self, shape: (usize, usize)) -> (std::ops::Range<usize>, std::ops::Range<usize>) {
+        let range = |from: isize, n: usize| {
+            let on = |p: isize| p.clamp(0, n as isize) as usize;
+            on(from)..on(from + self.side as isize)
+        };
+        (range(self.from[0], shape.0), range(self.from[1], shape.1))
+    }
+
+    /// Its pixels in an image that starts with this one.
+    fn cut(&self, image: &Array2<f32>, start: [usize; 2]) -> Array2<f64> {
+        Array2::from_shape_fn((self.side, self.side), |(y, x)| {
+            let on = |p: usize, i: usize| {
+                usize::try_from(p as isize + self.from[i] - start[i] as isize).ok()
+            };
+            let p = on(y, 0).zip(on(x, 1));
+            p.and_then(|p| image.get(p))
+                .map_or(f64::NAN, |v| f64::from(*v))
+        })
+    }
+}
+
+/// Takes the stars near a position out of an image of an exposure, and gives their
+/// positions and fluxes.
+fn take_stars(
+    image: &mut Array2<f32>,
+    exposure: &Exposure,
+    near: [f64; 2],
+) -> Vec<([f64; 2], f64)> {
+    let distance = |at: &[f64; 2]| (at[0] - near[0]).hypot(at[1] - near[1]);
+    let light = |at: &[f64; 2]| {
+        let p = [0, 1].map(|i| (at[i].round() as usize).checked_sub(exposure.origin[i]));
+        let light = p[0].zip(p[1]).and_then(|p| image.get(p));
+        light.copied().filter(|v| v.is_finite())
+    };
+    let sources = exposure.sources.iter();
+    let mut sources: Vec<([f64; 2], f32)> = sources
+        .filter(|at| distance(at) <= exposure.camera.farthest)
+        .filter_map(|at| Some((*at, light(at)?)))
+        .collect();
+    sources.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let mut stars = Vec::new();
+    for (at, _) in sources {
+        let around = Around::of(exposure, image, at);
+        if let Some((at, flux)) = around.star(exposure, at) {
+            add_star(image, exposure, at, -flux);
+            // The bad pixels that are left are not under it, so they hide little but its light.
+            for ((y, x), v) in image.indexed_iter_mut() {
+                let from = [
+                    (y + exposure.origin[0]) as f64 - at[0],
+                    (x + exposure.origin[1]) as f64 - at[1],
+                ];
+                if v.is_nan() && from[0].hypot(from[1]) <= 2.0 * CLEAN * exposure.psf.scale() {
+                    *v = 0.0;
+                }
+            }
+            stars.push((at, flux));
+        }
+    }
+    stars
+}
+
+/// Adds a star to an image of an exposure.
+fn add_star(image: &mut Array2<f32>, exposure: &Exposure, at: [f64; 2], flux: f64) {
+    let near = at.map(f64::round);
+    let stamp = exposure.psf.stamp([at[0] - near[0], at[1] - near[1]]);
+    let reach = exposure.psf.reach() as isize;
+    let first = [0, 1].map(|i| near[i] as isize - reach - exposure.origin[i] as isize);
+    for ((y, x), light) in stamp.indexed_iter() {
+        let p = [first[0] + y as isize, first[1] + x as isize].map(|p| usize::try_from(p).ok());
+        if let Some(v) = p[0].zip(p[1]).and_then(|p| image.get_mut(p)) {
+            *v += (flux * light) as f32;
+        }
+    }
+}
+
+impl Around {
+    /// The part of an image with the pixels of an exposure.
+    fn of(exposure: &Exposure, image: &Array2<f32>, at: [f64; 2]) -> Around {
+        let wide = exposure.psf.scale();
+        let place = Place::new(exposure, at, wide);
+        Around {
+            image: place.cut(image, [0; 2]),
+            variance: place.cut(&exposure.error, [0; 2]).mapv(|e| e * e),
+            first: place.first,
+            wide,
+            spread: Array2::ones((1, 1)),
+        }
     }
 
     /// The position on the detector of a pixel of the kept part.
@@ -361,13 +521,38 @@ impl Pair {
     fn flux(&self, psf: &Psf, at: [f64; 2]) -> Option<(f64, f64)> {
         let sky = self.sky(at)?;
         let (mut top, mut bottom, mut noise) = (0.0, 0.0, 0.0);
-        for (p, model) in self.model(psf, at) {
+        for (p, model) in self.model(psf, at, &self.spread) {
             top += model * (self.image.get(p)? - sky);
             bottom += model * model;
             noise += model * model * self.variance.get(p)?;
         }
         let (flux, error) = (top / bottom, noise.sqrt() / bottom);
         (flux.is_finite() && error > 0.0).then_some((flux, error))
+    }
+
+    /// The position and the flux of the star or nucleus at a position, without the light
+    /// of a galaxy around it.
+    fn star(&self, exposure: &Exposure, near: [f64; 2]) -> Option<([f64; 2], f64)> {
+        let psf = &exposure.psf;
+        let at = self.center(psf, near, CLOSE * self.wide)?;
+        let (mut flux, error) = self.flux(psf, at)?;
+        let sky = self.sky(at)?;
+        let reach = (3.0 * HOST * self.wide).ceil() as i32;
+        let blur = Array2::from_shape_fn([2 * reach as usize + 1; 2], |(y, x)| {
+            let from = [y, x].map(|v| f64::from(v as i32 - reach) / (HOST * self.wide));
+            (-0.5 * (from[0] * from[0] + from[1] * from[1])).exp()
+        });
+        let host = self.model(psf, at, &(&blur / blur.sum()));
+        let (mut a, mut b) = ([0.0; 3], [0.0; 2]);
+        for ((p, star), (_, host)) in self.model(psf, at, &self.spread).into_iter().zip(host) {
+            let v = self.image[p] - sky;
+            a = [a[0] + star * star, a[1] + star * host, a[2] + host * host];
+            b = [b[0] + star * v, b[1] + host * v];
+        }
+        if a[0] * b[1] > a[1] * b[0] {
+            flux = (a[2] * b[0] - a[1] * b[1]) / (a[0] * a[2] - a[1] * a[1]);
+        }
+        (flux > CENTRED * error).then_some((at, flux))
     }
 
     /// The level around a source; `None` if there are bad pixels under it.
@@ -389,13 +574,13 @@ impl Pair {
 
     /// The pixels that a flux is fitted in and the PSF there of a source at a
     /// position on the detector.
-    fn model(&self, psf: &Psf, at: [f64; 2]) -> Vec<([usize; 2], f64)> {
+    fn model(&self, psf: &Psf, at: [f64; 2], spread: &Array2<f64>) -> Vec<([usize; 2], f64)> {
         let nearest = at.map(f64::round);
         let stamp = psf.stamp([at[0] - nearest[0], at[1] - nearest[1]]);
-        let middle = (self.spread.nrows() / 2) as isize;
+        let middle = (spread.nrows() / 2) as isize;
         let reach = psf.reach() as isize;
         let value = |dy: isize, dx: isize| -> f64 {
-            self.spread
+            spread
                 .indexed_iter()
                 .filter_map(|((y, x), spread)| {
                     let from = [dy - (y as isize - middle), dx - (x as isize - middle)];
@@ -415,9 +600,8 @@ impl Pair {
             .collect()
     }
 
-    /// Where the source nearest to a position on the detector is.
-    fn center(&self, exposure: &Exposure, near: [f64; 2]) -> Option<[f64; 2]> {
-        let (psf, farthest) = (&exposure.psf, exposure.camera.farthest);
+    /// Where the brightest source near a position on the detector is.
+    fn center(&self, psf: &Psf, near: [f64; 2], farthest: f64) -> Option<[f64; 2]> {
         let sky = self.sky(near)?;
         let distance = |at: [f64; 2]| (at[0] - near[0]).hypot(at[1] - near[1]);
         let (peak, _) = self
@@ -428,13 +612,13 @@ impl Pair {
         let mut at = self.place(peak);
         const STEP: f64 = 0.05;
         for _ in 0..20 {
-            let model = self.model(psf, at);
+            let model = self.model(psf, at, &self.spread);
             let nearest = at.map(f64::round);
             // Within half a pixel, so that the model stays on the same pixels.
             let moved = |i: usize, by: f64| {
                 let mut to = at;
                 to[i] = (at[i] + by).clamp(nearest[i] - 0.499, nearest[i] + 0.499);
-                (to[i], self.model(psf, to))
+                (to[i], self.model(psf, to, &self.spread))
             };
             let slopes = [0, 1].map(|i| {
                 let ((from, low), (to, high)) = (moved(i, -STEP), moved(i, STEP));
@@ -484,10 +668,11 @@ impl Noise {
     fn view<'a>(
         &'a self,
         from: &'a Exposure,
+        image: ArrayView2<'a, f32>,
         sources: ArrayView2<'a, bool>,
     ) -> sfft::Exposure<'a, f32> {
         sfft::Exposure {
-            image: from.image.view(),
+            image,
             variance: self.variance.view(),
             psf: self.psf.view(),
             sky_sigma: from.noise,

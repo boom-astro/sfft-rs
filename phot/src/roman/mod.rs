@@ -32,6 +32,7 @@ const CAMERA: Camera = Camera {
     // Too few stars to fit a change to.
     kernel_degree: 0,
     interpolation: Interpolation::Bilinear,
+    sharp: true,
     // 0.6 arcseconds.
     farthest: 5.5,
 };
