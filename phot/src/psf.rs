@@ -3,7 +3,7 @@
 use ndarray::{Array2, ArrayView2};
 use rayon::prelude::*;
 
-use crate::stars::Star;
+use crate::stars::{Source, Star};
 use crate::{Error, Light};
 
 /// The width of Roman's stars, in pixels.
@@ -26,6 +26,14 @@ const VARIATION: f64 = 0.02;
 const BEND: f64 = 1.0;
 /// Pixels this many errors from the PSF belong to another source.
 const OUTLIER: f64 = 5.0;
+/// How often the light of stars' neighbours is taken out with a better PSF.
+const CLEANINGS: usize = 3;
+/// How far a neighbour may be from where it was found, in pixels where the scale is 1,
+/// and which share of its light may remain.
+const MOVED: f64 = 0.2;
+const REMAINS: f64 = 0.1;
+/// What the misfit of the stars can grow by when the light of neighbours is taken out.
+const WORSE: f64 = 1.1;
 /// All light is taken to fall within this many pixels, where the scale is 1.
 const ALL: f64 = 10.0;
 
@@ -137,13 +145,13 @@ impl Psf {
         light: Light,
     ) -> Result<(Psf, Vec<Star>), Error> {
         let grid = Grid::new(scale(width));
-        let mut stamps: Vec<Stamp> = stars
+        let stamps: Vec<Stamp> = stars
             .iter()
             .take(MOST_STARS)
-            .map(|star| Stamp::cut(image, error, star, grid.reach))
+            .filter_map(|star| Stamp::cut(image, error, star, grid.reach))
             .collect();
         let wider = width / SHARP;
-        let mut psf = Psf {
+        let psf = Psf {
             grid,
             nodes: Array2::from_shape_fn((grid.side(), grid.side()), |(y, x)| {
                 let center = grid.center() as f64;
@@ -153,8 +161,47 @@ impl Psf {
             }),
             middle: [0.0; 2],
         };
+        psf.settle(stamps, light, false)
+    }
+
+    /// The same PSF without the light of the stars' neighbours, which are among the
+    /// `sources` of the image, in the order of their rows, as far as taking it out helps.
+    pub fn without_neighbours(
+        self,
+        image: ArrayView2<f32>,
+        error: ArrayView2<f32>,
+        stars: &[Star],
+        sources: &[Source],
+        light: Light,
+    ) -> (Psf, Vec<Star>) {
+        let mut cleaned = (self, stars.to_vec());
+        for _ in 0..CLEANINGS {
+            let (psf, stars) = &cleaned;
+            let stamps = stars.par_iter().filter_map(|star| {
+                let mut stamp = Stamp::cut(image, error, star, psf.reach())?;
+                stamp.remove_neighbours(psf, sources);
+                Some(stamp)
+            });
+            let Ok(better) = psf.clone().settle(stamps.collect(), light, true) else {
+                break;
+            };
+            cleaned = better;
+        }
+        cleaned
+    }
+
+    /// Fits the PSF and the stars to each other. With `level`, the PSF ends in darkness.
+    fn settle(
+        mut self,
+        mut stamps: Vec<Stamp>,
+        light: Light,
+        level: bool,
+    ) -> Result<(Psf, Vec<Star>), Error> {
+        let grid = self.grid;
+        let psf = &mut self;
+        let mut first = f64::INFINITY;
         for round in 0..ROUNDS {
-            stamps.par_iter_mut().for_each(|stamp| stamp.fit(&psf));
+            stamps.par_iter_mut().for_each(|stamp| stamp.fit(psf));
             stamps.retain(|stamp| stamp.is_placed());
             if round > 2 {
                 psf.drop_misfits(&mut stamps);
@@ -165,7 +212,13 @@ impl Psf {
                     stamps.len()
                 )));
             }
-            psf = psf.refined(&stamps, round > 1);
+            if round == 0 {
+                first = psf.typical_misfit(&stamps);
+            }
+            *psf = psf.refined(&stamps, round > 1);
+            if level {
+                psf.end_dark();
+            }
             let shift = psf.off_center();
             if !shift.iter().all(|v| v.is_finite()) {
                 return Err(Error::Psf("the stars have no shape in common".into()));
@@ -180,12 +233,18 @@ impl Psf {
             Light::Within { radius, share } => (radius, share),
         };
         psf.nodes *= share / psf.light_within(radius);
-        stamps.par_iter_mut().for_each(|stamp| stamp.fit(&psf));
+        stamps.par_iter_mut().for_each(|stamp| stamp.fit(psf));
+        // Where neighbours are most of the light, they can take over.
+        let last = psf.typical_misfit(&stamps);
+        if level && (last.is_nan() || last > WORSE * first) {
+            return Err(Error::Psf("the stars fit it worse and worse".into()));
+        }
         let stars = stamps.iter().map(|stamp| Star {
             at: [0, 1].map(|i| (stamp.first[i] as f64) + stamp.center[i]),
             flux: stamp.flux,
         });
-        Ok((psf, stars.collect()))
+        let stars = stars.collect();
+        Ok((self, stars))
     }
 
     /// The PSF of a source `[y, x]` pixels from the centre of the stamp's middle
@@ -257,6 +316,11 @@ impl Psf {
         [sums[1] / sums[0], sums[2] / sums[0]]
     }
 
+    fn typical_misfit(&self, stamps: &[Stamp]) -> f64 {
+        let mut misfits: Vec<f64> = stamps.iter().map(|s| s.misfit(self)).collect();
+        crate::sky::median(&mut misfits)
+    }
+
     /// Leaves out stamps whose cores differ from the PSF much more than others'.
     fn drop_misfits(&self, stamps: &mut Vec<Stamp>) {
         let misfits: Vec<f64> = stamps.iter().map(|s| s.misfit(self)).collect();
@@ -299,6 +363,25 @@ impl Psf {
         psf
     }
 
+    /// Takes out the light at the end of the stamps, which in a crowded image is more an
+    /// error of the sky than the PSF's.
+    fn end_dark(&mut self) {
+        let grid = self.grid;
+        let end = |node| grid.distance(node) > ALL * grid.scale;
+        let (mut sum, mut n) = (0.0, 0.0);
+        for (node, v) in self.nodes.indexed_iter() {
+            if end(node) && grid.distance(node) < REACH * grid.scale {
+                (sum, n) = (sum + v, n + 1.0);
+            }
+        }
+        self.nodes -= sum / n;
+        for (node, v) in self.nodes.indexed_iter_mut() {
+            if end(node) {
+                *v = 0.0;
+            }
+        }
+    }
+
     /// Makes the light of a source the same wherever it falls within a pixel.
     /// The stars alone do not tell, as each has an unknown flux.
     fn even_out(&mut self) {
@@ -325,21 +408,39 @@ impl Psf {
             let bin = &mut sums[(r.round() as usize).min(bins - 1)];
             *bin = (bin.0 + v.abs(), bin.1 + 1.0);
         }
-        sums.iter().map(|(sum, n)| (sum / n).max(1e-6)).collect()
+        // Where the PSF is dark, that of the last place with light.
+        let mut last = 1e-6;
+        let typical = sums.iter().map(|(sum, n)| {
+            if *sum > 0.0 {
+                last = (sum / n).max(1e-6);
+            }
+            last
+        });
+        typical.collect()
     }
 }
 
 impl Stamp {
-    fn cut(image: ArrayView2<f32>, error: ArrayView2<f32>, star: &Star, reach: usize) -> Stamp {
+    /// None for a star too near the edge of the image, where its fits can take it.
+    fn cut(
+        image: ArrayView2<f32>,
+        error: ArrayView2<f32>,
+        star: &Star,
+        reach: usize,
+    ) -> Option<Stamp> {
         let [y, x] = star.at.map(|v| v.round() as usize);
+        let (ny, nx) = image.dim();
+        if y < reach || x < reach || y + reach >= ny || x + reach >= nx {
+            return None;
+        }
         let part = ndarray::s![y - reach..=y + reach, x - reach..=x + reach];
-        Stamp {
+        Some(Stamp {
             first: [y - reach, x - reach],
             data: image.slice(part).mapv(f64::from),
             variance: error.slice(part).mapv(|e| f64::from(e).powi(2)),
             center: std::array::from_fn(|i| reach as f64 + star.at[i] - star.at[i].round()),
             flux: star.flux,
-        }
+        })
     }
 
     fn offset(&self, (y, x): (usize, usize)) -> [f64; 2] {
@@ -352,6 +453,89 @@ impl Stamp {
         ndarray::indices((grid.stamp(), grid.stamp()))
             .into_iter()
             .filter(move |&(y, x)| near(y) && near(x))
+    }
+
+    /// Fits the star and its neighbours together, and takes the neighbours' light and the
+    /// sky out, which is lower between sources than where the image has most of them.
+    fn remove_neighbours(&mut self, psf: &Psf, sources: &[Source]) {
+        let reach = psf.reach() as f64;
+        let row = self.first[0] as f64 + reach;
+        let first = sources.partition_point(|s| s.at[0] < row - 1.5 * reach);
+        let near = sources[first..].iter();
+        let near = near.take_while(|s| s.at[0] < row + 1.5 * reach);
+        // Where each one is on the stamp, the star itself first.
+        let mut at = vec![self.center];
+        at.extend(near.filter_map(|source| {
+            let on = [0, 1].map(|i| source.at[i] - self.first[i] as f64);
+            let far = |c: f64| (c - reach).abs() > reach + 2.0 * psf.scale();
+            let own = (on[0] - self.center[0]).hypot(on[1] - self.center[1]) < 1.5 * psf.scale();
+            (!own && !on.iter().any(|c| far(*c))).then_some(on)
+        }));
+        let start = at.clone();
+        let most = MOVED * psf.scale();
+        let mut flux = vec![0.0; at.len()];
+        let mut sky = 0.0;
+        let pixels: Vec<((usize, usize), f64)> =
+            self.data.indexed_iter().map(|(p, v)| (p, *v)).collect();
+        let pixels = pixels.into_iter().filter(|(_, v)| v.is_finite());
+        let pixels: Vec<((usize, usize), f64)> = pixels.collect();
+        for round in 0..4 {
+            // The sky, the fluxes, and from the second round on the shifts times them.
+            let n = 1 + at.len() * if round == 0 { 1 } else { 3 };
+            let (mut a, mut b) = (vec![0.0; n * n], vec![0.0; n]);
+            let mut terms = vec![(0, 1.0)];
+            for (p, v) in &pixels {
+                terms.truncate(1);
+                for (i, on) in at.iter().enumerate() {
+                    let offset = [p.0 as f64 - on[0], p.1 as f64 - on[1]];
+                    if offset.iter().any(|o| o.abs() > reach) {
+                        continue;
+                    }
+                    terms.push((1 + i, psf.value(offset)));
+                    if round > 0 {
+                        let [y, x] = psf.slope(offset).map(|s| -s * flux[i]);
+                        terms.push((1 + at.len() + 2 * i, y));
+                        terms.push((2 + at.len() + 2 * i, x));
+                    }
+                }
+                let weight = 1.0 / (self.variance[*p] + (VARIATION * v).powi(2));
+                for (i, s) in &terms {
+                    b[*i] += weight * s * v;
+                    for (j, t) in &terms {
+                        a[i * n + j] += weight * s * t;
+                    }
+                }
+            }
+            for i in 0..n {
+                // Shifts are only as large as positions are uncertain.
+                a[i * n + i] *= 1.0 + 1e-6;
+                a[i * n + i] += if i > at.len() { most.powi(-2) } else { 1e-12 };
+            }
+            let Some(solved) = solve_symmetric(a, b) else {
+                return;
+            };
+            sky = solved[0];
+            for i in 0..at.len() {
+                flux[i] = solved[1 + i].max(0.0);
+                if round > 0 {
+                    for k in 0..2 {
+                        let step = solved[1 + at.len() + 2 * i + k].clamp(-most, most);
+                        at[i][k] = (at[i][k] + step)
+                            .clamp(start[i][k] - 2.0 * most, start[i][k] + 2.0 * most);
+                    }
+                }
+            }
+        }
+        for (p, v) in self.data.indexed_iter_mut() {
+            let light = at.iter().zip(&flux).skip(1).map(|(on, flux)| {
+                let offset = [p.0 as f64 - on[0], p.1 as f64 - on[1]];
+                let on_it = offset.iter().all(|o| o.abs() <= reach);
+                if on_it { flux * psf.value(offset) } else { 0.0 }
+            });
+            let light: f64 = light.sum();
+            *v -= light + sky;
+            self.variance[p] += (REMAINS * light).powi(2);
+        }
     }
 
     /// Moves and scales the star to fit the PSF in its core.
@@ -463,22 +647,23 @@ impl System {
     }
 
     fn multiply(&self, v: &[f64]) -> Vec<f64> {
-        let mut out = vec![0.0; v.len()];
         let side = self.grid.side();
-        for (node, (out, row)) in out.iter_mut().zip(&self.matrix).enumerate() {
-            let (y, x) = (node / side, node % side);
-            for (dy, row) in row.as_chunks::<7>().0.iter().enumerate() {
-                let Some(y) = (y + dy).checked_sub(3).filter(|&y| y < side) else {
-                    continue;
-                };
-                for (dx, a) in row.iter().enumerate() {
-                    if let Some(x) = (x + dx).checked_sub(3).filter(|&x| x < side) {
-                        *out += a * v[y * side + x];
-                    }
-                }
-            }
+        // With zeros around, every node has neighbours on all sides.
+        let wide = side + 6;
+        let mut around = vec![0.0; wide * wide];
+        for (y, row) in v.chunks(side).enumerate() {
+            around[(y + 3) * wide + 3..][..side].copy_from_slice(row);
         }
-        out
+        let row = |(node, row): (usize, &[f64; 49])| {
+            let first = node / side * wide + node % side;
+            let lines = row.as_chunks::<7>().0.iter().enumerate();
+            let sum = |(dy, line): (usize, &[f64; 7])| {
+                let near = &around[first + dy * wide..][..7];
+                line.iter().zip(near).map(|(a, v)| a * v).sum::<f64>()
+            };
+            lines.map(sum).sum()
+        };
+        self.matrix.iter().enumerate().map(row).collect()
     }
 
     /// Conjugate gradients, from a first guess.
@@ -540,6 +725,34 @@ fn spline_slope(t: f64) -> [f64; 4] {
         -u * (1.5 * u - 2.0),
         t * t / 2.0,
     ]
+}
+
+/// The solution of equations whose matrix, by rows, is symmetric and positive.
+fn solve_symmetric(mut a: Vec<f64>, mut b: Vec<f64>) -> Option<Vec<f64>> {
+    let n = b.len();
+    for j in 0..n {
+        for k in 0..j {
+            let v = a[j * n + k];
+            for i in j..n {
+                a[i * n + j] -= v * a[i * n + k];
+            }
+        }
+        let root = a[j * n + j];
+        if root.is_nan() || root <= 0.0 {
+            return None;
+        }
+        let root = root.sqrt();
+        (j..n).for_each(|i| a[i * n + j] /= root);
+    }
+    for i in 0..n {
+        let sum: f64 = (0..i).map(|k| a[i * n + k] * b[k]).sum();
+        b[i] = (b[i] - sum) / a[i * n + i];
+    }
+    for i in (0..n).rev() {
+        let sum: f64 = (i + 1..n).map(|k| a[k * n + i] * b[k]).sum();
+        b[i] = (b[i] - sum) / a[i * n + i];
+    }
+    Some(b)
 }
 
 /// The solution of three equations; `None` if there is not one.
@@ -645,5 +858,70 @@ mod tests {
             let flux = top / bottom;
             assert!((flux - 1.0).abs() < 0.01, "flux {flux} at {y}, {x}");
         }
+    }
+
+    #[test]
+    fn crowded_stars_give_the_same_psf() {
+        const SIDE: usize = 400;
+        const AWAY: isize = 20;
+        const PHASES: usize = 4;
+        let side = 2 * AWAY as usize + 1;
+        let phase = |k: usize| k as f64 / PHASES as f64 - 0.5;
+        let stamps: Vec<Array2<f64>> = (0..PHASES * PHASES)
+            .map(|k| {
+                let at = [k / PHASES, k % PHASES].map(phase);
+                let away = |i: usize, at: f64| i as f64 - AWAY as f64 - at;
+                Array2::from_shape_fn((side, side), |(y, x)| {
+                    truth([away(y, at[0]), away(x, at[1])])
+                })
+            })
+            .collect();
+        let mut noise = Noise(88_172_645_463_325_252);
+        let mut image = Array2::from_shape_fn((SIDE, SIDE), |_| noise.normal());
+        // One in 15 pixels, most of them faint.
+        for _ in 0..SIDE * SIDE / 15 {
+            let flux = (10.0 / noise.uniform()).min(20_000.0);
+            let at = [0, 1].map(|_| (noise.uniform() * SIDE as f64) as isize);
+            let stamp = &stamps[(noise.uniform() * stamps.len() as f64) as usize];
+            for ((y, x), light) in stamp.indexed_iter() {
+                let p = [at[0] + y as isize - AWAY, at[1] + x as isize - AWAY];
+                if p.iter().all(|i| (0..SIDE as isize).contains(i)) {
+                    image[p.map(|i| i as usize)] += flux * light;
+                }
+            }
+        }
+        let mut image = image.mapv(|v| v as f32);
+        crate::Sky::measure(image.view(), 64).subtract(&mut image);
+        let error = Array2::from_elem((SIDE, SIDE), 1.0_f32);
+        let sources = crate::find_sources(image.view(), 1.0, SHARP);
+        assert!(crate::stars::are_crowded(&sources, image.len(), SHARP));
+        let view = image.view();
+        let stars = crate::find_stars(view, 1.0, &sources, SHARP);
+        let (crowded, _) = Psf::from_stars(view, error.view(), &stars, SHARP, Light::All).unwrap();
+        let mut plenty = crate::stars::find_plenty(view, 1.0, &sources, SHARP);
+        // Fits can move stars this near the edges.
+        let far = SIDE as f64 - 3.0;
+        plenty.extend([[3.0, 60.0], [60.0, far]].map(|at| Star { at, flux: 100.0 }));
+        let clean = |stars: &[Star]| {
+            crowded
+                .clone()
+                .without_neighbours(view, error.view(), stars, &sources, Light::All)
+        };
+        // Where taking out neighbours fails, the PSF stays as it was.
+        let (same, _) = clean(&plenty[..LEAST_STARS - 1]);
+        assert_eq!(same.nodes, crowded.nodes);
+        let (clean, _) = clean(&plenty);
+        // Fluxes scale with the area that the light seems to cover.
+        let area = |light: &[f64]| {
+            let squares: f64 = light.iter().map(|v| v * v).sum();
+            light.iter().sum::<f64>().powi(2) / squares
+        };
+        let place = ndarray::indices((side - 16, side - 16)).into_iter();
+        let real: Vec<f64> = place
+            .map(|(y, x)| truth([y as f64 - REACH, x as f64 - REACH]))
+            .collect();
+        let off = |psf: &Psf| area(psf.stamp([0.0; 2]).as_slice().unwrap()) / area(&real) - 1.0;
+        let (before, after) = (off(&crowded), off(&clean));
+        assert!(before > 0.08 && after.abs() < 0.04, "{before} {after}");
     }
 }

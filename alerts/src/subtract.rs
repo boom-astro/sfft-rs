@@ -17,6 +17,8 @@ const STARS_SHARE: f64 = 0.75;
 /// The largest error in the flux scale of a reference, and how many stars tell it.
 const SCALE: f64 = 0.2;
 const SCALE_STARS: usize = 5;
+/// Stars whose fluxes in two images compare alike do so within this share.
+const STEADY: f64 = 0.15;
 /// With this many stars in both images, some must tell the scale if both are sharp.
 const MANY: usize = 25;
 /// The median of the square of a normal value.
@@ -54,6 +56,9 @@ pub enum Unused {
 /// A new image and the references that match it.
 pub struct Subtraction<'a> {
     science: &'a Exposure,
+    shape: Shape,
+    /// Its stars with their fluxes, if it is crowded.
+    stars: Vec<([f64; 2], f64)>,
     references: Vec<Earlier>,
     /// What a star looks like in each.
     shapes: Vec<Shape>,
@@ -82,8 +87,21 @@ pub struct Subtracted {
 impl<'a> Subtraction<'a> {
     /// The new image must be a whole detector.
     pub fn new(science: &'a Exposure) -> Subtraction<'a> {
+        let shape = Shape::new(&science.psf);
+        let stars = if science.crowded {
+            let stars = science.stars.iter().map(|star| star.at);
+            let fluxes = fluxes(science, &shape, stars.clone());
+            stars
+                .zip(fluxes)
+                .filter_map(|(at, flux)| Some((at, flux?)))
+                .collect()
+        } else {
+            Vec::new()
+        };
         Subtraction {
             science,
+            shape,
+            stars,
             references: Vec::new(),
             shapes: Vec::new(),
         }
@@ -100,7 +118,10 @@ impl<'a> Subtraction<'a> {
         if found < STARS || (found as f64) < least - (least * (1.0 - STARS_SHARE)).sqrt() {
             return Err(Unused::Stars { expected, found });
         }
+        let shape = Shape::new(&reference.psf);
+        // Of crowded stars, two images may choose different ones for their PSFs.
         let ratio = tie.ratio.filter(|(_, stars)| *stars >= SCALE_STARS);
+        let ratio = ratio.or_else(|| self.ratio(reference, &shape, tie.shift));
         if ratio.is_none() && found >= MANY {
             return Err(Unused::Blurred(found));
         }
@@ -124,7 +145,7 @@ impl<'a> Subtraction<'a> {
             there,
             back,
         });
-        self.shapes.push(Shape::new(&reference.psf));
+        self.shapes.push(shape);
         Ok(Quality {
             expected,
             found,
@@ -132,6 +153,31 @@ impl<'a> Subtraction<'a> {
             offset,
             scale,
         })
+    }
+
+    /// The flux of the new image's stars on a reference over that on the image itself,
+    /// and how many tell.
+    fn ratio(&self, reference: &Exposure, shape: &Shape, shift: [f64; 2]) -> Option<(f64, usize)> {
+        let placed: Vec<([f64; 2], f64)> = self
+            .stars
+            .iter()
+            .filter_map(|(at, flux)| {
+                let q = reference.wcs.locate(self.science.wcs.direction(*at))?;
+                Some(([q[0] + shift[0], q[1] + shift[1]], *flux))
+            })
+            .collect();
+        let there = fluxes(reference, shape, placed.iter().map(|(at, _)| *at));
+        let ratios = there.into_iter().zip(&placed);
+        let ratios = ratios.filter_map(|(there, (_, flux))| Some(there? / flux));
+        let mut ratios: Vec<f64> = ratios.filter(|ratio| *ratio > 0.0).collect();
+        if ratios.is_empty() {
+            return None;
+        }
+        ratios.sort_by(f64::total_cmp);
+        let ratio = ratios[ratios.len() / 2];
+        let alike = |other: &&f64| (*other / ratio).ln().abs() < STEADY;
+        let stars = ratios.iter().filter(alike).count();
+        (stars >= SCALE_STARS && 2 * stars > ratios.len()).then_some((ratio, stars))
     }
 
     /// How many references were taken.
@@ -149,8 +195,8 @@ impl<'a> Subtraction<'a> {
         }
         let science = self.science;
         let own = science.error.mapv(|e| e * e);
-        let shape = Shape::new(&science.psf);
-        let reference = self.reference(&shape, own.view());
+        let reference = self.reference(own.view());
+        let shape = &self.shape;
         let image = &science.image - &reference.light;
         let (scene, reference) = (reference.scene, reference.light);
         let change = change(reference.view());
@@ -162,7 +208,7 @@ impl<'a> Subtraction<'a> {
             .par_for_each(|v, weight| *v += shared / weight);
         let inexact = inexact(&image, &variance, &change, science.fit.view());
         let mut doubt = change.mapv_into(|change| (inexact * change).powi(2));
-        let more = alike(science, &shape, &image, &variance, &doubt);
+        let more = alike(science, shape, &image, &variance, &doubt);
         Zip::from(&mut variance)
             .and(&mut doubt)
             .par_for_each(|v, doubt| {
@@ -191,8 +237,8 @@ struct Reference {
 }
 
 impl Subtraction<'_> {
-    fn reference(&mut self, shape: &Shape, variance: ArrayView2<f32>) -> Reference {
-        let science = self.science;
+    fn reference(&mut self, variance: ArrayView2<f32>) -> Reference {
+        let (science, shape) = (self.science, &self.shape);
         let together = self.references.iter().zip(&self.shapes);
         let frames: Vec<Frame> = together.map(|(e, shape)| frame(e, shape)).collect();
         let mut points = points::fit(&science.sources, &frames);
@@ -401,6 +447,23 @@ fn alike(
         }
     }
     (low * high).sqrt()
+}
+
+/// The fluxes of stars that are where they should be.
+fn fluxes(of: &Exposure, shape: &Shape, stars: impl Iterator<Item = [f64; 2]>) -> Vec<Option<f64>> {
+    let variance = of.error.mapv(|e| e * e);
+    let (ny, nx) = of.image.dim();
+    let inside = |at: [f64; 2]| {
+        at[0] >= 0.0 && at[1] >= 0.0 && at[0] < ny as f64 - 1.0 && at[1] < nx as f64 - 1.0
+    };
+    let fit = |at: [f64; 2]| {
+        let star = shape.fit(of.image.view(), variance.view(), at, true)?;
+        let moved = (star.at[0] - at[0]).hypot(star.at[1] - at[1]);
+        (moved < 0.5).then_some(star.flux)
+    };
+    stars
+        .map(|at| inside(at).then(|| fit(at)).flatten())
+        .collect()
 }
 
 fn offset(science: &Exposure, reference: &Exposure, shift: [f64; 2]) -> Option<[f64; 2]> {

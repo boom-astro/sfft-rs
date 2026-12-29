@@ -32,6 +32,8 @@ pub struct Exposure {
     pub stars: Vec<CatalogStar>,
     /// The positions of all sources on the detector, stars or not.
     pub sources: Vec<[f64; 2]>,
+    /// Whether they are so close together that few stars stand alone.
+    pub crowded: bool,
 }
 
 /// A star with its flux in nanojanskys.
@@ -87,8 +89,14 @@ impl Exposure {
             candidates.sort_by(|a, b| distance(a).total_cmp(&distance(b)));
             candidates.truncate(n);
         }
-        let (psf, stars) =
+        let (mut psf, mut stars) =
             Psf::from_stars(data.view(), error.view(), &candidates, width, image.light)?;
+        let crowded = stars::are_crowded(&sources, data.len(), width);
+        if crowded {
+            let plenty = stars::find_plenty(data.view(), whole, &sources, width);
+            (psf, stars) =
+                psf.without_neighbours(data.view(), error.view(), &plenty, &sources, image.light);
+        }
         let scale = |at| match image.nominal_area {
             Some(nominal) => image.njy * image.wcs.pixel_area(at) / nominal,
             None => image.njy,
@@ -134,6 +142,7 @@ impl Exposure {
             psf,
             stars,
             sources: sources.iter().map(|source| source.at).collect(),
+            crowded,
         })
     }
 }
