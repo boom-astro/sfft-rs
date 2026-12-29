@@ -29,12 +29,14 @@ pub struct Known {
     pub corners: Vec<[f64; 2]>,
 }
 
-/// Which earlier images to compare a new one with.
+/// Which other images to compare a new one with.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Rules {
     /// The least days between a reference and the new image.
     pub gap: f64,
+    /// Take later images too. What moves is then seen on the first visit of a place.
+    pub later: bool,
     /// References for each place, and files at the most.
     pub deep: usize,
     pub files: usize,
@@ -51,6 +53,7 @@ impl Default for Rules {
     fn default() -> Self {
         Rules {
             gap: 0.5,
+            later: false,
             deep: 8,
             files: 16,
             spare: 8,
@@ -133,9 +136,13 @@ pub fn plan(new: &Known, known: &[Known], rules: &Rules) -> Option<Job> {
         })
         .collect();
     let least = NEAR.to_radians().cos();
+    let gap = |old: &Known| match new.start - old.start {
+        gap if rules.later => gap.abs(),
+        gap => gap,
+    };
     let mut choices: Vec<(&Known, f64, Vec<usize>)> = known
         .iter()
-        .filter(|old| old.band == new.band && new.start - old.start >= rules.gap)
+        .filter(|old| old.band == new.band && gap(old) >= rules.gap)
         .filter(|old| {
             // Most are elsewhere, and this is quick to see.
             (old.corners[0][1] - new.corners[0][1]).abs() < 2.0 * NEAR
@@ -148,7 +155,7 @@ pub fn plan(new: &Known, known: &[Known], rules: &Rules) -> Option<Job> {
             let outline = plane.outline(old);
             let on = points.iter().enumerate();
             let on = on.filter(|(_, p)| outline.holds(**p)).map(|(i, _)| i);
-            let gap = new.start - old.start;
+            let gap = gap(old);
             (old, gap / (gap + OLD), on.collect())
         })
         .filter(|(_, _, on): &(_, _, Vec<usize>)| on.len() as f64 > SHARED * points.len() as f64)
@@ -278,6 +285,12 @@ mod tests {
             (1, vec!["all".into(), "half".into()])
         );
         assert!(plan(&new, &known[2..], &Rules::default()).is_none());
+        let both = Rules {
+            later: true,
+            ..Rules::default()
+        };
+        let job = plan(&new, &known[2..], &both).unwrap();
+        assert_eq!(job.references, ["later"]);
     }
 
     #[test]

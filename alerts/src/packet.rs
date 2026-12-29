@@ -6,6 +6,7 @@ use apache_avro::types::Value;
 use apache_avro::{Codec, DeflateSettings, Schema, Writer, to_avro_datum};
 use serde_json::{Map, json};
 
+use crate::fits::part;
 use crate::healpix::cell;
 use crate::pack::Cutouts;
 use crate::store::{FIRST, History, Object, Point, Source, Stored};
@@ -404,12 +405,7 @@ fn fits(cutouts: &Cutouts, source: &Source, header: &Header) -> [Vec<u8>; 3] {
     };
     let (along_x, along_y) = (step([0.0, 1.0]), step([1.0, 0.0]));
     let cards = [
-        ("SIMPLE", "T".to_string()),
-        ("BITPIX", "-32".into()),
-        ("NAXIS", "2".into()),
-        ("NAXIS1", side.to_string()),
-        ("NAXIS2", side.to_string()),
-        ("BUNIT", "'nJy     '".into()),
+        ("BUNIT", "'nJy     '".to_string()),
         ("MAGZERO", format!("{ZERO_POINT:.1}")),
         ("CTYPE1", "'RA---TAN'".into()),
         ("CTYPE2", "'DEC--TAN'".into()),
@@ -422,26 +418,9 @@ fn fits(cutouts: &Cutouts, source: &Source, header: &Header) -> [Vec<u8>; 3] {
         ("CD2_1", format!("{:.9E}", along_x[1])),
         ("CD2_2", format!("{:.9E}", along_y[1])),
     ];
-    let mut head: String = cards
-        .iter()
-        .map(|(key, value)| {
-            let value = if value.starts_with('\'') {
-                format!("{key:<8}= {value:<20}")
-            } else {
-                format!("{key:<8}= {value:>20}")
-            };
-            format!("{value:<80}")
-        })
-        .collect();
-    head += &format!("{:<80}", "END");
-    let blocks = |n: usize| n.div_ceil(2880) * 2880;
     let mut images = cutouts.values.chunks_exact(side * side);
     std::array::from_fn(|_| {
-        let mut file = head.clone().into_bytes();
-        file.resize(blocks(file.len()), b' ');
         let image = images.next().unwrap_or_default();
-        file.extend(image.iter().flat_map(|v| v.to_be_bytes()));
-        file.resize(blocks(file.len()), 0);
-        file
+        part(None, &cards, (side, side), image)
     })
 }

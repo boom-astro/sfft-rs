@@ -7,7 +7,7 @@ use std::path::Path;
 use flate2::Compression;
 use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
-use ndarray::{Array2, s};
+use ndarray::{Array2, Axis, s};
 use phot::Exposure;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -88,6 +88,14 @@ pub struct Cutouts {
     pub side: usize,
     /// Rows of the three images one after another; missing pixels are NaN.
     pub values: Vec<f32>,
+}
+
+/// The flux of a source in the middle of each pixel, and its error, in nanojanskys; NaN
+/// where there is none.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Maps {
+    pub flux: Array2<f32>,
+    pub error: Array2<f32>,
 }
 
 /// A flux measured where a source is known to be.
@@ -367,31 +375,74 @@ impl Packed {
         }
         let mut fluxes = vec![None; places.len()];
         for (tile, places) in tiles {
-            let before: usize = self.front.tiles[..tile].iter().sum();
-            let start = self.start + self.front.header + before;
-            let mut bytes = inflated(&bytes(&self.file, start, self.front.tiles[tile])?)?;
+            let bytes = self.tile(tile)?;
             let size = bytes.len() / 3;
-            for plane in bytes.chunks_exact_mut(size.max(1)) {
-                let mut last = 0_u8;
-                for v in plane {
-                    last = last.wrapping_add(*v);
-                    *v = last;
-                }
-            }
             let width = TILE.min(nx - tile % nx.div_ceil(TILE) * TILE);
             for (i, at) in places {
                 let p = at.map(|v| v.round().max(0.0) as usize);
                 let k = p[0] % TILE * width + p[1] % TILE;
                 let values = [0, 1, 2].map(|plane| bytes.get(plane * size + k).copied());
                 if let [Some(low), Some(high), Some(error)] = values {
-                    fluxes[i] = self.flux(i16::from_le_bytes([low, high]), error, p, at);
+                    let offset = [at[0] - p[0] as f64, at[1] - p[1] as f64];
+                    fluxes[i] = self.flux(i16::from_le_bytes([low, high]), error, offset);
                 }
             }
         }
         Ok(fluxes)
     }
 
-    fn flux(&self, ratio: i16, error: u8, p: [usize; 2], at: [f64; 2]) -> Option<Forced> {
+    /// The whole image. A source that is not in the middle of a pixel shows
+    /// [`Packed::response`] of its flux on the nearest one.
+    pub fn maps(&self) -> Result<Maps, Error> {
+        let [ny, nx] = self.front.plate.shape;
+        let empty = || Array2::from_elem((ny, nx), f32::NAN);
+        let (mut flux, mut error) = (empty(), empty());
+        let across = nx.div_ceil(TILE);
+        let tiles = flux.axis_chunks_iter_mut(Axis(0), TILE).into_par_iter();
+        tiles
+            .zip(error.axis_chunks_iter_mut(Axis(0), TILE))
+            .enumerate()
+            .try_for_each(|(y, (mut flux, mut error))| {
+                let flux = flux.axis_chunks_iter_mut(Axis(1), TILE);
+                let error = error.axis_chunks_iter_mut(Axis(1), TILE);
+                for (x, (mut flux, mut error)) in flux.zip(error).enumerate() {
+                    let bytes = self.tile(y * across + x)?;
+                    let size = flux.len();
+                    if bytes.len() != 3 * size {
+                        return Err(Error::Input("an image is cut short".into()));
+                    }
+                    for (k, (flux, error)) in flux.iter_mut().zip(&mut error).enumerate() {
+                        let ratio = i16::from_le_bytes([bytes[k], bytes[size + k]]);
+                        if let Some(one) = self.flux(ratio, bytes[2 * size + k], [0.0; 2]) {
+                            (*flux, *error) = (one.flux as f32, one.error as f32);
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+        Ok(Maps { flux, error })
+    }
+
+    /// The low and high bytes of the ratios and the errors of a square, one after another.
+    fn tile(&self, tile: usize) -> Result<Vec<u8>, Error> {
+        let short = || Error::Input("an image is cut short".into());
+        let length = *self.front.tiles.get(tile).ok_or_else(short)?;
+        let before: usize = self.front.tiles[..tile].iter().sum();
+        let start = self.start + self.front.header + before;
+        let mut bytes = inflated(&bytes(&self.file, start, length)?)?;
+        let size = bytes.len() / 3;
+        for plane in bytes.chunks_exact_mut(size.max(1)) {
+            let mut last = 0_u8;
+            for v in plane {
+                last = last.wrapping_add(*v);
+                *v = last;
+            }
+        }
+        Ok(bytes)
+    }
+
+    /// The flux from its stored steps, for a source this far from the middle of the pixel.
+    fn flux(&self, ratio: i16, error: u8, offset: [f64; 2]) -> Option<Forced> {
         if ratio == NONE || error == 0 {
             return None;
         }
@@ -404,14 +455,15 @@ impl Packed {
         let ratio = f64::from(size.copysign(f32::from(ratio)));
         let least = self.front.response[PHASES * PHASES];
         let error = least * f64::from(f32::from(error - 1) * LOG_STEP).exp();
-        let response = self.response([at[0] - p[0] as f64, at[1] - p[1] as f64]);
+        let response = self.response(offset);
         Some(Forced {
             flux: ratio * error / response,
             error: error / response,
         })
     }
 
-    fn response(&self, offset: [f64; 2]) -> f64 {
+    /// The flux on the nearest pixel of a source of flux 1 this far from its middle.
+    pub fn response(&self, offset: [f64; 2]) -> f64 {
         let part = |v: f64| {
             let v = ((v + 0.5) * (PHASES - 1) as f64).clamp(0.0, (PHASES - 1) as f64);
             let first = (v as usize).min(PHASES - 2);
