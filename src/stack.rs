@@ -139,15 +139,32 @@ impl Stack {
         if threshold.is_nan() || threshold <= 0.0 {
             return Err(Error::Model("the threshold must be above zero".into()));
         }
-        let shape = self.flux.dim();
-        layers.iter().try_for_each(|layer| layer.check(shape))?;
-        let radii = layers.iter().map(|layer| psf_radius(layer.psf));
-        let radius = radii.fold(1.0, f64::max);
+        let radius = self.radius(layers)?;
         Ok(self
             .peaks(threshold, (radius.round() as usize).max(3))
             .into_par_iter()
-            .filter_map(|peak| self.measure(layers, peak, radius))
+            .filter_map(|peak| self.measure(layers, self.vertex(peak), radius))
             .collect())
+    }
+
+    /// What is at each of these positions, whether it stands out or not; `None`
+    /// where no layer has a value.
+    pub fn measure_at<P: Pixel>(
+        &self,
+        layers: &[Layer<P>],
+        positions: &[[f64; 2]],
+    ) -> Result<Vec<Option<Detection>>, Error> {
+        let radius = self.radius(layers)?;
+        let there = positions.par_iter();
+        Ok(there.map(|at| self.measure(layers, *at, radius)).collect())
+    }
+
+    /// That of the widest PSF of the layers.
+    fn radius<P: Pixel>(&self, layers: &[Layer<P>]) -> Result<f64, Error> {
+        let shape = self.flux.dim();
+        layers.iter().try_for_each(|layer| layer.check(shape))?;
+        let radii = layers.iter().map(|layer| psf_radius(layer.psf));
+        Ok(radii.fold(1.0, f64::max))
     }
 
     fn peaks(&self, threshold: f64, reach: usize) -> Vec<[usize; 2]> {
@@ -172,13 +189,9 @@ impl Stack {
         rows.collect()
     }
 
-    fn measure<P: Pixel>(
-        &self,
-        layers: &[Layer<P>],
-        peak: [usize; 2],
-        radius: f64,
-    ) -> Option<Detection> {
-        let position = [0, 1].map(|axis| {
+    /// Where the flux is highest next to a peak pixel.
+    fn vertex(&self, peak: [usize; 2]) -> [f64; 2] {
+        [0, 1].map(|axis| {
             let at = |step: isize| {
                 let mut p = peak;
                 p[axis] = p[axis].checked_add_signed(step)?;
@@ -190,7 +203,15 @@ impl Stack {
                 (bend < 0.0).then(|| ((before - after) / 2.0 / bend).clamp(-0.5, 0.5))
             };
             peak[axis] as f64 + shift().unwrap_or(0.0)
-        });
+        })
+    }
+
+    fn measure<P: Pixel>(
+        &self,
+        layers: &[Layer<P>],
+        position: [f64; 2],
+        radius: f64,
+    ) -> Option<Detection> {
         let there = |layer: &Layer<P>, at| layer.from_stack.map_or(at, |map| map.at(at));
         let fits = layers.iter().filter_map(|layer| {
             let fit = layer.fit(there(layer, position))?;
