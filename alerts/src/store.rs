@@ -266,11 +266,13 @@ impl Store {
     /// others lead. Gives how many objects take an earlier number.
     pub fn follow(&mut self, earlier: &Store) -> Result<usize, Error> {
         let work = self.db.transaction()?;
+        // One transaction, as each search would lock the file on its own.
+        let earlier = earlier.db.unchecked_transaction()?;
         let mine = objects(&work)?;
         let mut pairs = Vec::new();
         for (id, at, weight) in &mine {
             let error2 = |weight: f64| 1.0 / (weight * 3600.0 * 3600.0);
-            for (far, (old, _, other)) in near(&earlier.db, *at, 2.0 * SAME)? {
+            for (far, (old, _, other)) in near(&earlier, *at, 2.0 * SAME)? {
                 if far <= same((error2(*weight) + error2(other)).sqrt()) {
                     pairs.push((far, *id, old));
                 }
@@ -300,7 +302,7 @@ impl Store {
         for (id, ..) in &mine {
             let part = part_of(*id);
             if let Entry::Vacant(none) = used.entry(part) {
-                let before = last(&earlier.db, "objects", part)?;
+                let before = last(&earlier, "objects", part)?;
                 none.insert([before, before.max(last(&work, "objects", part)?)]);
             }
             if let (Entry::Vacant(free), Some([before, last])) =
@@ -333,13 +335,13 @@ impl Store {
             work.prepare_cached(sql)?.execute(params![id, object])?;
             Ok::<(), Error>(())
         };
-        for (old, ..) in objects(&earlier.db)? {
+        for (old, ..) in objects(&earlier)? {
             let now = leads.get(&old).copied();
             if now != Some(old) {
                 retire(old, now)?;
             }
         }
-        let mut ask = earlier.db.prepare("SELECT id, object FROM retired")?;
+        let mut ask = earlier.prepare("SELECT id, object FROM retired")?;
         let old = ask.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
         for old in old {
             let (id, object): (i64, Option<i64>) = old?;
@@ -350,7 +352,7 @@ impl Store {
         let parts = ask.query_map([FIRST, PART], |row| row.get(0))?;
         for part in parts.collect::<Result<Vec<i64>, _>>()? {
             let before = FIRST + PART * part;
-            let used = last(&earlier.db, "sources", part)? - before;
+            let used = last(&earlier, "sources", part)? - before;
             let sql = "UPDATE sources SET id = -(id + ?1) WHERE id > ?2 AND id <= ?2 + ?3";
             work.execute(sql, [used, before, PART])?;
         }
