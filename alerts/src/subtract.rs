@@ -207,7 +207,15 @@ impl<'a> Subtraction<'a> {
             .and(&scene.weight)
             .par_for_each(|v, weight| *v += shared / weight);
         let inexact = inexact(&image, &variance, &change, science.fit.view());
-        let mut doubt = change.mapv_into(|change| (inexact * change).powi(2));
+        // Where stars crowd, what they leave also comes from those that nobody can tell apart.
+        let left = science
+            .crowded
+            .then(|| Left::measure(&image, &variance, &change))
+            .flatten();
+        let mut doubt = change.mapv_into(|change| match &left {
+            Some(left) => left.variance(change),
+            None => (inexact * change).powi(2),
+        });
         let more = alike(science, shape, &image, &variance, &doubt);
         Zip::from(&mut variance)
             .and(&mut doubt)
@@ -401,6 +409,52 @@ fn inexact(
     (low + high) / 2.0
 }
 
+/// The variance that crowded stars leave in the difference, by the change of the light
+/// from pixel to pixel: the logarithm of the change, and the variance.
+struct Left(Vec<(f32, f32)>);
+
+impl Left {
+    fn measure(image: &Array2<f32>, variance: &Array2<f32>, change: &Array2<f32>) -> Option<Left> {
+        const BINS: usize = 48;
+        const ENOUGH: usize = 300;
+        let mut bins = vec![Vec::new(); BINS];
+        let all = image.iter().zip(variance).zip(change).step_by(5);
+        for ((v, variance), change) in all {
+            if v.is_finite() && *change > 0.0 {
+                let bin = (2.0 * change.log2()).max(0.0) as usize;
+                bins[bin.min(BINS - 1)].push((v * v, *variance, change.ln()));
+            }
+        }
+        bins.retain(|bin| bin.len() >= ENOUGH);
+        let of = |mut bin: Vec<(f32, f32, f32)>| {
+            let mut middle = |f: fn(&(f32, f32, f32)) -> f32| {
+                let k = bin.len() / 2;
+                f(bin
+                    .select_nth_unstable_by(k, |a, b| f(a).total_cmp(&f(b)))
+                    .1)
+            };
+            let more = middle(|b| b.0) / MEDIAN - middle(|b| b.1);
+            (middle(|b| b.2), more.max(0.0))
+        };
+        let left: Vec<(f32, f32)> = bins.into_par_iter().map(of).collect();
+        (!left.is_empty()).then_some(Left(left))
+    }
+
+    fn variance(&self, change: f32) -> f32 {
+        let (first, last) = (self.0[0], self.0[self.0.len() - 1]);
+        let at = change.ln();
+        if at <= first.0 {
+            return first.1;
+        }
+        if at >= last.0 {
+            return last.1 * (2.0 * (at - last.0)).exp();
+        }
+        let i = self.0.partition_point(|bin| bin.0 <= at);
+        let (a, b) = (self.0[i - 1], self.0[i]);
+        a.1 + (b.1 - a.1) * (at - a.0) / (b.0 - a.0)
+    }
+}
+
 /// How many times larger the variance from bright sources must be for their fluxes to
 /// vary by it, as what is left of one has a like sign in all of its pixels.
 fn alike(
@@ -475,4 +529,27 @@ fn offset(science: &Exposure, reference: &Exposure, shift: [f64; 2]) -> Option<[
     let here = reference.wcs.sky(q);
     let east = (there[0] - here[0] + 540.0).rem_euclid(360.0) - 180.0;
     Some([there[1] - here[1], east * own[1].to_radians().cos()])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fakes::Random;
+
+    #[test]
+    fn what_crowded_stars_leave_is_measured_by_the_change_of_light() {
+        let shape = (600, 600);
+        let mut random = Random::new("left");
+        // More than in proportion at small changes, and less at large ones.
+        let left = |change: f32| 10.0 * change.powf(0.4);
+        let change =
+            Array2::from_shape_simple_fn(shape, || (3.0 + 6.0 * random.uniform()).exp() as f32);
+        let variance = Array2::from_elem(shape, 900.0);
+        let image = change.mapv(|c| (900.0 + left(c).powi(2)).sqrt() * random.normal() as f32);
+        let found = Left::measure(&image, &variance, &change).unwrap();
+        for change in [50.0, 200.0, 1000.0, 5000.0] {
+            let ratio = found.variance(change).sqrt() / left(change);
+            assert!((ratio - 1.0).abs() < 0.1, "{change}: {ratio}");
+        }
+    }
 }

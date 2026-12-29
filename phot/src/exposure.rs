@@ -6,6 +6,8 @@ use crate::{Camera, Error, Image, Noise, Wcs, fit_pixels, stars};
 
 /// Pixels between the positions where the pixel area is computed.
 const AREA_STEP: usize = 64;
+/// How many times its error the sky may scatter before stars must be the reason.
+const SCATTERED: f64 = 2.0;
 
 /// What it takes from an image to measure the flux at one position: the part
 /// around it, in nanojanskys per pixel, and the stars of the whole detector.
@@ -82,7 +84,7 @@ impl Exposure {
             None => stars::width(data.view(), whole)
                 .ok_or_else(|| Error::Psf("no star shows its width".into()))?,
         };
-        let sources = stars::sources(data.view(), whole, width);
+        let mut sources = stars::sources(data.view(), whole, width);
         let mut candidates = stars::find(data.view(), whole, &sources, width);
         if let Some(n) = camera.nearest {
             let distance = |star: &stars::Star| (star.at[0] - at[0]).hypot(star.at[1] - at[1]);
@@ -96,6 +98,18 @@ impl Exposure {
             let plenty = stars::find_plenty(data.view(), whole, &sources, width);
             (psf, stars) =
                 psf.without_neighbours(data.view(), error.view(), &plenty, &sources, image.light);
+        }
+        // Unseen stars scatter a crowded sky more than its noise does.
+        let least = quiet(&error);
+        let noisy = |scatter: f64| {
+            if scatter > SCATTERED * least {
+                least
+            } else {
+                scatter
+            }
+        };
+        if noisy(whole) < whole {
+            sources = stars::sources(data.view(), noisy(whole), width);
         }
         let scale = |at| match image.nominal_area {
             Some(nominal) => image.njy * image.wcs.pixel_area(at) / nominal,
@@ -115,7 +129,7 @@ impl Exposure {
         };
         let origin = [first(at[0], size.0, shape.0), first(at[1], size.1, shape.1)];
         let part = s![origin[0]..origin[0] + size.0, origin[1]..origin[1] + size.1];
-        let noise = sky.noise(origin, size);
+        let noise = noisy(sky.noise(origin, size));
         let mut cut = data.slice(part).to_owned();
         let mut cut_error = error.slice(part).to_owned();
         let fit = fit_pixels(cut.view(), noise, image.linear, psf.scale());
@@ -145,6 +159,17 @@ impl Exposure {
             crowded,
         })
     }
+}
+
+/// The error of the pixels with little light.
+fn quiet(error: &Array2<f32>) -> f64 {
+    let some = error.iter().step_by(101).filter(|e| e.is_finite());
+    let mut some: Vec<f32> = some.copied().collect();
+    if some.is_empty() {
+        return f64::NAN;
+    }
+    let at = some.len() / 4;
+    f64::from(*some.select_nth_unstable_by(at, f32::total_cmp).1)
 }
 
 /// A smooth function of position, linear between positions `AREA_STEP` apart.
