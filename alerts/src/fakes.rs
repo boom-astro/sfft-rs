@@ -1,5 +1,8 @@
 use phot::Exposure;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+
+use crate::Shape;
 
 /// Pixels this many times brighter than the noise tell how much noise light brings.
 const LIT: [f64; 2] = [30.0, 300.0];
@@ -69,6 +72,54 @@ pub fn choose(image: &Exposure, count: usize, flux: [f64; 2], name: &str) -> Vec
         fakes.push(Fake {
             sky: image.wcs.sky(at),
             flux: if gone { -bright } else { bright },
+        });
+    }
+    fakes
+}
+
+/// Chooses changes of the stars of an image for a test: by 5 to 100% of their light, evenly
+/// in its logarithm, with as many bright stars as faint ones. Half of them get fainter.
+pub fn vary(image: &Exposure, count: usize, name: &str) -> Vec<Fake> {
+    const CLEAR: f64 = 20.0;
+    const APART: f64 = 40.0;
+    const CHANGE: [f64; 2] = [0.05, 1.0];
+    let shape = Shape::new(&image.psf);
+    let variance = image.error.mapv(|e| e * e);
+    let star = |at: &[f64; 2]| {
+        let star = shape.fit(image.image.view(), variance.view(), *at, true)?;
+        let moved = (star.at[0] - at[0]).hypot(star.at[1] - at[1]);
+        (moved < 0.3 && star.flux > CLEAR * star.error).then_some((star.at, star.flux))
+    };
+    let stars: Vec<([f64; 2], f64)> = image.sources.par_iter().filter_map(star).collect();
+
+    let mut random = Random::new(name);
+    let mut order: Vec<(f64, usize)> = (0..stars.len()).map(|i| (random.uniform(), i)).collect();
+    order.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // The first of each brightness, then the second of each, and so on.
+    let mut each = std::collections::BTreeMap::new();
+    let mut ranked: Vec<(usize, usize)> = order
+        .iter()
+        .map(|&(_, i)| {
+            let rank = each.entry((2.0 * stars[i].1.log10()) as i64).or_insert(0);
+            *rank += 1;
+            (*rank, i)
+        })
+        .collect();
+    ranked.sort_by_key(|(rank, _)| *rank);
+    let mut chosen: Vec<[f64; 2]> = Vec::new();
+    let mut fakes = Vec::new();
+    for (_, i) in ranked {
+        let (at, light) = stars[i];
+        let near = |other: &[f64; 2]| (at[0] - other[0]).hypot(at[1] - other[1]) < APART;
+        if fakes.len() == count || chosen.iter().any(near) {
+            continue;
+        }
+        chosen.push(at);
+        let part = CHANGE[0] * (CHANGE[1] / CHANGE[0]).powf(random.uniform());
+        let fainter = random.uniform() < 0.5;
+        fakes.push(Fake {
+            sky: image.wcs.sky(at),
+            flux: if fainter { -part * light } else { part * light },
         });
     }
     fakes

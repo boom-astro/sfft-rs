@@ -33,27 +33,27 @@ makes alerts for each image that the archive gets from that date on, until it is
 2. **Subtraction.** Roman's pixels are wider than its PSF, so no image can be resampled to another without errors on bright sources. The references are instead solved for the sky between their pixels, on a grid twice as fine, and that sky is brought to the PSF of the new image and compared with each of its pixels. Stars are too sharp for any grid, so they are fitted in all references together, taken out, and put back with the new image's own PSF. What its PSF still misses is measured on the stars of the image, as it varies over the detector, and added to the light of all sources. The new image itself is not touched: its noise stays independent from pixel to pixel, and a new source has its PSF.
 3. **Errors.** The difference has the noise of both sides, measured on blank sky, and an error for bright sources, measured on the sources of the same image. On the light of a galaxy or a star, only larger changes are significant.
 4. **Detection.** Sources at five times their error or more, brighter or fainter than before, are fitted with the PSF.
-5. **Score.** Decision trees give each a score from 0 to 1 from 34 features: its shape in the difference and in the image before anything was done to it, how much light the references have there, streaks and bright stars nearby, flagged pixels, and what the same pixels had in the exposures just before and after, of other parts of the sky. The last ones find hot pixels and the afterglow of bright stars.
+5. **Score.** Decision trees give each a score from 0 to 1 from 34 features: its shape in the difference and in the image before anything was done to it, how much light the references have there, streaks and bright stars nearby, flagged pixels, and what the same pixels had in the exposures just before and after, of other parts of the sky. The last ones find hot pixels and the afterglow of bright stars. A small network then looks at the cutouts of those that are not already unlikely, and gives two fifths of the logarithm of the odds.
 6. **Other exposures.** Exposures of the same night that hold the same place raise the score of a source that is in all of them and lower that of one that is not. On bright galaxies and around bright stars they count less, and on the spikes of bright stars not at all, as what a subtraction leaves there is in all of them too. A source that is a little further along a line in each exposure moves, as objects beyond Neptune do, and is supported by that.
 7. **Objects.** Detections within 0.09″ are one object. Each object is measured in all images of its place, before and after its detection. Small errors of the images' coordinates are taken out.
 8. **Alerts.** Detections with a score of 0.3 or more are written with the history of their object, its fluxes in all images, and cutouts of the new image, the reference and the difference. This is done when all exposures that a detector took in a visit are measured.
 
 ## How well it works
 
-300 sources were added to each of 422 real images. The model was trained on 284 of them, and these are results for others, of detectors that it was not trained on. The depth is the error of a flux on blank sky. "False" is the number per image of detections that were not added and that the other exposure of the visit does not have. The last columns are the shares found with a score above 0.3, of sources with a flux of 20–50 times the depth on blank sky, and of more than 50 times on the centres of galaxies and stars.
+300 sources were added to each of 553 real images, and up to 300 stars were made brighter or fainter in a copy of each. The model was trained on 370 of them, and these are results for the others, of detectors that it was not trained on. The depth is the error of a flux on blank sky. "False" is the number per image of detections that were not added, that the other exposure of the visit does not have, and that are not at a known variable star. The last columns are the shares found with a score above 0.3, of sources with a flux of 20–50 times the depth on blank sky, and of more than 50 times on the centres of galaxies and stars.
 
 | Field | Program | Filter | Depth (nJy) | False | On blank sky | On centres |
 |---|---|---|---|---|---|---|
-| Large Magellanic Cloud | 1008 | F062 | 60 | 25 | 0.79 | 0.65 |
-| M13 | 1055 | F158 | 95 | 10 | 0.91 | 0.83 |
-| Kepler field | 1007 | F087 | 39 | 10 | 0.97 | 0.75 |
+| Large Magellanic Cloud | 1008 | F062 | 79 | 18 | 0.73 | 0.68 |
+| M13 | 1055 | F158 | 95 | 10 | 0.91 | 0.88 |
+| Kepler field | 1007 | F087 | 42 | 6 | 0.94 | 0.81 |
 | Kepler field | 1043 | F158 | 57 | 14 | 0.91 | 0.98 |
-| COSMOS | 1049 | F062 | 47 | 3 | 0.90 | 0.64 |
-| COSMOS | 1049 | F158 | 82 | 1 | 1.00 | 0.78 |
-| High-latitude survey | 1400 | F129 | 18 | 6 | 0.86 | 0.75 |
-| High-latitude survey | 1400 | F213 | 72 | 4 | 0.95 | 0.70 |
+| COSMOS | 1049 | F062 | 139 | 5 | 0.88 | 0.73 |
+| COSMOS | 1049 | F158 | 88 | 0 | 1.00 | 0.78 |
+| High-latitude survey | 1400 | F129 | 18 | 13 | 0.82 | 0.82 |
+| High-latitude survey | 1400 | F213 | 74 | 5 | 0.95 | 0.76 |
 
-- Over all 69 combinations of 22 programs and their filters, the median is 4 false detections per image, and the most is 66.
+- Over all 104 combinations of 32 programs and their filters, the median is 5 false detections per image, and the most is 145, in crowded fields.
 - Shares count places that no reference covers as not found.
 - What is left of the light of a bright star or galaxy is about 2–4% of it, and its error says so. A new source on a bright nucleus has to be brighter than that.
 - An image with 8 references takes 100 s on one core, or 12 s on 32, and about 3 GB of memory. With several at a time, 64 cores finish one every 4 s.
@@ -95,11 +95,12 @@ The model is in [`model`](model), with the script that trains it. It needs jobs 
 
 ```
 sfft-alerts fakes images/NAME_cal.asdf 300 250 25000        # the "fakes" of a job
+sfft-alerts fakes images/NAME_cal.asdf 300 --stars          # changes of stars, for other jobs of the same images
 sfft-alerts measure jobs/NAME.json packs/NAME.pack --model none
-python model/train.py jobs packs model/roman.json --test 7,9
+python model/train.py jobs packs model/roman.json --stars star-jobs star-packs --variables variables.txt --test 7,9
 ```
 
-All exposures of a visit should get the same sources. Everything else that is found counts as false, but little if it is in more than one of them.
+All exposures of a visit should get the same sources. Everything else that is found counts as false, but little if it is in more than one of them, and not at all if it is at a known variable star. The trees go to `roman.json` and the network to `roman.net`.
 
 ## The alerts
 

@@ -157,7 +157,7 @@ pub fn examine(
     let stack = Stack::new(subtracted.image.dim(), &[layer], None)?;
     let mut candidates = find(science, subtracted, beside, &shape, &stack, threshold)?;
     for candidate in &mut candidates {
-        candidate.score = model.map(|model| model.score(candidate, science.rays_marked));
+        candidate.score = model.map(|m| score(m, science, candidate, &Cutouts::default()));
     }
     let plate = Plate::new(&science.wcs, science.shape)?;
     let mut likely: Vec<&mut Candidate> = candidates
@@ -171,12 +171,14 @@ pub fn examine(
             .for_each(|c| c.near = Some(neighbors.around(c.at, &plate)));
     }
     let cutouts = candidates
-        .par_iter()
+        .par_iter_mut()
         .map(|c| {
             if c.score.is_some_and(|score| score < UNLIKELY) {
                 return Cutouts::default();
             }
-            cutouts(science, subtracted, c.at.map(|v| v.round() as isize))
+            let cutouts = cutouts(science, subtracted, c.at.map(|v| v.round() as isize));
+            c.score = model.map(|m| score(m, science, c, &cutouts));
+            cutouts
         })
         .collect();
     let finite = subtracted.image.iter().filter(|v| v.is_finite()).count();
@@ -196,6 +198,10 @@ pub fn examine(
         candidates,
     };
     Ok(Pack::new(header, &shape, &stack, science, cutouts))
+}
+
+fn score(model: &Model, science: &Exposure, one: &Candidate, cutouts: &Cutouts) -> f64 {
+    model.score(one, cutouts, science.noise, science.rays_marked)
 }
 
 fn cutouts(science: &Exposure, subtracted: &Subtracted, near: [isize; 2]) -> Cutouts {
