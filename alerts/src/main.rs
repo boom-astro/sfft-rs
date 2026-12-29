@@ -120,7 +120,7 @@ fn run(arguments: &[&str]) -> Result<(), Error> {
                 let pack = Packed::open(path)?;
                 let mut header = pack.header()?;
                 for candidate in &mut header.candidates {
-                    candidate.score = Some(model.score(&candidate.features));
+                    candidate.score = Some(model.score(candidate, header.rays_marked));
                 }
                 pack.rewrite(path, &header)?;
             }

@@ -56,10 +56,17 @@ pub struct Header {
     pub references: Vec<(String, f64, Quality)>,
     /// The part of the detector with a difference.
     pub covered: f64,
+    /// Whether the image told which pixels cosmic rays hit.
+    #[serde(default = "marked")]
+    pub rays_marked: bool,
     /// The flux that a source of flux 1 has at the nearest pixel, by where it is
     /// within the pixel.
     pub(crate) response: Vec<f64>,
     pub candidates: Vec<Candidate>,
+}
+
+fn marked() -> bool {
+    true
 }
 
 /// A [`Header`] with its images, which are those of the detector.

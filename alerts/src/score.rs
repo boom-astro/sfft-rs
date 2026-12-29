@@ -2,7 +2,10 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, FEATURES};
+use crate::{Candidate, Error, FEATURES};
+
+/// The trust that stays in what can be a cosmic ray.
+const RAY: f64 = 0.25;
 
 /// Decision trees that tell real detections from others by their features.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -66,8 +69,18 @@ impl Model {
         Ok(model)
     }
 
-    /// How likely a detection is to be real, from 0 to 1.
-    pub fn score(&self, features: &[f32]) -> f64 {
+    /// How likely a detection is to be real, from 0 to 1. Where the image does not tell
+    /// which pixels cosmic rays hit, only the change of a star is trusted.
+    pub fn score(&self, candidate: &Candidate, rays_marked: bool) -> f64 {
+        let likely = self.likely(&candidate.features);
+        if rays_marked || is_of_a_star(candidate) {
+            likely
+        } else {
+            RAY * likely
+        }
+    }
+
+    fn likely(&self, features: &[f32]) -> f64 {
         let leaf = |tree: &Tree| {
             let mut i = 0;
             while let Ok(feature) = usize::try_from(tree.feature[i]) {
@@ -84,6 +97,15 @@ impl Model {
         let sum = self.base + self.trees.iter().map(leaf).sum::<f64>();
         1.0 / (1.0 + (-sum).exp())
     }
+}
+
+/// Whether a source looks like a star and the references have one there, which did not
+/// just vanish: that is what a cosmic ray in a reference does.
+fn is_of_a_star(candidate: &Candidate) -> bool {
+    let snr = candidate.flux / candidate.error;
+    let before = candidate.reference.map_or(0.0, |[flux, _]| flux);
+    let least = if candidate.flux > 0.0 { 0.5 } else { 1.2 };
+    candidate.chi2 < 3.0 + 0.005 * snr * snr && before > least * candidate.flux.abs()
 }
 
 #[cfg(test)]
@@ -105,9 +127,45 @@ mod tests {
                 missing_left: vec![true, false, false],
             }],
         };
-        assert!(model.score(&[0.0, 2.9]) < 0.01);
-        assert!(model.score(&[0.0, 3.0]) > 0.99);
-        assert!(model.score(&[0.0, f32::NAN]) < 0.01);
+        assert!(model.likely(&[0.0, 2.9]) < 0.01);
+        assert!(model.likely(&[0.0, 3.0]) > 0.99);
+        assert!(model.likely(&[0.0, f32::NAN]) < 0.01);
+    }
+
+    #[test]
+    fn only_stars_are_trusted_where_no_cosmic_ray_is_marked() {
+        let model = Model {
+            name: "test".into(),
+            threshold: 0.5,
+            features: Vec::new(),
+            base: 20.0,
+            trees: Vec::new(),
+        };
+        let score = |flux: f64, chi2: f64, before: f64, marked: bool| {
+            let candidate = Candidate {
+                at: [0.0; 2],
+                at_error: [0.1; 2],
+                sky: [0.0; 2],
+                flux,
+                error: 1.0,
+                chi2,
+                pixels: 9,
+                science: None,
+                reference: Some([before, 1.0]),
+                features: Vec::new(),
+                score: None,
+                look: None,
+                near: None,
+            };
+            model.score(&candidate, marked)
+        };
+        assert!(score(30.0, 1.0, 100.0, false) > 0.99);
+        assert!(score(-30.0, 1.0, 100.0, false) > 0.99);
+        // Nothing was there, it does not look like a star, or all of it is gone.
+        for (flux, chi2, before) in [(30.0, 1.0, 0.0), (30.0, 40.0, 100.0), (-30.0, 1.0, 30.0)] {
+            assert!(score(flux, chi2, before, false) < 0.3);
+            assert!(score(flux, chi2, before, true) > 0.99);
+        }
     }
 
     #[test]

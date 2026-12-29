@@ -79,6 +79,7 @@ fn image(sources: &[Source], origin: [usize; 2], shift: [f64; 2], seed: u64) -> 
     Image {
         data: data.mapv(|v| v as f32),
         suspect: None,
+        rays_marked: true,
         noise: Noise::Error(variance.mapv(|v| v.sqrt() as f32)),
         wcs,
         camera: Camera {

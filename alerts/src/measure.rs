@@ -157,7 +157,7 @@ pub fn examine(
     let stack = Stack::new(subtracted.image.dim(), &[layer], None)?;
     let mut candidates = find(science, subtracted, beside, &shape, &stack, threshold)?;
     for candidate in &mut candidates {
-        candidate.score = model.map(|model| model.score(&candidate.features));
+        candidate.score = model.map(|model| model.score(candidate, science.rays_marked));
     }
     let plate = Plate::new(&science.wcs, science.shape)?;
     let mut likely: Vec<&mut Candidate> = candidates
@@ -191,6 +191,7 @@ pub fn examine(
         noise: science.noise,
         references: Vec::new(),
         covered: finite as f64 / subtracted.image.len() as f64,
+        rays_marked: science.rays_marked,
         response: Vec::new(),
         candidates,
     };

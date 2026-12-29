@@ -69,6 +69,7 @@ fn exposure(sources: &[Source], shift: [f64; 2], mjd: f64, seed: u64) -> Exposur
             (light[p] + variance[p].sqrt() * random.normal()) as f32
         }),
         suspect: None,
+        rays_marked: true,
         noise: Noise::Error(variance.mapv(|v| v.sqrt() as f32)),
         wcs: Wcs::Fits(Box::new(
             sfft::Wcs::from_header(&Header::new(&header)).unwrap(),
