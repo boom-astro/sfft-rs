@@ -203,14 +203,14 @@ fn run(arguments: &[&str]) -> Result<(), Error> {
             let options = Options::read(options, &["--images", "--model"], &[])?;
             let archive = Archive::new(options.get("--images").unwrap_or("images"));
             let model = options.model()?;
-            let get = |file: &str| {
+            let get = |file: &str, crowded| {
                 let path = PathBuf::from(file);
                 let path = if path.exists() {
                     path
                 } else {
                     archive.get(file)?
                 };
-                Ok(Arc::new(open(&path)?))
+                Ok(Arc::new(open(&path, crowded)?))
             };
             let result = measure(&job, model.as_ref(), &get, &say)?;
             result.write(Path::new(pack))?;
@@ -269,14 +269,14 @@ fn run(arguments: &[&str]) -> Result<(), Error> {
             }
         }
         ["fakes", image, count, "--stars"] => {
-            let exposure = open(Path::new(image))?;
+            let exposure = open(Path::new(image), None)?;
             let fakes = vary(&exposure, number(count)? as usize, image);
             println!("{}", serde_json::to_string(&fakes)?);
         }
         ["fakes", image, count, faint, bright] => {
             let flux = [number(faint)?, number(bright)?];
             let fakes = choose(
-                &open(Path::new(image))?,
+                &open(Path::new(image), None)?,
                 number(count)? as usize,
                 flux,
                 image,

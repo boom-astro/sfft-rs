@@ -345,7 +345,10 @@ impl Survey {
     }
 
     fn one(&self, name: &str, job: &Job, say: Say) -> Result<PathBuf, Error> {
-        let get = |file: &str| self.shelf.get(file, || open(&self.archive.get(file)?));
+        let get = |file: &str, crowded| {
+            let read = || open(&self.archive.get(file)?, crowded);
+            self.shelf.get(file, crowded, read)
+        };
         let path = self.pack(name);
         let work = || {
             let pack = measure(job, self.model.as_ref(), &get, &|_| {})?;
