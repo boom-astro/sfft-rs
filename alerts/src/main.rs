@@ -32,6 +32,8 @@ or, one step at a time:
   sfft-alerts score [--model FILE] PACK...    scores the candidates again
   sfft-alerts repack PACK...                  writes packs of the old format in the new one
   sfft-alerts link STORE PACK...              links what changed to objects
+  sfft-alerts follow STORE EARLIER            gives objects the numbers they have in the
+                                              store of an earlier run
   sfft-alerts alerts STORE FOLDER [--each] [--kafka FILE] [--topic NAME]
                                               writes, and sends, alerts for what is likely
                                               to be real: a file for each image, or for
@@ -160,6 +162,14 @@ fn run(arguments: &[&str]) -> Result<(), Error> {
                 None => store.add(&packs, LEAST)?.len(),
             };
             say(format!("{new} detections"));
+        }
+        ["follow", store, earlier] => {
+            if !Path::new(earlier).exists() {
+                return Err(Error::Input(format!("no store {earlier}")));
+            }
+            let earlier = Store::open(Path::new(earlier))?;
+            let kept = Store::open(Path::new(store))?.follow(&earlier)?;
+            say(format!("{kept} objects keep their numbers"));
         }
         ["alerts", store, folder, options @ ..] => {
             let options = Options::read(options, &["--kafka", "--topic"], &["--each"])?;
