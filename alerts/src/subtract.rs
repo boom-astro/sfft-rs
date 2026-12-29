@@ -77,6 +77,8 @@ pub struct Subtracted {
     /// The error on bright sources, relative to how much their light changes from
     /// pixel to pixel.
     pub inexact: f64,
+    /// Where the sources of the new image are.
+    pub sources: Vec<[f64; 2]>,
 }
 
 impl<'a> Subtraction<'a> {
@@ -152,7 +154,7 @@ impl<'a> Subtraction<'a> {
         let shape = Shape::new(&science.psf);
         let reference = self.reference(&shape, own.view());
         let image = &science.image - &reference.light;
-        let (scene, reference) = (reference.scene, reference.light);
+        let (scene, sources, reference) = (reference.scene, reference.sources, reference.light);
         let change = change(reference.view());
         let mut variance = own;
         // The noise of the references is known up to a factor, as neighbours share it.
@@ -179,6 +181,7 @@ impl<'a> Subtraction<'a> {
             doubt,
             disagreement: scene.misfit,
             inexact: f64::from(inexact),
+            sources,
         })
     }
 }
@@ -186,6 +189,8 @@ impl<'a> Subtraction<'a> {
 /// The sky of the references.
 struct Reference {
     scene: Scene,
+    /// Where the sources are on the new image; the references tell it best for stars.
+    sources: Vec<[f64; 2]>,
     /// As the new image would show it.
     light: Array2<f32>,
 }
@@ -257,7 +262,13 @@ impl Subtraction<'_> {
         if let Some(missed) = missed {
             missed.add_to(&mut light);
         }
-        Reference { scene, light }
+        let places = points.iter().zip(&science.sources);
+        let places = places.map(|(point, own)| if point.flux > 0.0 { point.at } else { *own });
+        Reference {
+            scene,
+            sources: places.collect(),
+            light,
+        }
     }
 }
 

@@ -11,6 +11,8 @@ use crate::{Error, Neighbor, Shape};
 
 /// Detections closer than this many pixels are one.
 const SAME: f64 = 1.0;
+/// A change this many pixels from a known source or closer is its own.
+const CENTERED: f64 = 0.5;
 /// What a [`Candidate`]'s `features` are, in their order.
 pub const FEATURES: [&str; 34] = [
     "snr",
@@ -121,15 +123,20 @@ pub fn find(
     stack: &Stack,
     threshold: f64,
 ) -> Result<Vec<Candidate>, Error> {
-    let layer = sfft::Layer {
-        image: subtracted.image.view(),
+    let (places, rest) = changed(subtracted, shape, threshold);
+    let layer = |image| sfft::Layer {
+        image,
         variance: subtracted.variance.view(),
         psf: shape.centered(),
         scale: 1.0,
         from_stack: None,
         shared: 0.0,
     };
-    let detections = stack.find_transients(&[layer], threshold)?;
+    let known = stack.measure_at(&[layer(subtracted.image.view())], &places)?;
+    let mut detections: Vec<Detection> = known.into_iter().flatten().collect();
+    let rest = [layer(rest.view())];
+    let new = Stack::new(subtracted.image.dim(), &rest, None)?;
+    detections.extend(new.find_transients(&rest, threshold)?);
     let variance = science.error.mapv(|e| e * e);
     let rays = find_cosmic_rays(science.image.view(), variance.view(), shape.centered())?;
     let scene = Scene {
@@ -151,6 +158,33 @@ pub fn find(
         .filter(|(_, c)| (c.flux / c.error).abs() > threshold)
         .collect();
     Ok(distinct(fitted.into_iter().map(|(_, c)| c).collect()))
+}
+
+/// Where known sources changed, and the difference without that. It is least certain
+/// on top of a source, so that a change there can stand out more beside it.
+fn changed(subtracted: &Subtracted, shape: &Shape, threshold: f64) -> (Vec<[f64; 2]>, Array2<f32>) {
+    let mut rest = subtracted.image.clone();
+    let variance = subtracted.variance.view();
+    let fit = |image: &Array2<f32>, place: [f64; 2]| {
+        let fit = shape.fit(image.view(), variance, place, true)?;
+        let moved = (fit.at[0] - place[0]).hypot(fit.at[1] - place[1]);
+        (moved < CENTERED && fit.flux.abs() > threshold * fit.error).then_some(fit)
+    };
+    let places = subtracted.sources.par_iter();
+    let changes = places.filter_map(|&place| Some((place, fit(&rest, place)?)));
+    let mut changes: Vec<([f64; 2], crate::Fitted)> = changes.collect();
+    let snr = |fit: &crate::Fitted| fit.flux.abs() / fit.error;
+    changes.sort_by(|a, b| snr(&b.1).total_cmp(&snr(&a.1)));
+    let mut places = Vec::new();
+    for (place, _) in changes {
+        // Without the light of brighter changes near it.
+        let Some(fit) = fit(&rest, place) else {
+            continue;
+        };
+        shape.add(&mut rest, fit.at, -fit.flux);
+        places.push(place);
+    }
+    (places, rest)
 }
 
 /// The brighter of candidates at the same place.

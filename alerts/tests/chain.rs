@@ -93,6 +93,12 @@ fn exposure(sources: &[Source], shift: [f64; 2], mjd: f64, seed: u64) -> Exposur
     Exposure::whole(image).unwrap()
 }
 
+/// Gives everything the same score.
+fn model() -> Model {
+    let model = json!({"name": "all", "threshold": 0.5, "features": FEATURES.to_vec(), "base": 2.2, "trees": []});
+    serde_json::from_value(model).unwrap()
+}
+
 /// Subtracts four earlier images from a new one and measures it.
 fn pack(science: &Exposure, earlier: &[Source], name: &str, model: &Model) -> Pack {
     let mut subtraction = Subtraction::new(science);
@@ -128,8 +134,7 @@ fn a_new_source_becomes_an_alert() {
 
     let folder = std::env::temp_dir().join(format!("sfft-alerts-{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
-    let model = json!({"name": "all", "threshold": 0.5, "features": FEATURES.to_vec(), "base": 2.2, "trees": []});
-    let model: Model = serde_json::from_value(model).unwrap();
+    let model = model();
     let mut paths = Vec::new();
     let mut sky = [0.0; 2];
     for (i, shift) in [[0.0, 0.0], [7.4, -3.7]].into_iter().enumerate() {
@@ -263,4 +268,32 @@ fn a_new_source_becomes_an_alert() {
         .unwrap();
     assert!(store.unsent(0.5).unwrap().is_empty());
     std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn a_star_that_changes_is_found_where_it_is() {
+    let earlier = field();
+    let star = (0..earlier.len())
+        .filter(|i| i % 3 != 2 && (3..10).contains(&(i / 13)) && (3..10).contains(&(i % 13)))
+        .max_by(|a, b| earlier[*a].1.total_cmp(&earlier[*b].1))
+        .unwrap();
+    let mut now = earlier.clone();
+    let change = 0.3 * now[star].1;
+    now[star].1 += change;
+    let science = exposure(&now, [0.0; 2], 61_375.0, 60);
+    let model = model();
+    let pack = pack(
+        &science,
+        &earlier,
+        "r0104903003001002001_0003_wfi07_f158",
+        &model,
+    );
+    let at = now[star].0;
+    let off = |c: &&alerts::Candidate| (c.at[0] - at[0]).hypot(c.at[1] - at[1]) < 0.3;
+    let found = pack.header.candidates.iter().find(off).unwrap();
+    assert!(
+        (found.flux / change - 1.0).abs() < 0.2,
+        "{found:?} for {change}"
+    );
+    assert!(found.flux > 5.0 * found.error);
 }
