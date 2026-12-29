@@ -2,13 +2,13 @@
 
     python train.py JOBS PACKS MODEL.json [--stars JOBS PACKS] [--variables FILE] [--test 7,9]
 
-JOBS holds the jobs of images with sources added to them, and PACKS what
-`sfft-alerts measure --model none` made of them. Sources that were added are real, and
-all else is false, but counts little if another exposure of the visit has it too. Those
-of --stars have changes of their stars instead, of which only what was added is used.
---variables has a right ascension and a declination on each line, of stars that are known
-to vary: what is found there is not used. With --test, detectors are left out of the
-training and the shares found in them are printed.
+JOBS holds the jobs of images with sources added to them, and PACKS what `sfft-alerts
+measure --model none` made of them. Sources that were added are real, and all else is
+false, but counts little if another exposure of the visit has it too. Those of --stars
+have changes of their stars instead, of which only what was added is used. --variables
+has a right ascension and a declination on each line, of stars that are known to vary or
+that several visits show to do so: what is found there is not used. With --test,
+detectors are left out of the training and the shares found in them are printed.
 
 Decision trees learn from the features. A small network learns from the cutouts and the
 features, and is written beside the trees as MODEL.net. Needs numpy, scipy, xgboost and
