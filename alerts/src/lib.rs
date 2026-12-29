@@ -47,7 +47,7 @@ pub use measure::{Job, examine, measure, open};
 pub use name::Name;
 pub use neighbors::Neighbor;
 pub use network::Network;
-pub use pack::{Cutouts, Forced, Header, Maps, Pack, Packed};
+pub use pack::{Cutouts, Forced, Header, Maps, Pack, Packed, Reference};
 pub use packet::Packets;
 pub use plan::{Known, Rules, plan};
 pub use plate::Plate;

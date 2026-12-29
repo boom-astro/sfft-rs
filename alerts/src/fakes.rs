@@ -18,6 +18,9 @@ pub struct Fake {
     pub sky: [f64; 2],
     /// Nanojanskys; below zero if the source is gone in the new image.
     pub flux: f64,
+    /// If given, all images from this date (MJD) on have the source, references too.
+    #[serde(default)]
+    pub since: Option<f64>,
 }
 
 /// Chooses sources for a test with fluxes between two values, evenly in their
@@ -72,6 +75,7 @@ pub fn choose(image: &Exposure, count: usize, flux: [f64; 2], name: &str) -> Vec
         fakes.push(Fake {
             sky: image.wcs.sky(at),
             flux: if gone { -bright } else { bright },
+            since: None,
         });
     }
     fakes
@@ -120,6 +124,7 @@ pub fn vary(image: &Exposure, count: usize, name: &str) -> Vec<Fake> {
         fakes.push(Fake {
             sky: image.wcs.sky(at),
             flux: if fainter { -part * light } else { part * light },
+            since: None,
         });
     }
     fakes
@@ -129,7 +134,11 @@ pub fn vary(image: &Exposure, count: usize, name: &str) -> Vec<Fake> {
 /// new image has, or those that are gone in it. The name of the image makes the noise
 /// different from that of others.
 pub fn add_fakes(image: &mut Exposure, fakes: &[Fake], name: &str, new: bool) {
-    let fakes: Vec<&Fake> = fakes.iter().filter(|f| (f.flux > 0.0) == new).collect();
+    let there = |fake: &&Fake| match fake.since {
+        Some(since) => image.mjd >= since,
+        None => (fake.flux > 0.0) == new,
+    };
+    let fakes: Vec<&Fake> = fakes.iter().filter(there).collect();
     if fakes.is_empty() {
         return;
     }

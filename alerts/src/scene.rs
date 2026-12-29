@@ -46,6 +46,8 @@ pub struct Scene {
     /// The mean square of what the images differ from the sky around each pixel, over
     /// their variance.
     pub misfit: Array2<f32>,
+    /// Which images have no value at each pixel, or one that is left out: a bit for each.
+    pub holes: Array2<u32>,
 }
 
 impl Scene {
@@ -71,6 +73,7 @@ impl Scene {
             weight: Array2::zeros(shape),
             depth: Array2::zeros(shape),
             misfit: Array2::zeros(shape),
+            holes: Array2::zeros(shape),
         };
         for (i, tile) in solved.iter().enumerate() {
             let (y, x) = (i / tiles.1 * TILE, i % tiles.1 * TILE);
@@ -85,6 +88,8 @@ impl Scene {
             scene.depth.slice_mut(coarse).assign(&part);
             let part = tile.misfit.slice(s![..h, ..w]);
             scene.misfit.slice_mut(coarse).assign(&part);
+            let part = tile.holes.slice(s![..h, ..w]);
+            scene.holes.slice_mut(coarse).assign(&part);
         }
         scene
     }
@@ -205,6 +210,7 @@ struct Tile {
     weight: Array2<f32>,
     depth: Array2<f32>,
     misfit: Array2<f32>,
+    holes: Array2<u32>,
 }
 
 /// A pixel of an image within a tile.
@@ -272,11 +278,17 @@ impl Tile {
             weight: Array2::zeros((TILE, TILE)),
             depth: Array2::zeros((TILE, TILE)),
             misfit: Array2::zeros((TILE, TILE)),
+            holes: Array2::zeros((TILE, TILE)),
         };
         let origin = corner.map(|v| v as f32 - MARGIN as f32);
         let mut samples = Vec::new();
-        for image in images {
-            collect(image, origin, &mut samples);
+        let mut ends = Vec::new();
+        for (i, image) in images.iter().enumerate() {
+            collect(image, origin, &mut samples, |at| {
+                hole(&mut tile.holes, at, i)
+            });
+            beyond(image, corner, |at| hole(&mut tile.holes, at, i));
+            ends.push(samples.len());
         }
         let Some(typical) = samples.iter().map(|s| s.weight).reduce(f32::max) else {
             return tile;
@@ -290,6 +302,10 @@ impl Tile {
             let error = s.variance + (INEXACT * (light - dark)).powi(2);
             (s.value - light).powi(2) > CLIP * CLIP * error
         };
+        for (k, sample) in samples.iter().enumerate().filter(|(_, s)| far(s)) {
+            let i = ends.partition_point(|end| *end <= k);
+            hole(&mut tile.holes, sample.at(), i);
+        }
         let (out, mut samples): (Vec<Sample>, Vec<Sample>) = samples.into_iter().partition(far);
         if !out.is_empty() {
             out.iter().for_each(|s| squares.add(s, -1.0));
@@ -323,8 +339,45 @@ impl Tile {
     }
 }
 
-/// Finds the pixels of an image that are on a tile.
-fn collect(from: &Earlier, origin: [f32; 2], samples: &mut Vec<Sample>) {
+/// Notes that image `i` has no value at the pixel around a position on a tile.
+fn hole(holes: &mut Array2<u32>, at: [f32; 2], i: usize) {
+    let [y, x] = at.map(|v| v.round());
+    if y >= 0.0
+        && x >= 0.0
+        && let Some(holes) = holes.get_mut([y as usize, x as usize])
+    {
+        *holes |= 1_u32.checked_shl(i as u32).unwrap_or(0);
+    }
+}
+
+/// Calls a function with the pixels of a tile that an image does not reach.
+fn beyond(image: &Earlier, corner: [usize; 2], mut f: impl FnMut([f32; 2])) {
+    let (ny, nx) = image.image.dim();
+    let on = |at: [f64; 2]| {
+        let q = image.back.at([0, 1].map(|i| corner[i] as f64 + at[i]));
+        let on = |v: f64, n: usize| v > -0.5 && v < n as f64 - 0.5;
+        on(q[0], ny) && on(q[1], nx)
+    };
+    let last = (TILE - 1) as f64;
+    let corners = [[0.0, 0.0], [0.0, last], [last, 0.0], [last, last]];
+    if corners.into_iter().all(on) {
+        return;
+    }
+    for at in (0..TILE * TILE).map(|i| [i / TILE, i % TILE]) {
+        if !on(at.map(|v| v as f64)) {
+            f(at.map(|v| v as f32));
+        }
+    }
+}
+
+/// Finds the pixels of an image that are on a tile, and calls `none` with the places of
+/// those without a value.
+fn collect(
+    from: &Earlier,
+    origin: [f32; 2],
+    samples: &mut Vec<Sample>,
+    mut none: impl FnMut([f32; 2]),
+) {
     let size = (TILE + 2 * MARGIN) as f64;
     let (ny, nx) = from.image.dim();
     let ends = [[0.0, 0.0], [0.0, size], [size, 0.0], [size, size]];
@@ -352,7 +405,9 @@ fn collect(from: &Earlier, origin: [f32; 2], samples: &mut Vec<Sample>) {
         let (image, variance) = (from.image.row(y), from.variance.row(y));
         positions(from, y, columns.clone(), |x, at| {
             let g = [0, 1].map(|i| (at[i] - origin[i]) * FINE as f32);
-            if image[x].is_finite() && g.iter().all(|g| *g >= 0.0 && *g <= last) {
+            if !image[x].is_finite() {
+                none([0, 1].map(|i| at[i] - origin[i] - MARGIN as f32));
+            } else if g.iter().all(|g| *g >= 0.0 && *g <= last) {
                 samples.push(Sample {
                     node: node(g[0] as usize, g[1] as usize),
                     part: g.map(f32::fract),
@@ -366,6 +421,12 @@ fn collect(from: &Earlier, origin: [f32; 2], samples: &mut Vec<Sample>) {
 }
 
 impl Sample {
+    /// Where it is on the pixels of the tile.
+    fn at(&self) -> [f32; 2] {
+        let node = [self.node / STRIDE, self.node % STRIDE];
+        [0, 1].map(|i| ((node[i] - PAD) as f32 + self.part[i]) / FINE as f32 - MARGIN as f32)
+    }
+
     fn light(&self, c: &[f32]) -> f32 {
         let (wy, wx) = (spline(self.part[0]), spline(self.part[1]));
         let row = |j: usize| -> f32 {

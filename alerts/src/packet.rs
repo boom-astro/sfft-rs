@@ -173,6 +173,8 @@ impl Packets {
         let about = name.as_ref().and_then(|name| program(name.program));
         let dates = header.references.iter().map(|(_, mjd, _)| *mjd);
         let depth = -2.5 * (5.0 * header.depth).log10() + ZERO_POINT;
+        let [flux, error] = whole(s);
+        let held = flux - s.flux;
         json!({
             "diaSourceId": s.id,
             "expId": s.image.id,
@@ -189,14 +191,14 @@ impl Packets {
             "raErr": finite(c.at_error[1] * scale),
             "decErr": finite(c.at_error[0] * scale),
             "band": s.image.band,
-            "psfFlux": s.flux,
-            "psfFluxErr": s.error,
-            "snr": s.flux / s.error,
-            "isNegative": s.flux < 0.0,
+            "psfFlux": flux,
+            "psfFluxErr": error,
+            "snr": flux / error,
+            "isNegative": flux < 0.0,
             "zeroPoint": ZERO_POINT,
             "scienceFlux": c.science.map(|f| f[0]),
             "scienceFluxErr": c.science.map(|f| f[1]),
-            "refFlux": c.reference.map(|f| f[0]),
+            "refFlux": c.reference.map(|f| f[0] - held),
             "refFluxErr": c.reference.map(|f| f[1]),
             "diffimglimmag": finite(depth),
             "psfRChi2": finite(c.chi2),
@@ -207,7 +209,7 @@ impl Packets {
             "ixx": c.look.map(|l| l.moments[0]),
             "iyy": c.look.map(|l| l.moments[1]),
             "ixy": c.look.map(|l| l.moments[2]),
-            "apFlux": c.look.map(|l| l.aperture[0] * s.flux.signum()),
+            "apFlux": c.look.map(|l| l.aperture[0] * s.flux.signum() + held),
             "apFluxErr": c.look.map(|l| l.aperture[1]),
             "elongation": c.feature("elongation"),
             "reliability": s.total,
@@ -217,7 +219,7 @@ impl Packets {
             "isSSCandidate": s.motion.map(|_| true),
             "firstRefMjd": finite(dates.clone().fold(f64::INFINITY, f64::min)),
             "lastRefMjd": finite(dates.clone().fold(f64::NEG_INFINITY, f64::max)),
-            "refMayContainObject": dates.clone().any(|mjd| mjd >= first),
+            "refMayContainObject": s.whole.is_none() && dates.clone().any(|mjd| mjd >= first),
             "field": 0,
             "hp6": cell(6, s.sky),
             "hp9": cell(9, s.sky),
@@ -234,6 +236,12 @@ impl Packets {
             "programCategory": about.map(|a| a[1]),
         })
     }
+}
+
+/// The flux of a detection and its error, with what the references have of the object if
+/// that is known.
+fn whole(s: &Source) -> [f64; 2] {
+    s.whole.map_or([s.flux, s.error], |f| [f.flux, f.error])
 }
 
 /// The stars or the galaxies in the references near a detection.
@@ -342,18 +350,17 @@ fn statistics(object: &Object, seen: &[&Source], images: usize) -> serde_json::V
         if of.is_empty() {
             continue;
         }
-        let fluxes: Vec<f64> = of.iter().map(|s| s.flux).collect();
-        let weights: Vec<f64> = of.iter().map(|s| s.error.powi(-2)).collect();
+        let (fluxes, errors): (Vec<f64>, Vec<f64>) = of.iter().map(|s| whole(s).into()).unzip();
+        let weights: Vec<f64> = errors.iter().map(|error| error.powi(-2)).collect();
         let sum: f64 = weights.iter().sum();
         let mean = fluxes.iter().zip(&weights).map(|(f, w)| f * w).sum::<f64>() / sum;
         let slopes = of.iter().enumerate().flat_map(|(i, a)| {
             of[i + 1..].iter().filter_map(move |b| {
                 let days = b.image.mjd - a.image.mjd;
-                (days > 0.0).then_some((b.flux - a.flux) / days)
+                (days > 0.0).then_some((whole(b)[0] - whole(a)[0]) / days)
             })
         });
         let slope = slopes.max_by(|a, b| a.abs().total_cmp(&b.abs()));
-        let errors: f64 = of.iter().map(|s| s.error).sum();
         let mut put = |key: &str, v: serde_json::Value| put(format!("{band}PsfFlux{key}"), v);
         put("Mean", json!(mean));
         put("MeanErr", json!(sum.powf(-0.5)));
@@ -368,12 +375,17 @@ fn statistics(object: &Object, seen: &[&Source], images: usize) -> serde_json::V
             json!(fluxes.iter().copied().fold(f64::NEG_INFINITY, f64::max)),
         );
         put("MaxSlope", json!(slope));
-        put("ErrMean", json!(errors / of.len() as f64));
+        put(
+            "ErrMean",
+            json!(errors.iter().sum::<f64>() / of.len() as f64),
+        );
     }
     out.into()
 }
 
 fn forced(point: &Point, object: &Object, now: f64) -> serde_json::Value {
+    let raw = [point.flux, point.error];
+    let [flux, error] = point.whole.map_or(raw, |f| [f.flux, f.error]);
     json!({
         // One object has at most one in each image, of up to four million in a store.
         "diaForcedSourceId": ((object.id - FIRST) << 22) | ((point.image.id - FIRST) % (1 << 22)),
@@ -382,8 +394,8 @@ fn forced(point: &Point, object: &Object, now: f64) -> serde_json::Value {
         "ra": object.sky[0],
         "dec": object.sky[1],
         "band": point.image.band,
-        "psfFlux": point.flux,
-        "psfFluxErr": point.error,
+        "psfFlux": flux,
+        "psfFluxErr": error,
         "zeroPoint": ZERO_POINT,
         "psfFitFlags": 0,
         "midpointMjd": point.image.mjd,
