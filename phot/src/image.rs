@@ -56,6 +56,10 @@ pub struct Camera {
     /// The width of a star, as the standard deviation of a Gaussian; `None` if it
     /// changes with the seeing.
     pub width: Option<f64>,
+    /// Whether the PSF is measured as in a crowded image; `None` if each image tells.
+    /// Bright stars leave rings in the difference of two images that are not alike in
+    /// this.
+    pub crowded: Option<bool>,
     /// The PSF is that of this many stars nearest to the source, if stars change across
     /// a detector; of the brightest ones otherwise.
     pub nearest: Option<usize>,

@@ -36,7 +36,8 @@ pub struct Exposure {
     pub stars: Vec<CatalogStar>,
     /// The positions of all sources on the detector, stars or not.
     pub sources: Vec<[f64; 2]>,
-    /// Whether they are so close together that few stars stand alone.
+    /// Whether the PSF was measured as if they were so close together that few stars
+    /// stand alone.
     pub crowded: bool,
 }
 
@@ -95,7 +96,9 @@ impl Exposure {
         }
         let (mut psf, mut stars) =
             Psf::from_stars(data.view(), error.view(), &candidates, width, image.light)?;
-        let crowded = stars::are_crowded(&sources, data.len(), width);
+        let crowded = camera
+            .crowded
+            .unwrap_or_else(|| stars::are_crowded(&sources, data.len(), width));
         if crowded {
             let plenty = stars::find_plenty(data.view(), whole, &sources, width);
             (psf, stars) =

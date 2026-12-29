@@ -76,6 +76,7 @@ fn exposure(sources: &[Source], shift: [f64; 2], mjd: f64, seed: u64) -> Exposur
         )),
         camera: Camera {
             width: Some(0.64),
+            crowded: None,
             nearest: None,
             sky_cell: 64,
             cutout: 1024,

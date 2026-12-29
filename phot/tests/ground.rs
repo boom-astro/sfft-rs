@@ -64,6 +64,7 @@ fn image(sources: &[([f64; 2], f64)], fwhm: f64, shift: [f64; 2], seed: u64) -> 
         )),
         camera: Camera {
             width: None,
+            crowded: None,
             nearest: Some(100),
             sky_cell: 128,
             cutout: 1024,

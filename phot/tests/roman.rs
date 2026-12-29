@@ -84,6 +84,7 @@ fn image(sources: &[Source], origin: [usize; 2], shift: [f64; 2], seed: u64) -> 
         wcs,
         camera: Camera {
             width: Some(0.64),
+            crowded: None,
             nearest: None,
             sky_cell: 64,
             cutout: 1024,

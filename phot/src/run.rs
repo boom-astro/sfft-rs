@@ -95,8 +95,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let name = Path::new(path)
                     .file_name()
                     .map_or(path.into(), |n| n.to_string_lossy());
-                let band = exposures.read.first().map(|e| e.band.as_str());
-                let read = open(path.as_ref(), [ra, dec], band);
+                let read = open(path.as_ref(), [ra, dec], exposures.read.first());
                 let answer = Read {
                     image: &name,
                     error: read.as_ref().err().map(ToString::to_string),
@@ -125,15 +124,19 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn open(path: &Path, position: [f64; 2], band: Option<&str>) -> Result<Exposure, Error> {
-    let image = Image::open(path, position)?;
-    match band {
-        Some(band) if band != image.band => Err(Error::Input(format!(
-            "it is in {}, and the others in {band}",
-            image.band
-        ))),
-        _ => Exposure::new(image, position),
+/// All images are taken to be as crowded as the first.
+fn open(path: &Path, position: [f64; 2], first: Option<&Exposure>) -> Result<Exposure, Error> {
+    let mut image = Image::open(path, position)?;
+    if let Some(first) = first {
+        if first.band != image.band {
+            return Err(Error::Input(format!(
+                "it is in {}, and the others in {}",
+                image.band, first.band
+            )));
+        }
+        image.camera.crowded = Some(first.crowded);
     }
+    Exposure::new(image, position)
 }
 
 fn measure(

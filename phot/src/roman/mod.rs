@@ -24,6 +24,7 @@ const NJY_PER_MJY: f64 = 1e15;
 const CAMERA: Camera = Camera {
     // Good enough in every filter.
     width: Some(0.64),
+    crowded: None,
     nearest: None,
     sky_cell: 64,
     cutout: 1024,
