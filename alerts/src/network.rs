@@ -47,8 +47,8 @@ impl Network {
             let (steps, after) = after.split_at_checked(2 * rows * columns).ok_or_else(bad)?;
             rest = after;
             let step = f32::from_le_bytes(*step);
-            let values = steps.chunks_exact(2);
-            let values = values.map(|b| step * f32::from(i16::from_le_bytes([b[0], b[1]])));
+            let values = steps.as_chunks().0.iter();
+            let values = values.map(|b| step * f32::from(i16::from_le_bytes(*b)));
             Array2::from_shape_vec((rows, columns), values.collect()).map_err(|_| bad())
         };
         let mut layers = |shapes: &[[usize; 2]], pixels: usize| {
