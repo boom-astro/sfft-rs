@@ -43,6 +43,16 @@ const STREAK_SHARE: f64 = 0.1;
 const EVIDENCE: f64 = 6.0;
 /// A detector reaches this far from its middle, in degrees.
 const REACH: f64 = 0.1;
+/// The least significance of what is still there.
+const THERE: f64 = 3.0;
+/// Detections with this score are likely real, unless an image has more of them than
+/// this where the sky is blank.
+const LIKELY: f64 = 0.3;
+const MANY: f64 = 20.0;
+/// What remains of the score of what is most likely a flaw.
+const FLAW: f64 = 0.25;
+/// The largest part of the variance from bright sources where the sky is blank.
+const BLANK: f64 = 0.3;
 
 const TABLES: &str = "
 CREATE TABLE IF NOT EXISTS images (
@@ -181,13 +191,11 @@ impl Store {
         let work = self.db.transaction()?;
         let mut images = Vec::new();
         let mut sources = Vec::new();
-        for (path, header) in &new {
-            let image = insert_image(&work, path, header)?;
-            for (i, candidate) in header.candidates.iter().enumerate() {
-                if candidate.score.is_some_and(|score| score >= least) {
-                    let scale = header.plate.scale();
-                    sources.push(link(&work, &image, (i, candidate), scale)?);
-                }
+        for (path, header) in new {
+            let image = insert_image(&work, &path, &header)?;
+            let scale = header.plate.scale();
+            for (i, candidate) in shown(header.candidates, least) {
+                sources.push(link(&work, &image, (i, &candidate), scale)?);
             }
             images.push(image);
         }
@@ -264,17 +272,14 @@ impl Store {
         images.retain(|image| area.holds(image.middle, REACH));
         images.sort_by(|a, b| a.mjd.total_cmp(&b.mjd));
         // What moves can come from outside, and has its alert there.
-        let show = |image: &Stored| {
+        let read = |image: &Stored| {
             let header = Pack::header(&image.pack)?;
             let scale = header.plate.scale();
-            let all = header.candidates.into_iter().enumerate();
-            let here = all.filter(|(_, candidate)| {
-                candidate.score.is_some_and(|score| score >= least)
-                    && area.holds(moved(candidate.sky, image.offset), AROUND)
-            });
-            Ok((scale, here.collect()))
+            let mut here = shown(header.candidates, least);
+            here.retain(|(_, one)| area.holds(moved(one.sky, image.offset), AROUND));
+            Ok((scale, here))
         };
-        let shown = images.par_iter().map(show);
+        let shown = images.par_iter().map(read);
         let shown = shown.collect::<Result<Vec<(f64, Vec<(usize, Candidate)>)>, Error>>()?;
         let mut sources = Vec::new();
         for (image, (scale, shown)) in images.iter().zip(&shown) {
@@ -721,7 +726,7 @@ fn conclude<'a>(
     } else {
         (stays, [None; 2])
     };
-    let total = 1.0 / (1.0 + (-logit(source.score) - sum).exp());
+    let total = chance(logit(source.score) + sum);
     let sql = "UPDATE sources SET total = ?1, north = ?2, east = ?3 WHERE id = ?4";
     let mut put = work.prepare_cached(sql)?;
     put.execute(params![total, motion[0], motion[1], source.id])?;
@@ -733,12 +738,51 @@ fn logit(score: f64) -> f64 {
     (score / (1.0 - score)).ln()
 }
 
+fn chance(logit: f64) -> f64 {
+    1.0 / (1.0 + (-logit).exp())
+}
+
+/// Whether the image has nothing at the place, so that only the references differ.
+fn absent(candidate: &Candidate) -> bool {
+    candidate.feature("science_snr").unwrap_or(0.0) < THERE
+}
+
+/// The detections of an image to link, with their numbers there. What is absent and was
+/// in a single reference is most often a cosmic ray, and what looks brighter but is
+/// absent is a flaw of the references: they count for less, but can still be looked up.
+/// Where an image has many likely ones on blank sky, most are false, so that each needs
+/// more support from other exposures. Many stars may vary.
+fn shown(candidates: Vec<Candidate>, least: f64) -> Vec<(usize, Candidate)> {
+    let possible = |one: &Candidate| {
+        let references = one.feature("references").unwrap_or(0.0);
+        !absent(one) || (one.flux < 0.0 && references > 1.5)
+    };
+    let mut shown: Vec<(usize, Candidate)> = candidates
+        .into_iter()
+        .enumerate()
+        .filter(|(_, one)| one.score.is_some_and(|score| score >= least))
+        .collect();
+    for (_, one) in shown.iter_mut().filter(|(_, one)| !possible(one)) {
+        one.score = one.score.map(|score| FLAW * score);
+    }
+    let blank = |one: &Candidate| one.feature("doubt").unwrap_or(0.0) < BLANK;
+    let likely = |(_, one): &&(usize, Candidate)| blank(one) && one.score >= Some(LIKELY);
+    let excess = (shown.iter().filter(likely).count() as f64 / MANY).max(1.0);
+    for (_, one) in shown.iter_mut().filter(|(_, one)| blank(one)) {
+        one.score = one
+            .score
+            .map(|score| chance(logit(score) - 2.0 * excess.ln()));
+    }
+    shown
+}
+
 /// What is on the sky is in all exposures. So is what a galaxy or a star leaves in the
 /// difference, so they confirm less where there is much light, or a bright star near,
-/// and nothing on its spikes.
+/// and nothing on its spikes. Exposures share their references, and with them what is absent.
 fn trust(candidate: &Candidate) -> f64 {
     let feature = |name| candidate.feature(name).unwrap_or(0.0);
-    if feature("streak") > STREAK && feature("streak_share") > STREAK_SHARE {
+    let on_line = feature("streak") > STREAK && feature("streak_share") > STREAK_SHARE;
+    if on_line || absent(candidate) {
         return 0.0;
     }
     let doubt = candidate.feature("doubt").unwrap_or(1.0);
@@ -908,6 +952,71 @@ mod tests {
         ];
         let points = points.iter().map(|p| (&p.image, [p.flux, p.error]));
         evidence(&source(1, 100.0, [0.0; 2], 0.3, trust), points)
+    }
+
+    fn candidate(flux: f64, there: f64, references: f64) -> Candidate {
+        let of = |name: &&str| match *name {
+            "science_snr" => there as f32,
+            "references" => references as f32,
+            _ => 0.0,
+        };
+        Candidate {
+            at: [0.0; 2],
+            at_error: [0.1; 2],
+            sky: [150.0, 2.0],
+            flux,
+            error: 1.0,
+            chi2: 1.0,
+            pixels: 25,
+            science: None,
+            reference: None,
+            features: crate::FEATURES.iter().map(of).collect(),
+            score: Some(0.5),
+            look: None,
+            near: None,
+        }
+    }
+
+    #[test]
+    fn what_is_absent_needs_more_than_one_reference() {
+        let vanished = candidate(-10.0, 0.0, 4.0);
+        assert_eq!(trust(&vanished), 0.0);
+        let fainter = candidate(-10.0, 20.0, 1.0);
+        let new = candidate(10.0, 10.0, 1.0);
+        assert!(trust(&fainter) > 0.0 && trust(&new) > 0.0);
+        let all = vec![
+            candidate(-10.0, 0.0, 1.0),
+            vanished,
+            candidate(10.0, 0.0, 4.0),
+            fainter,
+            new,
+        ];
+        let shown = shown(all, 0.02);
+        let scores: Vec<f64> = shown.iter().map(|(_, one)| one.score.unwrap()).collect();
+        assert_eq!(scores, [0.125, 0.5, 0.125, 0.5, 0.5]);
+    }
+
+    #[test]
+    fn an_image_with_many_detections_is_trusted_less() {
+        let score = |number| {
+            let shown = shown(vec![candidate(10.0, 10.0, 4.0); number], 0.02);
+            assert_eq!(shown.len(), number);
+            shown[0].1.score.unwrap()
+        };
+        assert!((score(20) - 0.5).abs() < 1e-9);
+        assert!((score(40) - 0.2).abs() < 1e-9);
+        assert!(score(1000) < 0.001);
+        // Changes of stars neither count nor suffer.
+        let mut star = candidate(10.0, 100.0, 4.0);
+        star.features[crate::FEATURES
+            .iter()
+            .position(|name| *name == "doubt")
+            .unwrap()] = 0.8;
+        let mut both = vec![star; 100];
+        both.extend(vec![candidate(10.0, 10.0, 4.0); 40]);
+        let shown = shown(both, 0.02);
+        assert_eq!(shown[0].1.score, Some(0.5));
+        assert!((shown[100].1.score.unwrap() - 0.2).abs() < 1e-9);
     }
 
     #[test]
