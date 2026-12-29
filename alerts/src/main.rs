@@ -2,11 +2,12 @@
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Instant;
 
 use alerts::{
-    Archive, Area, Error, Job, Known, Model, Pack, Packets, Rules, Store, Survey, Topic, append,
-    choose, measure, open, plan, read, send, send_each,
+    Archive, Area, Error, Job, Known, Model, Pack, Packed, Packets, Rules, Shelf, Store, Survey,
+    Topic, append, choose, measure, open, plan, read, send, send_each,
 };
 use phot::parse_mjd;
 use rayon::prelude::*;
@@ -29,6 +30,7 @@ or, one step at a time:
                                               measures those of a list of jobs that the
                                               packs of a folder do not have yet
   sfft-alerts score [--model FILE] PACK...    scores the candidates again
+  sfft-alerts repack PACK...                  writes packs of the old format in the new one
   sfft-alerts link STORE PACK...              links what changed to objects
   sfft-alerts alerts STORE FOLDER [--each] [--kafka FILE] [--topic NAME]
                                               writes, and sends, alerts for what is likely
@@ -57,11 +59,15 @@ and to look at the results:
 const LEAST: f64 = 0.02;
 /// Images measured before those that take too much space are removed.
 const AT_ONCE: usize = 54;
+const STACK: usize = 64 << 20;
 const TOPIC: &str = "roman_alerts";
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    // A thread that waits takes up the work of other images, on top of its own.
+    let threads = rayon::ThreadPoolBuilder::new().stack_size(STACK);
+    threads.build_global().expect("no thread runs yet");
     match run(&arguments) {
         Ok(()) => ExitCode::SUCCESS,
         Err(why) => {
@@ -111,12 +117,19 @@ fn run(arguments: &[&str]) -> Result<(), Error> {
                 _ => (Model::roman()?, packs),
             };
             for path in packs.iter().map(Path::new) {
-                let mut pack = Pack::read(path)?;
-                for candidate in &mut pack.header.candidates {
+                let pack = Packed::open(path)?;
+                let mut header = pack.header()?;
+                for candidate in &mut header.candidates {
                     candidate.score = Some(model.score(&candidate.features));
                 }
-                pack.write(path)?;
+                pack.rewrite(path, &header)?;
             }
+        }
+        ["repack", packs @ ..] => {
+            let repack = |path: &&str| Pack::repack(Path::new(path)).map(usize::from);
+            let old = packs.par_iter().map(repack);
+            let old = old.try_reduce(|| 0, |a, b| Ok(a + b))?;
+            say(format!("{old} of {} packs were old", packs.len()));
         }
         [command @ ("images" | "link"), store, rest @ ..] => {
             let mut store = Store::open(Path::new(store))?;
@@ -169,11 +182,12 @@ fn run(arguments: &[&str]) -> Result<(), Error> {
             let model = options.model()?;
             let get = |file: &str| {
                 let path = PathBuf::from(file);
-                if path.exists() {
-                    Ok(path)
+                let path = if path.exists() {
+                    path
                 } else {
-                    archive.get(file)
-                }
+                    archive.get(file)?
+                };
+                Ok(Arc::new(open(&path)?))
             };
             let result = measure(&job, model.as_ref(), &get, &say)?;
             result.write(Path::new(pack))?;
@@ -208,17 +222,17 @@ fn run(arguments: &[&str]) -> Result<(), Error> {
         ["features"] => println!("{}", alerts::FEATURES.join("\n")),
         ["show", pack] => println!(
             "{}",
-            serde_json::to_string(&Pack::header(Path::new(pack))?)?
+            serde_json::to_string(&Packed::open(Path::new(pack))?.header()?)?
         ),
         ["flux", pack, position @ ..] => {
-            let pack = Pack::read(Path::new(pack))?;
+            let pack = Packed::open(Path::new(pack))?;
             let print = |position: &[&str]| {
                 let [ra, dec] = position else {
                     return Err(Error::Input(format!("{position:?} is not a position")));
                 };
-                match pack.flux([number(ra)?, number(dec)?]) {
-                    Some(forced) => println!("{:.1} {:.1}", forced.flux, forced.error),
-                    None => println!("nan nan"),
+                match pack.fluxes(&[[number(ra)?, number(dec)?]])?[..] {
+                    [Some(forced)] => println!("{:.1} {:.1}", forced.flux, forced.error),
+                    _ => println!("nan nan"),
                 }
                 Ok(())
             };
@@ -365,6 +379,7 @@ fn watch(
     }
     if let Some(together) = options.get("--together") {
         survey.together = number(together)? as usize;
+        survey.shelf = Shelf::new(12 * survey.together.max(1));
     }
     if let Some(keep) = options.get("--keep") {
         survey.keep = (number(keep)? * 1e9) as u64;

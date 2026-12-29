@@ -3,11 +3,12 @@
 #[path = "../../phot/tests/common/mod.rs"]
 mod common;
 
-use alerts::{Area, Pack, Packets, Store, Subtraction, examine};
+use alerts::{Area, FEATURES, Model, Pack, Packed, Packets, Store, Subtraction, examine};
 use apache_avro::types::Value;
 use common::Random;
 use ndarray::Array2;
 use phot::{Camera, Exposure, Image, Light, Noise, Wcs};
+use serde_json::json;
 use sfft::{Header, Interpolation};
 
 const SIDE: usize = 640;
@@ -93,19 +94,15 @@ fn exposure(sources: &[Source], shift: [f64; 2], mjd: f64, seed: u64) -> Exposur
 }
 
 /// Subtracts four earlier images from a new one and measures it.
-fn pack(science: &Exposure, earlier: &[Source], name: &str) -> Pack {
+fn pack(science: &Exposure, earlier: &[Source], name: &str, model: &Model) -> Pack {
     let mut subtraction = Subtraction::new(science);
     let shifts = [[0.3, 0.1], [2.62, -1.4], [-3.17, 4.83], [5.9, 3.55]];
     for (i, shift) in shifts.into_iter().enumerate() {
         let reference = exposure(earlier, shift, 61_300.0 + i as f64 / 100.0, 40 + i as u64);
-        subtraction.add(reference).unwrap();
+        subtraction.add(&reference).unwrap();
     }
     let subtracted = subtraction.finish().unwrap();
-    let mut pack = examine(name, science, &subtracted, &[], 5.0, None).unwrap();
-    for candidate in &mut pack.header.candidates {
-        candidate.score = Some(0.9);
-    }
-    pack
+    examine(name, science, &subtracted, &[], 5.0, Some(model)).unwrap()
 }
 
 fn field_of<'a>(record: &'a Value, name: &str) -> &'a Value {
@@ -131,12 +128,14 @@ fn a_new_source_becomes_an_alert() {
 
     let folder = std::env::temp_dir().join(format!("sfft-alerts-{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
+    let model = json!({"name": "all", "threshold": 0.5, "features": FEATURES.to_vec(), "base": 2.2, "trees": []});
+    let model: Model = serde_json::from_value(model).unwrap();
     let mut paths = Vec::new();
     let mut sky = [0.0; 2];
     for (i, shift) in [[0.0, 0.0], [7.4, -3.7]].into_iter().enumerate() {
         let name = format!("r0104903003001002001_000{}_wfi07_f158", i + 1);
         let science = exposure(&now, shift, 61_375.0 + i as f64 / 100.0, 50 + i as u64);
-        let pack = pack(&science, &earlier, &name);
+        let pack = pack(&science, &earlier, &name, &model);
         sky = science.wcs.sky([at[0] + shift[0], at[1] + shift[1]]);
         let off = |sky2: [f64; 2]| (sky2[0] - sky[0]).hypot(sky2[1] - sky[1]) / PIXEL;
         let candidates = &pack.header.candidates;
@@ -154,7 +153,7 @@ fn a_new_source_becomes_an_alert() {
         // The stored maps give the same flux.
         let path = folder.join(format!("{name}.pack"));
         pack.write(&path).unwrap();
-        let forced = Pack::read(&path).unwrap().flux(sky).unwrap();
+        let forced = Packed::open(&path).unwrap().fluxes(&[sky]).unwrap()[0].unwrap();
         assert!((forced.flux / found.flux - 1.0).abs() < 0.2, "{forced:?}");
         paths.push(path);
     }
@@ -194,9 +193,8 @@ fn a_new_source_becomes_an_alert() {
     assert_eq!(points(&part, &own[0]), points(&store, &sources[0]));
 
     let packets = Packets::new(0.5, "test").unwrap();
-    let pack = Pack::read(&last.image.pack).unwrap();
     let shown = Pack::shown(&last.image.pack, &[last.candidate]).unwrap();
-    assert_eq!(shown.1[last.candidate], pack.cutouts[last.candidate]);
+    assert_eq!(shown.1[last.candidate].side, 63);
     let history = store.history(last.object).unwrap();
     let alert = packets.alert(last, &history, &shown, 61_376.0).unwrap();
     let message = packets.message(alert.clone()).unwrap();
@@ -222,6 +220,39 @@ fn a_new_source_becomes_an_alert() {
         panic!()
     };
     assert_eq!((before.len(), points.len()), (1, 2));
+    let nearest = |kind: &str| {
+        let Value::Array(matches) = field_of(alert, kind) else {
+            panic!()
+        };
+        let number = |name: &str| match field_of(&matches[0], name) {
+            Value::Float(v) => f64::from(*v),
+            v => panic!("{v:?}"),
+        };
+        [
+            "sep",
+            "classStar",
+            "magAuto",
+            "halfLightRadius",
+            "elongation",
+        ]
+        .map(number)
+    };
+    let [away, point, magnitude, half, elongation] = nearest("refGalaxyMatches");
+    assert!(
+        (away / (3600.0 * PIXEL * 3.3_f64.hypot(2.4)) - 1.0).abs() < 0.05,
+        "{away}"
+    );
+    assert!(
+        (half / (3600.0 * PIXEL * 1.177 * galaxy.2) - 1.0).abs() < 0.1,
+        "{half}"
+    );
+    assert!(
+        (magnitude - 31.4 + 2.5 * galaxy.1.log10()).abs() < 0.1,
+        "{magnitude}"
+    );
+    assert!(point < 0.1 && elongation < 1.1, "{point} {elongation}");
+    let [away, point, ..] = nearest("refStarMatches");
+    assert!(away > 1.0 && point > 0.8, "{away} {point}");
     let Value::Bytes(cutout) = field_of(alert, "cutoutDifference") else {
         panic!()
     };

@@ -9,7 +9,7 @@ use serde_json::{Map, json};
 use crate::healpix::cell;
 use crate::pack::Cutouts;
 use crate::store::{FIRST, History, Object, Point, Source, Stored};
-use crate::{Error, Header, Name, Pack};
+use crate::{Error, Header, Name, Neighbor, Pack};
 
 /// The version of RAPID's packets that these are.
 const VERSION: &str = "00.10";
@@ -92,9 +92,11 @@ impl Packets {
             .filter(|s| s.id != source.id && past(s.image.mjd))
             .collect();
         before.drain(..before.len().saturating_sub(HISTORY));
+        let dates = detections.iter().map(|s| s.image.mjd);
+        let first = dates.fold(f64::MAX, f64::min);
         let history = before
             .iter()
-            .map(|s| Ok(self.detection(s, &*self.header(&s.image)?, now)))
+            .map(|s| Ok(self.detection(s, &*self.header(&s.image)?, first, now)))
             .collect::<Result<Vec<serde_json::Value>, Error>>()?;
         let seen: Vec<&Source> = detections.iter().filter(|s| past(s.image.mjd)).collect();
         let points: Vec<&Point> = points.iter().filter(|p| past(p.image.mjd)).collect();
@@ -104,9 +106,11 @@ impl Packets {
             "pipelineVersion": concat!("sfft-alerts ", env!("CARGO_PKG_VERSION")),
             "timeProcessedMjd": now,
             "diaSourceId": source.id,
-            "diaSource": self.detection(source, header, now),
+            "diaSource": self.detection(source, header, first, now),
             "prvDiaSources": history,
             "diaObject": statistics(object, &seen, points.len()),
+            "refStarMatches": matches(source, header, true),
+            "refGalaxyMatches": matches(source, header, false),
             "prvDiaForcedSources": recent.iter().map(|p| forced(p, object, now)).collect::<Vec<_>>(),
         });
         let Value::Map(mut alert) = Value::from(alert) else {
@@ -160,11 +164,12 @@ impl Packets {
         Ok(std::fs::rename(part, path)?)
     }
 
-    fn detection(&self, s: &Source, header: &Header, now: f64) -> serde_json::Value {
+    fn detection(&self, s: &Source, header: &Header, first: f64, now: f64) -> serde_json::Value {
         let c = &header.candidates[s.candidate];
         let scale = header.plate.scale();
         let name = Name::parse(&s.image.name).ok();
         let part = |f: fn(&Name) -> i32| name.as_ref().map(f);
+        let about = name.as_ref().and_then(|name| program(name.program));
         let dates = header.references.iter().map(|(_, mjd, _)| *mjd);
         let depth = -2.5 * (5.0 * header.depth).log10() + ZERO_POINT;
         json!({
@@ -195,14 +200,23 @@ impl Packets {
             "diffimglimmag": finite(depth),
             "psfRChi2": finite(c.chi2),
             "psfNdata": c.pixels as i32,
-            "sharpness": c.feature("peak"),
+            "sharpness": c.look.map(|l| l.sharpness),
+            "roundness1": c.look.map(|l| l.roundness[0]),
+            "roundness2": c.look.map(|l| l.roundness[1]),
+            "ixx": c.look.map(|l| l.moments[0]),
+            "iyy": c.look.map(|l| l.moments[1]),
+            "ixy": c.look.map(|l| l.moments[2]),
+            "apFlux": c.look.map(|l| l.aperture[0] * s.flux.signum()),
+            "apFluxErr": c.look.map(|l| l.aperture[1]),
             "elongation": c.feature("elongation"),
             "reliability": s.total,
             "reliabilityThreshold": self.threshold,
             "reliabilityVersion": self.model,
             "psfFitFlags": 0,
+            "isSSCandidate": s.motion.map(|_| true),
             "firstRefMjd": finite(dates.clone().fold(f64::INFINITY, f64::min)),
-            "lastRefMjd": finite(dates.fold(f64::NEG_INFINITY, f64::max)),
+            "lastRefMjd": finite(dates.clone().fold(f64::NEG_INFINITY, f64::max)),
+            "refMayContainObject": dates.clone().any(|mjd| mjd >= first),
             "field": 0,
             "hp6": cell(6, s.sky),
             "hp9": cell(9, s.sky),
@@ -215,8 +229,51 @@ impl Packets {
             "observation": part(|n| n.observation),
             "visit": part(|n| n.visit),
             "exposure": part(|n| n.exposure),
+            "survey": about.map(|a| a[2]),
+            "programCategory": about.map(|a| a[1]),
         })
     }
+}
+
+/// The stars or the galaxies in the references near a detection.
+fn matches(s: &Source, header: &Header, stars: bool) -> Option<Vec<serde_json::Value>> {
+    let c = &header.candidates[s.candidate];
+    let scale = 3600.0 * header.plate.scale();
+    let shrink = c.sky[1].to_radians().cos();
+    let of_kind = |n: &&Neighbor| (n.point >= 0.5) == stars;
+    let near = c.near.as_ref()?.iter().filter(of_kind);
+    let matches = near.map(|n| {
+        let east = (n.sky[0] - c.sky[0] + 540.0).rem_euclid(360.0) - 180.0;
+        let north = n.sky[1] - c.sky[1];
+        let [ra, dec] = [(s.sky[0] + east).rem_euclid(360.0), s.sky[1] + north];
+        let east = east * shrink;
+        json!({
+            "sourceId": format!("{ra:.5}{dec:+.5}"),
+            "ra": ra,
+            "dec": dec,
+            "sep": 3600.0 * east.hypot(north),
+            "pa": east.atan2(north).to_degrees().rem_euclid(360.0),
+            "classStar": n.point,
+            "flags": n.flags,
+            "magAuto": -2.5 * n.flux.log10() + ZERO_POINT,
+            "magErrAuto": 2.5 / 10_f64.ln() * n.error / n.flux,
+            "elongation": n.elongation,
+            "fwhm": n.fwhm.map(|v| v * scale),
+            "halfLightRadius": n.half_light * scale,
+            "kronRadius": n.kron,
+        })
+    });
+    Some(matches.collect())
+}
+
+/// The number, category and title of a program.
+fn program(number: i32) -> Option<[&'static str; 3]> {
+    let lines = include_str!("../schema/programs.tsv").lines();
+    let mut programs = lines.map(|line| {
+        let mut parts = line.splitn(3, '\t');
+        std::array::from_fn(|_| parts.next().unwrap_or_default())
+    });
+    programs.find(|p: &[&str; 3]| p[0].parse() == Ok(number))
 }
 
 /// Puts named schemas where a schema first names them.

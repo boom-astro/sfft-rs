@@ -21,49 +21,58 @@ const ROUNDS: usize = 4;
 /// How large the parts are expected to be.
 const USUAL: f64 = 0.05;
 
-/// Adds to the light of sources what makes `left`, which they leave of an image, least in
-/// the pixels with more light than `least` times their error.
-pub fn polish(
-    light: &mut Array2<f32>,
-    left: ArrayView2<f32>,
-    variance: ArrayView2<f32>,
-    least: f32,
-) {
-    let (ny, nx) = light.dim();
-    let mut pixels: Vec<(usize, usize)> = light
-        .indexed_iter()
-        .filter(|((y, x), lit)| {
-            let inside = |c: usize, n: usize| c >= HALF && c + HALF < n;
-            inside(*y, ny)
-                && inside(*x, nx)
-                && left[[*y, *x]].is_finite()
-                && **lit > least * variance[[*y, *x]].sqrt()
-        })
-        .map(|(p, _)| p)
-        .collect();
-    let step = pixels.len().div_ceil(MOST).max(1);
-    pixels = pixels.into_iter().step_by(step).collect();
-    let mut parts = vec![0.0; UNKNOWNS];
-    for _ in 0..ROUNDS {
-        let used = pixels.par_iter().copied().filter(|&p| {
-            let error2 = variance[p] + (INEXACT * light[p]).powi(2);
-            let rest = left[p] - value(&parts, light, p);
-            rest * rest < CLIP * CLIP * error2
-        });
-        let used: Vec<(usize, usize)> = used.collect();
-        let Some(solved) = solve(sums(light, left, variance, &used)) else {
-            return;
-        };
-        parts = solved;
-    }
-    let mut more = Array2::zeros((ny, nx));
-    Zip::indexed(&mut more).par_for_each(|(y, x), more| {
-        let inside = |c: usize, n: usize| c >= HALF && c + HALF < n;
-        if inside(y, ny) && inside(x, nx) {
-            *more = value(&parts, light, (y, x));
+/// What to add to light with the PSF to have what is in the image.
+pub struct Missed {
+    parts: Vec<f64>,
+}
+
+impl Missed {
+    /// Makes `left`, which the light of stars leaves of an image, least in the pixels with
+    /// more of that light than their error. The light must have no noise, which would make
+    /// this a blur.
+    pub fn fit(
+        stars: &Array2<f32>,
+        left: ArrayView2<f32>,
+        variance: ArrayView2<f32>,
+    ) -> Option<Missed> {
+        let (ny, nx) = stars.dim();
+        let mut pixels: Vec<(usize, usize)> = stars
+            .indexed_iter()
+            .filter(|((y, x), lit)| {
+                let inside = |c: usize, n: usize| c >= HALF && c + HALF < n;
+                inside(*y, ny)
+                    && inside(*x, nx)
+                    && left[[*y, *x]].is_finite()
+                    && **lit > variance[[*y, *x]].sqrt()
+            })
+            .map(|(p, _)| p)
+            .collect();
+        let step = pixels.len().div_ceil(MOST).max(1);
+        pixels = pixels.into_iter().step_by(step).collect();
+        let mut parts = vec![0.0; UNKNOWNS];
+        for _ in 0..ROUNDS {
+            let used = pixels.par_iter().copied().filter(|&p| {
+                let error2 = variance[p] + (INEXACT * stars[p]).powi(2);
+                let rest = left[p] - value(&parts, stars, p);
+                rest * rest < CLIP * CLIP * error2
+            });
+            let used: Vec<(usize, usize)> = used.collect();
+            parts = solve(sums(stars, left, variance, &used))?;
         }
-    });
-    *light += &more;
+        Some(Missed { parts })
+    }
+
+    pub fn add_to(&self, light: &mut Array2<f32>) {
+        let (ny, nx) = light.dim();
+        let mut more = Array2::zeros((ny, nx));
+        Zip::indexed(&mut more).par_for_each(|(y, x), more| {
+            let inside = |c: usize, n: usize| c >= HALF && c + HALF < n;
+            if inside(y, ny) && inside(x, nx) {
+                *more = value(&self.parts, light, (y, x));
+            }
+        });
+        *light += &more;
+    }
 }
 
 fn taps(light: &Array2<f32>, (y, x): (usize, usize)) -> [f32; TAPS] {
@@ -180,7 +189,8 @@ mod tests {
         };
         let before = far(&stars);
         let left = &truth - &stars;
-        polish(&mut stars, left.view(), variance.view(), 1.0);
+        let missed = Missed::fit(&stars, left.view(), variance.view()).unwrap();
+        missed.add_to(&mut stars);
         assert!(far(&stars) < 0.15 * before, "{} {before}", far(&stars));
     }
 }

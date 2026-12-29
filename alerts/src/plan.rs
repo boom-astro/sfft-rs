@@ -8,6 +8,8 @@ use crate::measure::Job;
 const POINTS: usize = 12;
 /// The least part of them that a reference must hold.
 const SHARED: f64 = 0.1;
+/// A reference this many days old counts half as much as one of long ago.
+const OLD: f64 = 30.0;
 /// Two images can share sky when their middles are this close, in degrees.
 const NEAR: f64 = 0.19;
 
@@ -147,7 +149,7 @@ pub fn plan(new: &Known, known: &[Known], rules: &Rules) -> Option<Job> {
             let on = points.iter().enumerate();
             let on = on.filter(|(_, p)| outline.holds(**p)).map(|(i, _)| i);
             let gap = new.start - old.start;
-            (old, gap / (gap + 1.0), on.collect())
+            (old, gap / (gap + OLD), on.collect())
         })
         .filter(|(_, _, on): &(_, _, Vec<usize>)| on.len() as f64 > SHARED * points.len() as f64)
         .collect();
@@ -162,25 +164,25 @@ pub fn plan(new: &Known, known: &[Known], rules: &Rules) -> Option<Job> {
             (most, deep) = (Some(references.len()), rules.deep + rules.spare);
         }
         // The next reference helps a place less the more it has.
-        let gain = |(_, weight, on): &(&Known, f64, Vec<usize>)| {
+        let gain = |on: &[usize]| {
             let gains = on.iter().map(|&i| match depth[i] {
                 n if n >= deep => 0.0,
                 n => 1.0 / (n * n + n + 1) as f64,
             });
-            weight * gains.sum::<f64>()
+            gains.sum::<f64>()
         };
-        let gains = choices.iter().map(gain).enumerate();
-        let Some((best, gain)) = gains.max_by(|a, b| a.1.total_cmp(&b.1)) else {
-            break;
-        };
-        // Not worth reading a file for.
-        if gain < 0.01 * points.len() as f64 / (rules.deep * rules.deep) as f64 {
+        // Less is not worth reading a file for.
+        let least = 0.01 * points.len() as f64 / (rules.deep * rules.deep) as f64;
+        let gains = choices.iter().map(|(_, weight, on)| (weight, gain(on)));
+        let gains = gains.enumerate().filter(|(_, (_, gain))| *gain >= least);
+        let gains = gains.map(|(i, (weight, gain))| (i, weight * gain));
+        let Some((best, _)) = gains.max_by(|a, b| a.1.total_cmp(&b.1)) else {
             if most.is_some() {
                 break;
             }
             (most, deep) = (Some(references.len()), rules.deep + rules.spare);
             continue;
-        }
+        };
         let (old, _, on) = choices.swap_remove(best);
         on.iter().for_each(|&i| depth[i] += 1);
         references.push(old.name.clone());

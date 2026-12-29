@@ -5,8 +5,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 use sfft::{Detection, Stack, find_cosmic_rays};
 
 use crate::beside::Beside;
+use crate::look::Look;
 use crate::subtract::Subtracted;
-use crate::{Error, Shape};
+use crate::{Error, Neighbor, Shape};
 
 /// Detections closer than this many pixels are one.
 const SAME: f64 = 1.0;
@@ -69,6 +70,11 @@ pub struct Candidate {
     pub features: Vec<f32>,
     /// How likely it is to be real, from 0 to 1.
     pub score: Option<f64>,
+    #[serde(default)]
+    pub look: Option<Look>,
+    /// The nearest stars and galaxies in the references, if they were looked for.
+    #[serde(default)]
+    pub near: Option<Vec<Neighbor>>,
 }
 
 impl Candidate {
@@ -267,6 +273,14 @@ impl Scene<'_> {
         let (streak, level) = self.streak(near, sign, fit.sky);
         let streak_share = level / top;
 
+        let value = |step| {
+            let v = f64::from(pixel(&difference.image, near, step)?);
+            let variance = f64::from(pixel(&difference.variance, near, step)?);
+            v.is_finite().then_some(((v - fit.sky) * sign, variance))
+        };
+        let star = |step| self.shape.light(step, offset);
+        let look = Look::new(&value, offset, &star, self.shape.scale);
+
         let ratio = |of: Option<crate::Fitted>, by: f64| of.map_or(f64::NAN, |f| f.flux / by);
         let features = [
             snr,
@@ -319,6 +333,8 @@ impl Scene<'_> {
             reference: flux_of(old),
             features: features.map(|v| v as f32).to_vec(),
             score: None,
+            look,
+            near: None,
         })
     }
 

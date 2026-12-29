@@ -1,21 +1,23 @@
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 use flate2::Compression;
 use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
-use ndarray::{Array2, Axis};
+use ndarray::{Array2, s};
 use phot::Exposure;
 use rayon::prelude::*;
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sfft::Stack;
 
 use crate::subtract::Quality;
 use crate::{Candidate, Error, Plate, Shape};
 
-const MAGIC: &[u8; 8] = b"SFFTALR1";
+const MAGIC: &[u8; 8] = b"SFFTALR2";
+const OLD_MAGIC: &[u8; 8] = b"SFFTALR1";
 /// Signal-to-noise ratios are stored in steps up to a limit, and by their logarithm
 /// beyond.
 const STEP: f32 = 0.2;
@@ -25,9 +27,9 @@ const FAR_STEP: f32 = 0.005;
 const NONE: i16 = i16::MIN;
 /// The step of the logarithm of the stored errors.
 const LOG_STEP: f32 = 0.02;
-/// Bright pixels are stored by the logarithm of their light, from this many times the
-/// noise.
-const BRIGHT: f32 = 20.0;
+/// The images are stored in squares with this side, so that a flux at one place takes
+/// only a small part of the file.
+const TILE: usize = 128;
 /// The steps of a cutout's pixels near zero, for each unit of the noise.
 const FINE: f32 = 50.0;
 /// The offsets within a pixel that the response is stored at.
@@ -67,8 +69,6 @@ pub struct Pack {
     ratio: Array2<i16>,
     /// The error, in steps of its logarithm.
     error: Array2<u8>,
-    /// How bright the new image is.
-    bright: Array2<u8>,
     /// Around each candidate.
     pub cutouts: Vec<Cutouts>,
 }
@@ -142,65 +142,261 @@ impl Pack {
                 0
             }
         });
-        let noise = science.noise as f32;
-        let bright = science.image.mapv(|v| {
-            let over = v / noise / BRIGHT;
-            if over > 1.0 {
-                (1.0 + 4.0 * over.log2()).min(255.0) as u8
-            } else {
-                0
-            }
-        });
         header.noise = science.noise;
         header.response.push(f64::from(least));
         Pack {
             header,
             ratio,
             error,
-            bright,
             cutouts,
         }
     }
 
-    fn least(&self) -> f32 {
-        self.header.response[PHASES * PHASES] as f32
+    /// Only what a file says about its image, without the images.
+    pub fn header(path: &Path) -> Result<Header, Error> {
+        Packed::open(path)?.header()
     }
 
-    /// The signal-to-noise ratio of the difference at a pixel; `None` where there is
-    /// none.
-    pub fn ratio(&self, p: [usize; 2]) -> Option<f32> {
-        let code = *self.ratio.get(p)?;
-        if code == NONE {
+    /// What a file says about its image, with the cutouts of some candidates. Those of
+    /// others are empty.
+    pub fn shown(path: &Path, some: &[usize]) -> Result<(Header, Vec<Cutouts>), Error> {
+        let pack = Packed::open(path)?;
+        let header = pack.header()?;
+        let mut cutouts = vec![Cutouts::default(); header.candidates.len()];
+        for &i in some {
+            cutouts[i] = pack.cutouts(i)?;
+        }
+        Ok((header, cutouts))
+    }
+
+    pub fn write(&self, path: &Path) -> Result<(), Error> {
+        let (ny, nx) = self.ratio.dim();
+        let corners =
+            (0..ny.div_ceil(TILE)).flat_map(|y| (0..nx.div_ceil(TILE)).map(move |x| (y, x)));
+        let corners: Vec<(usize, usize)> = corners.collect();
+        let tiles: Vec<Vec<u8>> = corners.into_par_iter().map(|at| self.tile(at)).collect();
+        let noise = self.header.noise as f32;
+        let cutouts = self.cutouts.par_iter().map(|c| {
+            // Steps grow with the light, as its noise does.
+            let steps = c.values.iter().map(|v| match (v / noise).asinh() * FINE {
+                v if v.is_finite() => v.round() as i16,
+                _ => i16::MIN,
+            });
+            let bytes: Vec<u8> = steps.flat_map(i16::to_le_bytes).collect();
+            if bytes.is_empty() {
+                bytes
+            } else {
+                deflated(&bytes)
+            }
+        });
+        let cutouts: Vec<Vec<u8>> = cutouts.collect();
+        let header = deflated(&serde_json::to_vec(&self.header)?);
+        let sizes = |blocks: &[Vec<u8>]| blocks.iter().map(Vec::len).collect();
+        let front = Front {
+            plate: self.header.plate.clone(),
+            response: self.header.response.clone(),
+            noise: self.header.noise,
+            header: header.len(),
+            tiles: sizes(&tiles),
+            cutouts: sizes(&cutouts),
+        };
+        write_blocks(path, &front, &[vec![header], tiles, cutouts].concat())
+    }
+
+    /// Writes a file of the old format again in this one, with the same values. `false` if
+    /// it is not of the old format.
+    pub fn repack(path: &Path) -> Result<bool, Error> {
+        let mut from = BufReader::new(File::open(path)?);
+        let mut magic = [0; 8];
+        from.read_exact(&mut magic)?;
+        if &magic != OLD_MAGIC {
+            return Ok(false);
+        }
+        let mut block = || {
+            let mut length = [0; 8];
+            from.read_exact(&mut length)?;
+            let mut bytes = vec![0; u64::from_le_bytes(length) as usize];
+            from.read_exact(&mut bytes)?;
+            inflated(&bytes)
+        };
+        let header: Header = serde_json::from_slice(&block()?)?;
+        let [ny, nx] = header.plate.shape;
+        let blocks = [block()?, block()?, block()?, block()?, block()?];
+        let [low, high, error, _, stamps] = blocks;
+        let plane = |mut bytes: Vec<u8>| {
+            for row in bytes.chunks_exact_mut(nx) {
+                let mut last = 0_u8;
+                for v in row {
+                    last = last.wrapping_add(*v);
+                    *v = last;
+                }
+            }
+            let plane = Array2::from_shape_vec((ny, nx), bytes);
+            plane.map_err(|_| Error::Input("an image has another shape".into()))
+        };
+        let (low, high, error) = (plane(low)?, plane(high)?, plane(error)?);
+        let ratio = ndarray::Zip::from(&low)
+            .and(&high)
+            .map_collect(|low, high| i16::from_le_bytes([*low, *high]));
+        let mut cutouts = Vec::new();
+        let mut rest = &stamps[..];
+        while let Some((side, after)) = rest.split_first_chunk::<4>() {
+            let side = u32::from_le_bytes(*side) as usize;
+            let short = || Error::Input("a cutout is cut short".into());
+            let (steps, after) = after.split_at_checked(6 * side * side).ok_or_else(short)?;
+            let values = light(steps, header.noise);
+            cutouts.push(Cutouts { side, values });
+            rest = after;
+        }
+        let pack = Pack {
+            header,
+            ratio,
+            error,
+            cutouts,
+        };
+        pack.write(path)?;
+        Ok(true)
+    }
+
+    /// The differences between neighbours, which are alike, take less space.
+    fn tile(&self, (y, x): (usize, usize)) -> Vec<u8> {
+        let (ny, nx) = self.ratio.dim();
+        let ends = |i: usize, n: usize| i * TILE..((i + 1) * TILE).min(n);
+        let part = s![ends(y, ny), ends(x, nx)];
+        let mut bytes = Vec::with_capacity(3 * TILE * TILE);
+        let mut put = |values: &mut dyn Iterator<Item = u8>| {
+            let mut last = 0_u8;
+            bytes.extend(values.map(|v| v.wrapping_sub(std::mem::replace(&mut last, v))));
+        };
+        let ratio = self.ratio.slice(part);
+        put(&mut ratio.iter().map(|v| v.to_le_bytes()[0]));
+        put(&mut ratio.iter().map(|v| v.to_le_bytes()[1]));
+        put(&mut self.error.slice(part).iter().copied());
+        deflated(&bytes)
+    }
+}
+
+/// What is needed to find and read the parts of a file.
+#[derive(Serialize, Deserialize)]
+struct Front {
+    plate: Plate,
+    response: Vec<f64>,
+    noise: f64,
+    /// The bytes that each part takes, one after another.
+    header: usize,
+    tiles: Vec<usize>,
+    cutouts: Vec<usize>,
+}
+
+/// A [`Pack`] in a file, of which only what is asked for is read.
+pub struct Packed {
+    file: File,
+    front: Front,
+    /// Where the header starts.
+    start: usize,
+}
+
+impl Packed {
+    pub fn open(path: &Path) -> Result<Packed, Error> {
+        let mut file = File::open(path)?;
+        let (mut magic, mut length) = ([0; 8], [0; 8]);
+        file.read_exact(&mut magic)?;
+        if &magic != MAGIC {
+            let path = path.display();
+            return Err(Error::Input(if &magic == OLD_MAGIC {
+                format!("{path} is of the old format, which `repack` changes")
+            } else {
+                format!("{path} is no measured image")
+            }));
+        }
+        file.read_exact(&mut length)?;
+        let length = u64::from_le_bytes(length) as usize;
+        let front = inflated(&bytes(&file, 16, length)?)?;
+        Ok(Packed {
+            file,
+            front: serde_json::from_slice(&front)?,
+            start: 16 + length,
+        })
+    }
+
+    pub fn header(&self) -> Result<Header, Error> {
+        let bytes = bytes(&self.file, self.start, self.front.header)?;
+        Ok(serde_json::from_slice(&inflated(&bytes)?)?)
+    }
+
+    /// What is around a candidate.
+    pub fn cutouts(&self, i: usize) -> Result<Cutouts, Error> {
+        let sizes = &self.front.cutouts;
+        let Some(&size) = sizes.get(i).filter(|size| **size > 0) else {
+            return Ok(Cutouts::default());
+        };
+        let tiles: usize = self.front.tiles.iter().sum();
+        let before: usize = sizes[..i].iter().sum();
+        let start = self.start + self.front.header + tiles + before;
+        let bytes = inflated(&bytes(&self.file, start, size)?)?;
+        Ok(Cutouts {
+            side: (bytes.len() / 6).isqrt(),
+            values: light(&bytes, self.front.noise),
+        })
+    }
+
+    /// The fluxes of sources on the sky, right ascension and declination in degrees;
+    /// `None` where this image has none.
+    pub fn fluxes(&self, places: &[[f64; 2]]) -> Result<Vec<Option<Forced>>, Error> {
+        let [ny, nx] = self.front.plate.shape;
+        let mut tiles: BTreeMap<usize, Vec<(usize, [f64; 2])>> = BTreeMap::new();
+        for (i, sky) in places.iter().enumerate() {
+            let on = |at: &[f64; 2]| {
+                let on = |v: f64, n: usize| v > -0.5 && v.round() < n as f64;
+                on(at[0], ny) && on(at[1], nx)
+            };
+            if let Some(at) = self.front.plate.pixel(*sky).filter(on) {
+                let [y, x] = at.map(|v| v.round().max(0.0) as usize / TILE);
+                tiles
+                    .entry(y * nx.div_ceil(TILE) + x)
+                    .or_default()
+                    .push((i, at));
+            }
+        }
+        let mut fluxes = vec![None; places.len()];
+        for (tile, places) in tiles {
+            let before: usize = self.front.tiles[..tile].iter().sum();
+            let start = self.start + self.front.header + before;
+            let mut bytes = inflated(&bytes(&self.file, start, self.front.tiles[tile])?)?;
+            let size = bytes.len() / 3;
+            for plane in bytes.chunks_exact_mut(size.max(1)) {
+                let mut last = 0_u8;
+                for v in plane {
+                    last = last.wrapping_add(*v);
+                    *v = last;
+                }
+            }
+            let width = TILE.min(nx - tile % nx.div_ceil(TILE) * TILE);
+            for (i, at) in places {
+                let p = at.map(|v| v.round().max(0.0) as usize);
+                let k = p[0] % TILE * width + p[1] % TILE;
+                let values = [0, 1, 2].map(|plane| bytes.get(plane * size + k).copied());
+                if let [Some(low), Some(high), Some(error)] = values {
+                    fluxes[i] = self.flux(i16::from_le_bytes([low, high]), error, p, at);
+                }
+            }
+        }
+        Ok(fluxes)
+    }
+
+    fn flux(&self, ratio: i16, error: u8, p: [usize; 2], at: [f64; 2]) -> Option<Forced> {
+        if ratio == NONE || error == 0 {
             return None;
         }
-        let over = f32::from(code.abs()) - LIMIT / STEP;
+        let over = f32::from(ratio.abs()) - LIMIT / STEP;
         let size = if over > 0.0 {
             LIMIT * (over * FAR_STEP).exp()
         } else {
-            f32::from(code.abs()) * STEP
+            f32::from(ratio.abs()) * STEP
         };
-        Some(size.copysign(f32::from(code)))
-    }
-
-    fn error(&self, p: [usize; 2]) -> Option<f32> {
-        let error = *self.error.get(p)?;
-        (error > 0).then(|| self.least() * (f32::from(error - 1) * LOG_STEP).exp())
-    }
-
-    /// The light of a bright pixel of the new image over its noise, or 0.
-    pub fn bright(&self, p: [usize; 2]) -> f32 {
-        match self.bright.get(p) {
-            Some(&v) if v > 0 => BRIGHT * (f32::from(v - 1) / 4.0).exp2(),
-            _ => 0.0,
-        }
-    }
-
-    /// The flux of a source on the sky, right ascension and declination in degrees;
-    /// `None` where this image has none.
-    pub fn flux(&self, sky: [f64; 2]) -> Option<Forced> {
-        let at = self.header.plate.pixel(sky)?;
-        let p = at.map(|v| v.round().max(0.0) as usize);
-        let (ratio, error) = (f64::from(self.ratio(p)?), f64::from(self.error(p)?));
+        let ratio = f64::from(size.copysign(f32::from(ratio)));
+        let least = self.front.response[PHASES * PHASES];
+        let error = least * f64::from(f32::from(error - 1) * LOG_STEP).exp();
         let response = self.response([at[0] - p[0] as f64, at[1] - p[1] as f64]);
         Some(Forced {
             flux: ratio * error / response,
@@ -215,203 +411,66 @@ impl Pack {
             (first, v - first as f64)
         };
         let ((i, v), (j, u)) = (part(offset[0]), part(offset[1]));
-        let at = |i: usize, j: usize| self.header.response[i * PHASES + j];
+        let at = |i: usize, j: usize| self.front.response[i * PHASES + j];
         let row = |i: usize| at(i, j) * (1.0 - u) + at(i, j + 1) * u;
         row(i) * (1.0 - v) + row(i + 1) * v
     }
 
-    pub fn write(&self, path: &Path) -> Result<(), Error> {
-        // Neighbours are alike, so their differences take less space.
-        let low = |v: i16| v.to_le_bytes()[0];
-        let high = |v: i16| v.to_le_bytes()[1];
-        let planes = [
-            deflated_rows(&self.ratio.mapv(low)),
-            deflated_rows(&self.ratio.mapv(high)),
-            deflated_rows(&self.error),
-            deflated_rows(&self.bright),
-        ];
-        let part = path.with_extension("part");
-        let mut out = BufWriter::new(File::create(&part)?);
-        out.write_all(MAGIC)?;
-        write_json(&mut out, &self.header)?;
-        for plane in planes {
-            out.write_all(&(plane.len() as u64).to_le_bytes())?;
-            out.write_all(&plane)?;
-        }
-        let mut cutouts = Vec::new();
-        let noise = self.header.noise as f32;
-        for c in &self.cutouts {
-            cutouts.extend((c.side as u32).to_le_bytes());
-            // Steps grow with the light, as its noise does.
-            let steps = c.values.iter().map(|v| match (v / noise).asinh() * FINE {
-                v if v.is_finite() => v.round() as i16,
-                _ => i16::MIN,
-            });
-            cutouts.extend(steps.flat_map(i16::to_le_bytes));
-        }
-        let cutouts = deflated(&cutouts)?;
-        out.write_all(&(cutouts.len() as u64).to_le_bytes())?;
-        out.write_all(&cutouts)?;
-        out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-        std::fs::rename(part, path)?;
-        Ok(())
-    }
-
-    /// Only what a file says about its image, without the images.
-    pub fn header(path: &Path) -> Result<Header, Error> {
-        read_json(&mut opened(path)?)
-    }
-
-    /// What a file says about its image, with the cutouts of some candidates. Those of
-    /// others are empty.
-    pub fn shown(path: &Path, some: &[usize]) -> Result<(Header, Vec<Cutouts>), Error> {
-        let mut from = opened(path)?;
-        let header: Header = read_json(&mut from)?;
-        for _ in 0..4 {
-            let mut length = [0; 8];
-            from.read_exact(&mut length)?;
-            from.seek_relative(u64::from_le_bytes(length) as i64)?;
-        }
-        let cutouts = cutouts(&block(&mut from)?, header.noise, |i| some.contains(&i))?;
-        Ok((header, cutouts))
-    }
-
-    pub fn read(path: &Path) -> Result<Pack, Error> {
-        let mut from = opened(path)?;
-        let header: Header = read_json(&mut from)?;
-        let shape = (header.plate.shape[0], header.plate.shape[1]);
-        let mut plane = || block(&mut from);
-        let planes = [plane()?, plane()?, plane()?, plane()?];
-        let planes: Vec<Array2<u8>> = planes
-            .par_iter()
-            .map(|plane| inflated_rows(plane, shape))
-            .collect::<Result<_, Error>>()?;
-        let Ok([low, high, error, bright]) = <[Array2<u8>; 4]>::try_from(planes) else {
-            return Err(Error::Input("an image is missing".into()));
+    /// Writes the file again with another header.
+    pub fn rewrite(self, path: &Path, header: &Header) -> Result<(), Error> {
+        let rest = self.start + self.front.header;
+        let length = self.file.metadata()?.len() as usize - rest;
+        let rest = bytes(&self.file, rest, length)?;
+        let header = deflated(&serde_json::to_vec(header)?);
+        let front = Front {
+            header: header.len(),
+            ..self.front
         };
-        let ratio = ndarray::Zip::from(&low)
-            .and(&high)
-            .par_map_collect(|low, high| i16::from_le_bytes([*low, *high]));
-        let cutouts = cutouts(&block(&mut from)?, header.noise, |_| true)?;
-        Ok(Pack {
-            header,
-            ratio,
-            error,
-            bright,
-            cutouts,
-        })
+        write_blocks(path, &front, &[header, rest])
     }
 }
 
-fn cutouts(
-    block: &[u8],
-    noise: f64,
-    wanted: impl Fn(usize) -> bool,
-) -> Result<Vec<Cutouts>, Error> {
-    let bytes = inflated(block)?;
-    let mut rest = &bytes[..];
-    let mut cutouts = Vec::new();
-    while let Some((side, after)) = rest.split_first_chunk::<4>() {
-        let side = u32::from_le_bytes(*side) as usize;
-        let short = || Error::Input("a cutout is cut short".into());
-        let (values, after) = after.split_at_checked(6 * side * side).ok_or_else(short)?;
-        rest = after;
-        if !wanted(cutouts.len()) {
-            cutouts.push(Cutouts::default());
-            continue;
-        }
-        let steps = values.as_chunks::<2>().0.iter();
-        let values = steps.map(|b| match i16::from_le_bytes(*b) {
-            i16::MIN => f32::NAN,
-            v => (f32::from(v) / FINE).sinh() * noise as f32,
-        });
-        cutouts.push(Cutouts {
-            side,
-            values: values.collect(),
-        });
+fn write_blocks(path: &Path, front: &Front, blocks: &[Vec<u8>]) -> Result<(), Error> {
+    let front = deflated(&serde_json::to_vec(front)?);
+    let part = path.with_extension("part");
+    let mut out = BufWriter::new(File::create(&part)?);
+    out.write_all(MAGIC)?;
+    out.write_all(&(front.len() as u64).to_le_bytes())?;
+    out.write_all(&front)?;
+    for block in blocks {
+        out.write_all(block)?;
     }
-    Ok(cutouts)
+    out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+    Ok(std::fs::rename(part, path)?)
 }
 
-fn opened(path: &Path) -> Result<BufReader<File>, Error> {
-    let mut from = BufReader::new(File::open(path)?);
-    let mut magic = [0; 8];
-    from.read_exact(&mut magic)?;
-    if &magic == MAGIC {
-        Ok(from)
-    } else {
-        Err(Error::Input(format!(
-            "{} is no measured image",
-            path.display()
-        )))
-    }
+/// The pixels of cutouts from their steps.
+fn light(steps: &[u8], noise: f64) -> Vec<f32> {
+    let steps = steps.as_chunks::<2>().0.iter();
+    let values = steps.map(|b| match i16::from_le_bytes(*b) {
+        i16::MIN => f32::NAN,
+        v => (f32::from(v) / FINE).sinh() * noise as f32,
+    });
+    values.collect()
 }
 
-fn write_json(out: &mut impl Write, value: &impl Serialize) -> Result<(), Error> {
-    let bytes = deflated(&serde_json::to_vec(value)?)?;
-    out.write_all(&(bytes.len() as u64).to_le_bytes())?;
-    out.write_all(&bytes)?;
-    Ok(())
+fn bytes(file: &File, start: usize, length: usize) -> Result<Vec<u8>, Error> {
+    let mut bytes = vec![0; length];
+    file.read_exact_at(&mut bytes, start as u64)?;
+    Ok(bytes)
 }
 
-fn read_json<T: DeserializeOwned>(from: &mut impl Read) -> Result<T, Error> {
-    Ok(serde_json::from_slice(&inflated(&block(from)?)?)?)
-}
-
-/// The next block of bytes, after its length.
-fn block(from: &mut impl Read) -> Result<Vec<u8>, Error> {
-    let mut length = [0; 8];
-    from.read_exact(&mut length)?;
-    let length = u64::from_le_bytes(length);
-    let mut bytes = Vec::new();
-    if from.take(length).read_to_end(&mut bytes)? as u64 == length {
-        Ok(bytes)
-    } else {
-        Err(Error::Input("the file is cut short".into()))
-    }
-}
-
-fn deflated(bytes: &[u8]) -> Result<Vec<u8>, Error> {
+fn deflated(bytes: &[u8]) -> Vec<u8> {
     let mut out = DeflateEncoder::new(Vec::new(), Compression::new(4));
-    out.write_all(bytes)?;
-    Ok(out.finish()?)
+    out.write_all(bytes)
+        .and_then(|()| out.finish())
+        .expect("a vector can be written to")
 }
 
 fn inflated(bytes: &[u8]) -> Result<Vec<u8>, Error> {
     let mut out = Vec::new();
     DeflateDecoder::new(bytes).read_to_end(&mut out)?;
     Ok(out)
-}
-
-/// The differences between neighbours along each row.
-fn deflated_rows(plane: &Array2<u8>) -> Vec<u8> {
-    let mut out = plane.as_standard_layout().into_owned();
-    out.axis_iter_mut(Axis(0))
-        .into_par_iter()
-        .for_each(|mut row| {
-            let mut last = 0_u8;
-            for v in &mut row {
-                (last, *v) = (*v, v.wrapping_sub(last));
-            }
-        });
-    let bytes: Vec<u8> = out.into_iter().collect();
-    deflated(&bytes).expect("a vector can be written to")
-}
-
-fn inflated_rows(bytes: &[u8], shape: (usize, usize)) -> Result<Array2<u8>, Error> {
-    let plane = Array2::from_shape_vec(shape, inflated(bytes)?);
-    let mut plane = plane.map_err(|_| Error::Input("an image has another shape".into()))?;
-    plane
-        .axis_iter_mut(Axis(0))
-        .into_par_iter()
-        .for_each(|mut row| {
-            let mut last = 0_u8;
-            for v in &mut row {
-                last = last.wrapping_add(*v);
-                *v = last;
-            }
-        });
-    Ok(plane)
 }
 
 fn smallest(values: &Array2<f32>) -> f32 {

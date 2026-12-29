@@ -29,8 +29,8 @@ makes alerts for each image that the archive gets from that date on, until it is
 
 ## How it works
 
-1. **References.** For each new image, up to 16 earlier ones in the same filter, of any program, are chosen so that as much of it as possible is covered eight times. They are at least half a day older. Those that are out of focus are left out, and others take their place.
-2. **Subtraction.** Roman's pixels are wider than its PSF, so no image can be resampled to another without errors on bright sources. The references are instead solved for the sky between their pixels, on a grid twice as fine, and that sky is brought to the PSF of the new image and compared with each of its pixels. Stars are too sharp for any grid, so they are fitted in all references together, taken out, and put back with the new image's own PSF. What its PSF still misses is measured on its stars and galaxies, as it varies over the detector. The new image itself is not touched: its noise stays independent from pixel to pixel, and a new source has its PSF.
+1. **References.** For each new image, up to 16 earlier ones in the same filter, of any program, are chosen so that as much of it as possible is covered eight times. They are at least half a day older, and the oldest come first, so that a new source is not in them for long. Those that are out of focus are left out, and others take their place.
+2. **Subtraction.** Roman's pixels are wider than its PSF, so no image can be resampled to another without errors on bright sources. The references are instead solved for the sky between their pixels, on a grid twice as fine, and that sky is brought to the PSF of the new image and compared with each of its pixels. Stars are too sharp for any grid, so they are fitted in all references together, taken out, and put back with the new image's own PSF. What its PSF still misses is measured on the stars of the image, as it varies over the detector, and added to the light of all sources. The new image itself is not touched: its noise stays independent from pixel to pixel, and a new source has its PSF.
 3. **Errors.** The difference has the noise of both sides, measured on blank sky, and an error for bright sources, measured on the sources of the same image. On the light of a galaxy or a star, only larger changes are significant.
 4. **Detection.** Sources at five times their error or more, brighter or fainter than before, are fitted with the PSF.
 5. **Score.** Decision trees give each a score from 0 to 1 from 34 features: its shape in the difference and in the image before anything was done to it, how much light the references have there, streaks and bright stars nearby, flagged pixels, and what the same pixels had in the exposures just before and after, of other parts of the sky. The last ones find hot pixels and the afterglow of bright stars.
@@ -56,7 +56,7 @@ makes alerts for each image that the archive gets from that date on, until it is
 - Over all 69 combinations of 22 programs and their filters, the median is 4 false detections per image, and the most is 66.
 - Shares count places that no reference covers as not found.
 - What is left of the light of a bright star or galaxy is about 2–4% of it, and its error says so. A new source on a bright nucleus has to be brighter than that.
-- One image takes 5 to 8 minutes on one core, or 20 s on 32 with several images at a time, and up to about 4 GB of memory.
+- An image with 8 references takes 100 s on one core, or 12 s on 32, and about 3 GB of memory. With several at a time, 64 cores finish one every 4 s.
 
 ## One step at a time
 
@@ -87,7 +87,7 @@ sfft-alerts alerts 1.sqlite alerts --each
 
 `--within` takes two right ascensions and two declinations. Each area needs a number of its own from 0 to 1999, so that no two objects or detections have the same.
 
-`show` prints what a pack holds as JSON, `flux` gives the flux at any place in it, and `moving` lists what moves slowly.
+`repack` writes packs of the old format in the new one, with the same values. `show` prints what a pack holds as JSON, `flux` gives the flux at any place in it, and `moving` lists what moves slowly.
 
 ## Training
 
@@ -107,7 +107,11 @@ They follow version 00.10 of RAPID's schemas, which are in [`schema`](schema) wi
 
 - Numbers of objects and detections start at 8 000 000 000 000 000, so that they cannot be mistaken for RAPID's.
 - `pipelineVersion` starts with `sfft-alerts`, and `reliabilityVersion` names the model.
-- Matches with catalogs of stars, galaxies and solar system objects are left empty.
+- `refStarMatches` and `refGalaxyMatches` have the three nearest stars and galaxies within 5″ in the references of the image itself, which are deeper than any catalog. `classStar` tells how likely it is a star, from how much of its light is in its core.
+- `isSSCandidate` is true if the exposures of a night show that the source moves. RAPID has it for known objects only.
+- `refMayContainObject` is true if a reference is not older than the first detection of the object, so that the flux is only a change.
+- Matches with other catalogs and with solar system objects are left empty.
+- `sharpness`, `roundness1` and `roundness2` are those of DAOFIND with the settings of RAPID. The aperture has a diameter of 3 pixels, and its flux is that of the whole PSF.
 - `prvDiaForcedSources` has the flux of the object in every image before the alert.
 
 ## Limits
@@ -115,5 +119,5 @@ They follow version 00.10 of RAPID's schemas, which are in [`schema`](schema) wi
 - Many alerts are still false, mostly around bright stars.
 - The first image of a place has nothing to be compared with, and makes no alerts.
 - A source that was already there in the references, such as a supernova that lasts longer than the survey, only shows its change.
-- Asteroids leave trails in minutes and get low scores. What moves less than 10″ per hour is found, but its alerts do not say that it moves, as the format has no place for it.
+- Asteroids leave trails in minutes and get low scores. What moves less than 10″ per hour is found, but its alerts do not say how fast, as the format has no place for it: `moving` does.
 - The model was trained on sources of 250 to 25 000 nJy.

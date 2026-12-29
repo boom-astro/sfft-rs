@@ -1,5 +1,5 @@
-use std::path::{Path, PathBuf};
-use std::sync::mpsc::sync_channel;
+use std::path::Path;
+use std::sync::Arc;
 
 use phot::{Exposure, Image};
 use rayon::prelude::*;
@@ -7,13 +7,16 @@ use serde::{Deserialize, Serialize};
 use sfft::Stack;
 
 use crate::fakes::{Fake, add_fakes};
+use crate::neighbors::Neighbors;
 use crate::pack::{Cutouts, Header, Pack};
 use crate::subtract::{Subtracted, Subtraction};
-use crate::{Beside, Error, Model, Name, Plate, Shape, find};
+use crate::{Beside, Candidate, Error, Model, Name, Plate, Shape, find};
 
+/// References that are read at the same time.
+const AT_ONCE: usize = 8;
 /// Half the side of a cutout.
 const CUTOUT: isize = 31;
-/// Candidates with a smaller score get no cutouts.
+/// Candidates with a smaller score get no cutouts and no neighbors.
 const UNLIKELY: f64 = 0.02;
 
 /// One new image with the earlier ones to compare it with, best first.
@@ -54,13 +57,29 @@ pub fn open(path: &Path) -> Result<Exposure, Error> {
     Ok(Exposure::whole(image)?)
 }
 
+/// Gives an image by its name.
+type Get<'a> = dyn Fn(&str) -> Result<Arc<Exposure>, Error> + Sync + 'a;
+
+/// Opens images at the same time. Not on the threads of rayon: one that waits for an
+/// image could be needed to read it.
+fn read(files: &[String], get: &Get) -> Vec<Result<Arc<Exposure>, Error>> {
+    std::thread::scope(|scope| {
+        let open = files.iter().map(|file| scope.spawn(|| get(file)));
+        let open: Vec<_> = open.collect();
+        let images = open.into_iter().map(|image| image.join());
+        images
+            .map(|image| image.expect("reading does not panic"))
+            .collect()
+    })
+}
+
 /// Subtracts the references from the new image and measures what stands out. `get`
-/// makes a file of a name; `say` is told about each reference. Without a model there are
+/// opens an image; `say` is told about each reference. Without a model there are
 /// no scores.
 pub fn measure(
     job: &Job,
     model: Option<&Model>,
-    get: &(dyn Fn(&str) -> Result<PathBuf, Error> + Sync),
+    get: &Get,
     say: &(dyn Fn(String) + Sync),
 ) -> Result<Pack, Error> {
     let base = |file: &str| {
@@ -70,28 +89,25 @@ pub fn measure(
             .to_string()
     };
     let name = base(&job.science);
-    let mut science = open(&get(&job.science)?)?;
-    add_fakes(&mut science, &job.fakes, &name, true);
-    let science = science;
+    let with_fakes = |image: Arc<Exposure>, name: &str, new: bool| {
+        if job.fakes.is_empty() {
+            return image;
+        }
+        let mut image = Arc::unwrap_or_clone(image);
+        add_fakes(&mut image, &job.fakes, name, new);
+        Arc::new(image)
+    };
+    let science = with_fakes(get(&job.science)?, &name, true);
     let mut subtraction = Subtraction::new(&science);
     let mut used = Vec::new();
-    std::thread::scope(|scope| {
-        // The next reference is read while one is subtracted.
-        let (send, receive) = sync_channel(1);
-        scope.spawn(move || {
-            for file in &job.references {
-                let exposure = get(file).and_then(|path| open(&path)).map(|mut exposure| {
-                    add_fakes(&mut exposure, &job.fakes, file, false);
-                    exposure
-                });
-                if send.send((file, exposure)).is_err() {
-                    break;
-                }
+    for files in job.references.chunks(AT_ONCE) {
+        for (file, reference) in files.iter().zip(read(files, get)) {
+            if used.len() >= job.most {
+                break;
             }
-        });
-        for (file, reference) in receive {
+            let reference = reference.map(|image| with_fakes(image, file, false));
             let file = base(file);
-            match reference.map(|r| (r.mjd, subtraction.add(r))) {
+            match reference.map(|r| (r.mjd, subtraction.add(&r))) {
                 Ok((mjd, Ok(quality))) => {
                     say(format!("{file}: {quality:?}"));
                     used.push((file, mjd, quality));
@@ -99,22 +115,18 @@ pub fn measure(
                 Ok((_, Err(why))) => say(format!("{file} is not used: {why}")),
                 Err(why) => say(format!("{file} is not used: {why}")),
             }
-            if used.len() >= job.most {
-                break;
-            }
         }
-    });
+    }
     let subtracted = subtraction.finish()?;
 
     say(format!(
         "{name}: bright sources are {:.1}% inexact",
         100.0 * subtracted.inexact
     ));
-    let beside = job.beside.iter().filter_map(|file| {
-        let beside = get(file).and_then(|path| Beside::open(&path, science.mjd));
-        beside
-            .inspect_err(|why| say(format!("{file} is not used: {why}")))
-            .ok()
+    let beside = job.beside.iter().zip(read(&job.beside, get));
+    let beside = beside.filter_map(|(file, image)| {
+        let image = image.inspect_err(|why| say(format!("{file} is not used: {why}")));
+        Some(Beside::new(&*image.ok()?, science.mjd))
     });
     let beside: Vec<Beside> = beside.collect();
     let mut pack = examine(&name, &science, &subtracted, &beside, job.threshold, model)?;
@@ -147,6 +159,17 @@ pub fn examine(
     for candidate in &mut candidates {
         candidate.score = model.map(|model| model.score(&candidate.features));
     }
+    let plate = Plate::new(&science.wcs, science.shape)?;
+    let mut likely: Vec<&mut Candidate> = candidates
+        .iter_mut()
+        .filter(|c| c.score.is_some_and(|score| score >= UNLIKELY))
+        .collect();
+    if !likely.is_empty() {
+        let neighbors = Neighbors::new(subtracted.reference.view(), &shape, &science.stars);
+        likely
+            .par_iter_mut()
+            .for_each(|c| c.near = Some(neighbors.around(c.at, &plate)));
+    }
     let cutouts = candidates
         .par_iter()
         .map(|c| {
@@ -163,7 +186,7 @@ pub fn examine(
         detector: Name::parse(name).map_or(0, |name| name.detector),
         mjd: science.mjd,
         exposure_time: None,
-        plate: Plate::new(&science.wcs, science.shape)?,
+        plate,
         depth: 0.0,
         noise: science.noise,
         references: Vec::new(),

@@ -12,7 +12,8 @@ use phot::{separation, unit_vector};
 use rayon::prelude::*;
 
 use crate::{
-    Archive, Error, Job, Known, Model, Pack, Packets, Rules, Source, Store, Topic, measure, plan,
+    Archive, Error, Job, Known, Model, Pack, Packets, Rules, Shelf, Source, Store, Topic, measure,
+    open, plan,
 };
 
 /// Images whose alerts are made at the same time.
@@ -49,6 +50,7 @@ pub struct Survey {
     pub together: usize,
     /// The most bytes of images to keep.
     pub keep: u64,
+    pub shelf: Shelf,
     /// Detections with a smaller score are not linked. A low score can still turn into
     /// an alert when other exposures have the source too.
     pub least: f64,
@@ -64,8 +66,9 @@ type Visit = (String, String);
 struct Work {
     known: Vec<Known>,
     names: HashSet<String>,
-    /// Milliseconds and places among those known, so that the oldest comes first.
-    waiting: BTreeSet<(i64, usize)>,
+    /// The oldest comes first, by the hour. Then come all exposures of a visit that a
+    /// detector took, as they have the same references.
+    waiting: BTreeSet<(i64, Visit, i64, usize)>,
     /// To be tried again after the next look at the archive, which did not give them.
     later: Vec<usize>,
     refused: HashMap<usize, u32>,
@@ -88,10 +91,11 @@ impl Work {
 
     fn wait_for(&mut self, i: usize) {
         let image = &self.known[i];
-        let open = self.open.entry(visit(&image.name)).or_default();
+        let visit = visit(&image.name);
+        let open = self.open.entry(visit.clone()).or_default();
         *open = (open.0 + 1, open.1.max(image.filed));
-        self.waiting
-            .insert(((image.start * 86_400_000.0) as i64, i));
+        let [hour, second] = [24.0, 86400.0].map(|n| (image.start * n) as i64);
+        self.waiting.insert((hour, visit, second, i));
     }
 
     /// Notes that an image is done, and tells when the archive had the last one of its
@@ -129,6 +133,7 @@ impl Survey {
             near: None,
             together: 2,
             keep: 500_000_000_000,
+            shelf: Shelf::new(24),
             least: 0.02,
             topic: None,
         })
@@ -291,7 +296,7 @@ impl Survey {
                 let nothing = |work: &mut Work| work.waiting.is_empty() && !work.last;
                 let waited = more.wait_while(lock(work), nothing);
                 let mut work = waited.unwrap_or_else(PoisonError::into_inner);
-                let Some((_, i)) = work.waiting.pop_first() else {
+                let Some((.., i)) = work.waiting.pop_first() else {
                     return;
                 };
                 let image = work.known[i].clone();
@@ -340,7 +345,7 @@ impl Survey {
     }
 
     fn one(&self, name: &str, job: &Job, say: Say) -> Result<PathBuf, Error> {
-        let get = |file: &str| self.archive.get(file);
+        let get = |file: &str| self.shelf.get(file, || open(&self.archive.get(file)?));
         let path = self.pack(name);
         let work = || {
             let pack = measure(job, self.model.as_ref(), &get, &|_| {})?;
@@ -579,7 +584,7 @@ mod tests {
         let order: Vec<&str> = work
             .waiting
             .iter()
-            .map(|(_, i)| work.known[*i].name.as_str())
+            .map(|(.., i)| work.known[*i].name.as_str())
             .collect();
         assert_eq!(order, [&other.name, &first.name, &second.name]);
         assert_eq!(work.close(&visit(&first.name)), None);

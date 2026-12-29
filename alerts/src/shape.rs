@@ -1,4 +1,4 @@
-use ndarray::{Array2, ArrayView2};
+use ndarray::{Array2, ArrayView2, s};
 use phot::{Psf, solve3};
 use rayon::prelude::*;
 
@@ -36,6 +36,16 @@ pub struct Fitted {
     pub pixels: usize,
 }
 
+/// The stamps of the positions within a pixel around one, and the share of each.
+struct Around<'a>([(&'a Array2<f64>, f64); 4]);
+
+impl Around<'_> {
+    fn light(&self, p: (usize, usize)) -> f64 {
+        let light = |(stamp, share): &(&Array2<f64>, f64)| stamp.get(p).map(|v| share * v);
+        self.0.iter().filter_map(light).sum()
+    }
+}
+
 impl Shape {
     pub fn new(psf: &Psf) -> Shape {
         let side = 2 * PHASES + 1;
@@ -63,15 +73,22 @@ impl Shape {
         let Some(p) = place(0).zip(place(1)) else {
             return 0.0;
         };
+        self.around(offset).light(p)
+    }
+
+    fn around(&self, offset: [f64; 2]) -> Around<'_> {
         let part = |v: f64| {
             let v = (v / PHASE + PHASES as f64).clamp(0.0, 2.0 * PHASES as f64);
             let first = (v as usize).min(2 * PHASES - 1);
             (first, v - first as f64)
         };
         let ((i, v), (j, u)) = (part(offset[0]), part(offset[1]));
-        let at = |i: usize, j: usize| self.stamps[[i, j]].get(p).copied().unwrap_or(0.0);
-        let row = |i: usize| at(i, j) * (1.0 - u) + at(i, j + 1) * u;
-        row(i) * (1.0 - v) + row(i + 1) * v
+        Around([
+            (&self.stamps[[i, j]], (1.0 - v) * (1.0 - u)),
+            (&self.stamps[[i, j + 1]], (1.0 - v) * u),
+            (&self.stamps[[i + 1, j]], v * (1.0 - u)),
+            (&self.stamps[[i + 1, j + 1]], v * u),
+        ])
     }
 
     /// The light this far from a source's centre, along both axes.
@@ -87,14 +104,19 @@ impl Shape {
         const SMALL: f64 = 0.05;
         let half = (FIT * self.scale).round() as isize;
         let steps = (-half..=half).flat_map(move |y| (-half..=half).map(move |x| [y, x]));
+        let [y, x] = offset;
+        let ends = [
+            [y - SMALL, x],
+            [y + SMALL, x],
+            [y, x - SMALL],
+            [y, x + SMALL],
+        ];
+        let (here, ends) = (self.around(offset), ends.map(|end| self.around(end)));
         steps.map(move |step| {
-            let slope = [0, 1].map(|i| {
-                let mut ends = [offset, offset];
-                ends[0][i] -= SMALL;
-                ends[1][i] += SMALL;
-                (self.light(step, ends[1]) - self.light(step, ends[0])) / (2.0 * SMALL)
-            });
-            (step, self.light(step, offset), slope)
+            let p = step.map(|v| self.reach.wrapping_add_signed(v));
+            let [a, b, c, d] = ends.each_ref().map(|end| end.light(p.into()));
+            let slope = [b - a, d - c].map(|v| v / (2.0 * SMALL));
+            (step, here.light(p.into()), slope)
         })
     }
 
@@ -110,15 +132,28 @@ impl Shape {
             let clamp = |v: isize| v.clamp(0, n as isize) as usize;
             clamp(middle - reach)..clamp(middle + reach + 1)
         };
+        let columns = on(near[1], nx);
+        let on_stamp = |v: usize, middle: isize| (v as isize - middle + reach) as usize;
+        let first = on_stamp(columns.start, near[1]);
+        let parts = self.around(offset).0;
         for y in on(near[0], ny) {
-            for x in on(near[1], nx) {
-                let step = [y as isize - near[0], x as isize - near[1]];
-                let r = (step[0] as f64 - offset[0]).hypot(step[1] as f64 - offset[1]);
-                let share = (2.0 * (1.0 - r / end)).clamp(0.0, 1.0);
-                if share > 0.0 {
-                    let share = share * share * (3.0 - 2.0 * share);
-                    image[[y, x]] += (flux * share * self.light(step, offset)) as f32;
-                }
+            let row = on_stamp(y, near[0]);
+            let part = s![row, first..first + columns.len()];
+            let [a, b, c, d] = parts.map(|(stamp, _)| stamp.slice(part));
+            let shares = parts.map(|(_, share)| share);
+            let dy = row as f64 - end - offset[0];
+            let left = first as f64 - end - offset[1];
+            let mut out = image.slice_mut(s![y, columns.clone()]);
+            let out = out.as_slice_mut().expect("a row is in one piece");
+            let [a, b, c, d] =
+                [&a, &b, &c, &d].map(|v| v.as_slice().expect("a row is in one piece"));
+            for (k, out) in out.iter_mut().enumerate() {
+                let dx = left + k as f64;
+                let share = (2.0 * (1.0 - (dy * dy + dx * dx).sqrt() / end)).clamp(0.0, 1.0);
+                let share = share * share * (3.0 - 2.0 * share);
+                let light =
+                    shares[0] * a[k] + shares[1] * b[k] + shares[2] * c[k] + shares[3] * d[k];
+                *out += (flux * share * light) as f32;
             }
         }
     }
