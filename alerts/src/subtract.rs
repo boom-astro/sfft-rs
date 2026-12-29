@@ -207,16 +207,26 @@ impl<'a> Subtraction<'a> {
             .and(&scene.weight)
             .par_for_each(|v, weight| *v += shared / weight);
         let inexact = inexact(&image, &variance, &change, science.fit.view());
-        let mut doubt = change.mapv_into(|change| (inexact * change).powi(2));
-        let more = alike(science, shape, &image, &variance, &doubt);
+        // Where stars crowd, what they leave also comes from those that nobody can tell apart.
+        let left = science
+            .crowded
+            .then(|| Left::measure(&image, &variance, &change))
+            .flatten();
+        let mut doubt = change.mapv_into(|change| match &left {
+            Some(left) => left.variance(change),
+            None => (inexact * change).powi(2),
+        });
+        let more = Alike::measure(science, shape, &image, &variance, &doubt);
         Zip::from(&mut variance)
             .and(&mut doubt)
             .par_for_each(|v, doubt| {
-                let own = more * *doubt;
-                *v += own;
-                *doubt = own / *v;
+                if *doubt > 0.0 {
+                    let own = more.factor(*doubt) * *doubt;
+                    *v += own;
+                    *doubt = own / *v;
+                }
             });
-        let inexact = inexact * more.sqrt();
+        let inexact = inexact * (more.0[more.0.len() / 2].1 / 2.0).exp();
         Ok(Subtracted {
             image,
             variance,
@@ -401,52 +411,144 @@ fn inexact(
     (low + high) / 2.0
 }
 
-/// How many times larger the variance from bright sources must be for their fluxes to
-/// vary by it, as what is left of one has a like sign in all of its pixels.
-fn alike(
-    science: &Exposure,
-    shape: &Shape,
-    image: &Array2<f32>,
-    variance: &Array2<f32>,
-    doubt: &Array2<f32>,
-) -> f32 {
-    const MOST: usize = 5000;
-    const ENOUGH: usize = 30;
-    const USUAL: f32 = 4.0;
-    let bright: Vec<[f64; 2]> = science
-        .sources
-        .iter()
-        .filter(|at| {
-            let p = at.map(|v| v.round() as usize);
-            let value = |of: &Array2<f32>| of.get(p).copied().unwrap_or(f32::NAN);
-            value(doubt) > value(variance)
-        })
-        .copied()
-        .collect();
-    let left: Vec<(f32, f32, f32)> = bright
-        .par_iter()
-        .step_by(bright.len().div_ceil(MOST).max(1))
-        .filter_map(|&at| {
-            let fit = |variance: &Array2<f32>| shape.fit(image.view(), variance.view(), at, false);
-            let (own, bright) = (fit(variance)?, fit(doubt)?);
-            Some([own.flux, own.error, bright.error].map(|v| v.powi(2) as f32))
-        })
-        .map(|[flux, own, bright]| (flux, own, bright))
-        .collect();
-    if left.len() < ENOUGH {
-        return USUAL;
+/// The variance that crowded stars leave in the difference, by the change of the light
+/// from pixel to pixel: the logarithm of the change, and the variance.
+struct Left(Vec<(f32, f32)>);
+
+impl Left {
+    fn measure(image: &Array2<f32>, variance: &Array2<f32>, change: &Array2<f32>) -> Option<Left> {
+        const BINS: usize = 48;
+        const ENOUGH: usize = 300;
+        let mut bins = vec![Vec::new(); BINS];
+        let all = image.iter().zip(variance).zip(change).step_by(5);
+        for ((v, variance), change) in all {
+            if v.is_finite() && *change > 0.0 {
+                let bin = (2.0 * change.log2()).max(0.0) as usize;
+                bins[bin.min(BINS - 1)].push((v * v, *variance, change.ln()));
+            }
+        }
+        bins.retain(|bin| bin.len() >= ENOUGH);
+        let of = |mut bin: Vec<(f32, f32, f32)>| {
+            let mut middle = |f: fn(&(f32, f32, f32)) -> f32| {
+                let k = bin.len() / 2;
+                f(bin
+                    .select_nth_unstable_by(k, |a, b| f(a).total_cmp(&f(b)))
+                    .1)
+            };
+            let more = middle(|b| b.0) / MEDIAN - middle(|b| b.1);
+            (middle(|b| b.2), more.max(0.0))
+        };
+        let left: Vec<(f32, f32)> = bins.into_par_iter().map(of).collect();
+        (!left.is_empty()).then_some(Left(left))
     }
-    let (mut low, mut high) = (1.0, 1000.0_f32);
+
+    fn variance(&self, change: f32) -> f32 {
+        let (first, last) = (self.0[0], self.0[self.0.len() - 1]);
+        let at = change.ln();
+        if at <= first.0 {
+            return first.1;
+        }
+        if at >= last.0 {
+            return last.1 * (2.0 * (at - last.0)).exp();
+        }
+        let i = self.0.partition_point(|bin| bin.0 <= at);
+        let (a, b) = (self.0[i - 1], self.0[i]);
+        a.1 + (b.1 - a.1) * (at - a.0) / (b.0 - a.0)
+    }
+}
+
+/// How many times larger or smaller the variance from sources must be for their fluxes to
+/// vary by it, as what is left of one has a like sign in all of its pixels: the logarithms
+/// of that variance and of the factor, for groups of sources from faint to bright.
+struct Alike(Vec<(f32, f32)>);
+
+impl Alike {
+    fn measure(
+        science: &Exposure,
+        shape: &Shape,
+        image: &Array2<f32>,
+        variance: &Array2<f32>,
+        doubt: &Array2<f32>,
+    ) -> Alike {
+        const MOST: usize = 5000;
+        const ENOUGH: usize = 30;
+        const GROUP: usize = 200;
+        const USUAL: f32 = 4.0;
+        // A few hundred sources still show a tenth of the variance.
+        const LEAST: f32 = 0.1;
+        let bright: Vec<([f64; 2], f32)> = science
+            .sources
+            .iter()
+            .filter_map(|&at| {
+                let p = at.map(|v| v.round() as usize);
+                let (own, variance) = (*doubt.get(p)?, *variance.get(p)?);
+                (own > LEAST * variance).then_some((at, own))
+            })
+            .collect();
+        let mut left: Vec<Remainder> = bright
+            .par_iter()
+            .step_by(bright.len().div_ceil(MOST).max(1))
+            .filter_map(|&(at, own)| {
+                let fit =
+                    |variance: &Array2<f32>| shape.fit(image.view(), variance.view(), at, false);
+                let (known, more) = (fit(variance)?, fit(doubt)?);
+                let [flux, known, more] =
+                    [known.flux, known.error, more.error].map(|v| v.powi(2) as f32);
+                Some(Remainder {
+                    at: own.ln(),
+                    flux,
+                    known,
+                    more,
+                })
+            })
+            .collect();
+        if left.len() < ENOUGH {
+            return Alike(vec![(0.0, USUAL.ln())]);
+        }
+        left.sort_by(|a, b| a.at.total_cmp(&b.at));
+        let groups = (left.len() / GROUP).clamp(1, 8);
+        let of = |i: usize| {
+            let group = &left[i * left.len() / groups..(i + 1) * left.len() / groups];
+            (group[group.len() / 2].at, factor(group).ln())
+        };
+        Alike((0..groups).map(of).collect())
+    }
+
+    fn factor(&self, doubt: f32) -> f32 {
+        between(&self.0, doubt.ln()).exp()
+    }
+}
+
+/// What a source leaves: the squares of its flux and of the errors of it.
+struct Remainder {
+    at: f32,
+    flux: f32,
+    known: f32,
+    more: f32,
+}
+
+fn factor(group: &[Remainder]) -> f32 {
+    let (mut low, mut high) = (0.05, 1000.0_f32);
     for _ in 0..20 {
-        let more = (low * high).sqrt();
-        let small = |(flux, own, bright): &&(f32, f32, f32)| *flux < MEDIAN * (own + more * bright);
-        if 2 * left.iter().filter(small).count() < left.len() {
-            low = more;
+        let factor = (low * high).sqrt();
+        let small = |r: &&Remainder| r.flux < MEDIAN * (r.known + factor * r.more);
+        if 2 * group.iter().filter(small).count() < group.len() {
+            low = factor;
         } else {
-            high = more;
+            high = factor;
         }
     }
     (low * high).sqrt()
+}
+
+/// The value at `x` of a line through points, level beyond them.
+fn between(points: &[(f32, f32)], x: f32) -> f32 {
+    let i = points.partition_point(|p| p.0 <= x);
+    if i == 0 || i == points.len() {
+        return points[i.saturating_sub(1)].1;
+    }
+    let (a, b) = (points[i - 1], points[i]);
+    a.1 + (b.1 - a.1) * (x - a.0) / (b.0 - a.0)
 }
 
 /// The fluxes of stars that are where they should be.
@@ -475,4 +577,53 @@ fn offset(science: &Exposure, reference: &Exposure, shift: [f64; 2]) -> Option<[
     let here = reference.wcs.sky(q);
     let east = (there[0] - here[0] + 540.0).rem_euclid(360.0) - 180.0;
     Some([there[1] - here[1], east * own[1].to_radians().cos()])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fakes::Random;
+
+    #[test]
+    fn what_crowded_stars_leave_is_measured_by_the_change_of_light() {
+        let shape = (600, 600);
+        let mut random = Random::new("left");
+        // More than in proportion at small changes, and less at large ones.
+        let left = |change: f32| 10.0 * change.powf(0.4);
+        let change =
+            Array2::from_shape_simple_fn(shape, || (3.0 + 6.0 * random.uniform()).exp() as f32);
+        let variance = Array2::from_elem(shape, 900.0);
+        let image = change.mapv(|c| (900.0 + left(c).powi(2)).sqrt() * random.normal() as f32);
+        let found = Left::measure(&image, &variance, &change).unwrap();
+        for change in [50.0, 200.0, 1000.0, 5000.0] {
+            let ratio = found.variance(change).sqrt() / left(change);
+            assert!((ratio - 1.0).abs() < 0.1, "{change}: {ratio}");
+        }
+    }
+
+    #[test]
+    fn errors_follow_what_faint_and_bright_sources_leave() {
+        let mut random = Random::new("alike");
+        let mut group = |true_factor: f32| {
+            let one = |_| {
+                let (known, more) = (100.0, 400.0);
+                let error = (known + true_factor * more).sqrt();
+                let flux = (error * random.normal() as f32).powi(2);
+                Remainder {
+                    at: 0.0,
+                    flux,
+                    known,
+                    more,
+                }
+            };
+            factor(&(0..4000).map(one).collect::<Vec<_>>())
+        };
+        for expected in [0.4, 1.0, 8.0] {
+            let found = group(expected);
+            assert!((found / expected - 1.0).abs() < 0.2, "{expected}: {found}");
+        }
+        let line = [(1.0, 0.0), (3.0, 1.0)];
+        let at = [0.0, 1.0, 2.0, 3.0, 4.0].map(|x| between(&line, x));
+        assert_eq!(at, [0.0, 0.0, 0.5, 1.0, 1.0]);
+    }
 }

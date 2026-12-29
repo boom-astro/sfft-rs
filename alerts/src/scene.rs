@@ -51,12 +51,20 @@ pub struct Scene {
 impl Scene {
     /// Leaves out pixels of the images that disagree with the others.
     pub fn new(shape: (usize, usize), images: &mut [Earlier], likeness: &Likeness) -> Scene {
-        clean(shape, images);
+        let dark = dark(images);
+        clean(shape, images, dark);
         let tiles = (shape.0.div_ceil(TILE), shape.1.div_ceil(TILE));
         let images = &*images;
         let solved: Vec<Tile> = (0..tiles.0 * tiles.1)
             .into_par_iter()
-            .map(|i| Tile::solve([i / tiles.1 * TILE, i % tiles.1 * TILE], images, likeness))
+            .map(|i| {
+                Tile::solve(
+                    [i / tiles.1 * TILE, i % tiles.1 * TILE],
+                    images,
+                    likeness,
+                    dark,
+                )
+            })
             .collect();
         let mut scene = Scene {
             light: Array2::from_elem((FINE * shape.0, FINE * shape.1), f32::NAN),
@@ -82,8 +90,29 @@ impl Scene {
     }
 }
 
+/// The light of the darkest places, next to the level of the sky: less than zero where
+/// stars that nobody can tell apart are part of that level.
+fn dark(images: &[Earlier]) -> f32 {
+    let of = |e: &Earlier| {
+        let some = e.image.iter().zip(&e.variance).step_by(101);
+        let some = some.filter(|(v, variance)| v.is_finite() && variance.is_finite());
+        let (mut light, mut variance): (Vec<f32>, Vec<f32>) = some.unzip();
+        if light.is_empty() {
+            return 0.0;
+        }
+        let (low, middle) = (light.len() / 100, light.len() / 2);
+        let low = *light.select_nth_unstable_by(low, f32::total_cmp).1;
+        let error = variance
+            .select_nth_unstable_by(middle, f32::total_cmp)
+            .1
+            .sqrt();
+        (low + 3.0 * error).min(0.0)
+    };
+    images.iter().map(of).fold(0.0, f32::min)
+}
+
 /// Blanks the pixels that differ from the median of the images.
-fn clean(shape: (usize, usize), images: &mut [Earlier]) {
+fn clean(shape: (usize, usize), images: &mut [Earlier], dark: f32) {
     if images.len() < 2 {
         return;
     }
@@ -134,7 +163,8 @@ fn clean(shape: (usize, usize), images: &mut [Earlier]) {
                         return;
                     };
                     let error = CLIP * variance[[y, x]].sqrt();
-                    let limits = [low.max(0.0) / SHARP - error, high.max(0.0) * SHARP + error];
+                    let [low, high] = [low, high].map(|v| (v - dark).max(0.0));
+                    let limits = [dark + low / SHARP - error, dark + high * SHARP + error];
                     if row[x] < limits[0] || row[x] > limits[1] {
                         row[x] = f32::NAN;
                     }
@@ -236,7 +266,7 @@ fn node(y: usize, x: usize) -> usize {
 }
 
 impl Tile {
-    fn solve(corner: [usize; 2], images: &[Earlier], likeness: &Likeness) -> Tile {
+    fn solve(corner: [usize; 2], images: &[Earlier], likeness: &Likeness, dark: f32) -> Tile {
         let mut tile = Tile {
             light: Array2::from_elem((FINE * TILE, FINE * TILE), f32::NAN),
             weight: Array2::zeros((TILE, TILE)),
@@ -257,7 +287,7 @@ impl Tile {
         squares.least(&mut c, &mut u, likeness, HOLD * typical);
         let far = |s: &Sample| {
             let light = s.light(&c);
-            let error = s.variance + (INEXACT * light).powi(2);
+            let error = s.variance + (INEXACT * (light - dark)).powi(2);
             (s.value - light).powi(2) > CLIP * CLIP * error
         };
         let (out, mut samples): (Vec<Sample>, Vec<Sample>) = samples.into_iter().partition(far);
@@ -568,8 +598,11 @@ mod tests {
         })
     }
 
-    fn worst(shifts: &[[f64; 2]]) -> f32 {
-        let shape = (90, 90);
+    const SHAPE: (usize, usize) = (90, 90);
+
+    /// The sky of images with these shifts, next to a level, and the true one.
+    fn found(shifts: &[[f64; 2]], level: f32) -> (Scene, Array2<f32>) {
+        let shape = SHAPE;
         let stars: Vec<[f64; 3]> = (0..25)
             .map(|i| {
                 [
@@ -582,7 +615,7 @@ mod tests {
         let mut images: Vec<Earlier> = shifts
             .iter()
             .map(|&s| Earlier {
-                image: sky(shape, s, &stars),
+                image: sky(shape, s, &stars) - level,
                 variance: Array2::from_elem(shape, 1.0),
                 there: Mapping::new(shape, |at| Some([at[0] - s[0], at[1] - s[1]])),
                 back: Mapping::new(shape, |at| Some([at[0] + s[0], at[1] + s[1]])),
@@ -594,7 +627,11 @@ mod tests {
             })
         });
         let scene = Scene::new(shape, &mut images, &likeness);
-        let truth = sky(shape, [0.0; 2], &stars);
+        (scene, sky(shape, [0.0; 2], &stars) - level)
+    }
+
+    fn worst(shifts: &[[f64; 2]]) -> f32 {
+        let (scene, truth) = found(shifts, 0.0);
         let peak = truth.iter().copied().fold(0.0, f32::max);
         let errors = truth.indexed_iter().map(|((y, x), v)| {
             let inside = (8..82).contains(&y) && (8..82).contains(&x);
@@ -613,5 +650,18 @@ mod tests {
         let four = worst(&shifts);
         assert!(four < 0.05, "{four}");
         assert!(worst(&shifts[..1]) > 2.0 * four);
+    }
+
+    #[test]
+    fn places_darker_than_the_level_of_the_sky_are_kept() {
+        let shifts = [[0.3, 0.1], [0.62, 0.4], [0.17, 0.83], [0.9, 0.55]];
+        let (scene, truth) = found(&shifts, 200.0);
+        for y in 8..82 {
+            for x in 8..82 {
+                assert!(scene.depth[[y, x]] > 3.0, "{y} {x}");
+                let error = scene.light[[2 * y, 2 * x]] - truth[[y, x]];
+                assert!(error.abs() < 20.0, "{y} {x} {error}");
+            }
+        }
     }
 }

@@ -180,14 +180,13 @@ fn a_new_source_becomes_an_alert() {
     };
     part.link(&area, 0.5, 0.5).unwrap();
     let all = |sources: &[alerts::Source]| {
-        let about = |s: &alerts::Source| {
-            let total = (1e6 * s.total).round();
-            (s.image.name.clone(), s.candidate, s.sky, total)
-        };
+        let about = |s: &alerts::Source| (s.image.name.clone(), s.candidate, s.sky);
         sources.iter().map(about).collect::<Vec<_>>()
     };
     let own = part.unsent(0.5).unwrap();
     assert_eq!(all(&own), all(&sources));
+    let mut totals = own.iter().zip(&sources).map(|(a, b)| a.total - b.total);
+    assert!(totals.all(|off| off.abs() < 1e-5));
     assert!(own.iter().all(|s| s.object - first.object >= 6_999_000_000));
     let points = |store: &Store, s: &alerts::Source| store.points(s.object).unwrap().len();
     assert_eq!(points(&part, &own[0]), points(&store, &sources[0]));
