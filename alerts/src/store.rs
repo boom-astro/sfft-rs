@@ -872,8 +872,8 @@ struct Past {
     /// The sum of the squares of their shares, and of those from before the object.
     all: f32,
     before: f32,
-    /// The images among them that can have the object by time, with their shares.
-    after: Vec<(i64, f32)>,
+    /// The images among them that can have the object, with their shares and dates (MJD).
+    after: Vec<(i64, f32, f64)>,
 }
 
 /// What the references of an image have of an object.
@@ -926,16 +926,15 @@ impl Past {
             before: 0.0,
             after: Vec::new(),
         };
-        let mut parts: Vec<_> = references.iter().zip(shares).collect();
-        parts.sort_by(|a, b| a.0.mjd.total_cmp(&b.0.mjd));
-        for (reference, share) in parts {
+        for (reference, share) in references.iter().zip(shares) {
             let square = share.powi(2) as f32;
             past.all += square;
             if reference.mjd < first {
                 past.before += square;
             } else if *share > SHARE {
                 let id = images.get(&*reference.name).copied().unwrap_or_default();
-                past.after.push((id, (share * reference.scale) as f32));
+                let share = (share * reference.scale) as f32;
+                past.after.push((id, share, reference.mjd));
             }
         }
         past
@@ -952,15 +951,16 @@ impl Past {
         // Images of the same sky have about the same noise.
         let own = error / f64::from(1.0 + self.all).sqrt();
         let (mut flux, mut base, mut part) = (0.0, 0.0, 0.0);
-        let lights = self.after.iter().map(|(id, _)| known(*id));
-        let lights: Vec<Option<[f64; 2]>> = lights.collect::<Result<_, _>>()?;
-        let closest = |i: usize| {
-            let some = lights.iter().enumerate();
-            let some = some.filter_map(|(k, light)| Some((k.abs_diff(i), (*light)?)));
-            some.min_by_key(|(steps, _)| *steps).map(|(_, light)| light)
+        let mut lights = Vec::new();
+        for (id, _, mjd) in &self.after {
+            lights.extend(known(*id)?.map(|light| (*mjd, light)));
+        }
+        let closest = |mjd: f64| {
+            let away = |light: &&(f64, [f64; 2])| (light.0 - mjd).abs();
+            lights.iter().min_by(|a, b| away(a).total_cmp(&away(b)))
         };
-        for (i, (_, share)) in self.after.iter().enumerate() {
-            let Some([light, error]) = closest(i) else {
+        for (_, share, mjd) in &self.after {
+            let Some((_, [light, error])) = closest(*mjd) else {
                 return Ok(None);
             };
             let share = f64::from(*share);
@@ -1339,7 +1339,7 @@ mod tests {
         let past = Past {
             all: 0.0,
             before: 0.0,
-            after: vec![(1, 0.2), (2, 0.3), (3, 0.1), (4, 0.4)],
+            after: vec![(1, 0.2, 0.0), (2, 0.3, 0.1), (3, 0.1, 9.0), (4, 0.4, 9.1)],
         };
         let held = |known: &[(i64, f64)]| {
             let light = |id| known.iter().find(|(k, _)| *k == id).map(|(_, v)| [*v, 1.0]);
