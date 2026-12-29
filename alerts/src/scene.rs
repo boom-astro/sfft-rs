@@ -285,7 +285,7 @@ impl Tile {
         let mut ends = Vec::new();
         for (i, image) in images.iter().enumerate() {
             collect(image, origin, &mut samples, |at| {
-                hole(&mut tile.holes, at, i)
+                left_out(&mut tile.holes, image, corner, at, i)
             });
             beyond(image, corner, |at| hole(&mut tile.holes, at, i));
             ends.push(samples.len());
@@ -304,7 +304,7 @@ impl Tile {
         };
         for (k, sample) in samples.iter().enumerate().filter(|(_, s)| far(s)) {
             let i = ends.partition_point(|end| *end <= k);
-            hole(&mut tile.holes, sample.at(), i);
+            left_out(&mut tile.holes, &images[i], corner, sample.at(), i);
         }
         let (out, mut samples): (Vec<Sample>, Vec<Sample>) = samples.into_iter().partition(far);
         if !out.is_empty() {
@@ -336,6 +336,26 @@ impl Tile {
             tile.misfit[[y, x]] = around(&squares.count, y, x) / out.max(0.1);
         }
         tile
+    }
+}
+
+/// Notes that a pixel of image `i` is left out, at all pixels of a tile that it is the
+/// nearest one to: none, one or two of them where the image is turned.
+fn left_out(holes: &mut Array2<u32>, image: &Earlier, corner: [usize; 2], at: [f32; 2], i: usize) {
+    let own = |at: [f32; 2]| {
+        let on = [0, 1].map(|k| corner[k] as f64 + f64::from(at[k]));
+        image.back.at(on).map(f64::round)
+    };
+    let gone = own(at);
+    let near = at.map(f32::round);
+    for step in 0..9_u8 {
+        let pixel = [
+            near[0] + f32::from(step / 3) - 1.0,
+            near[1] + f32::from(step % 3) - 1.0,
+        ];
+        if own(pixel) == gone {
+            hole(holes, pixel, i);
+        }
     }
 }
 
@@ -711,6 +731,29 @@ mod tests {
         let four = worst(&shifts);
         assert!(four < 0.05, "{four}");
         assert!(worst(&shifts[..1]) > 2.0 * four);
+    }
+
+    #[test]
+    fn a_turned_image_that_is_left_out_has_no_pixel_left() {
+        let turned = |sign: f64| {
+            let (s, c) = (sign * 0.6_f64).sin_cos();
+            Mapping::new((TILE, TILE), move |[y, x]| {
+                Some([c * y - s * x, s * y + c * x])
+            })
+        };
+        let image = Earlier {
+            image: Array2::zeros((TILE, TILE)),
+            variance: Array2::zeros((TILE, TILE)),
+            there: turned(-1.0),
+            back: turned(1.0),
+        };
+        let mut holes = Array2::zeros((TILE, TILE));
+        let side = TILE as i32;
+        for (y, x) in (-side..2 * side).flat_map(|y| (-side..2 * side).map(move |x| (y, x))) {
+            let at = image.there.at([y.into(), x.into()]).map(|v| v as f32);
+            left_out(&mut holes, &image, [0, 0], at, 3);
+        }
+        assert!(holes.iter().all(|v| *v == 1 << 3));
     }
 
     #[test]
