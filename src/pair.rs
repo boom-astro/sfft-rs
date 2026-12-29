@@ -4,7 +4,9 @@ use ndarray::parallel::prelude::*;
 use ndarray::{Array2, ArrayView2, Axis, CowArray, Ix2, Zip, s};
 
 use crate::align::{Interpolation, Mapping};
-use crate::decorrelate::{Decorrelation, NoisePart, check_shape, compose, convolve_filled};
+use crate::decorrelate::{
+    Decorrelation, NoisePart, check_shape, compose, convolve_filled, psf_flux,
+};
 use crate::sources::{grow, psf_radius, smoothed, taper};
 use crate::subtract::{difference_of_filled, fill_in_place, keep_missing};
 use crate::{Error, Model, Pixel, Solution};
@@ -98,6 +100,31 @@ impl<P> PairDifference<P> {
     pub fn psf(&self, psf: ArrayView2<f64>) -> Result<Array2<f64>, Error> {
         let both = compose(psf, self.reference_psf.view());
         self.decorrelation.kernel(both.view(), psf.nrows())
+    }
+}
+
+impl<P: Pixel> PairDifference<P> {
+    /// What to add to the variance of the difference so that the flux of a
+    /// source, fitted with `psf`, has the error that stars leave when each image
+    /// misses their positions by `pixels` along each axis.
+    ///
+    /// It is large on the flanks of bright stars of the reference, and close to
+    /// zero elsewhere. The light of what changed does not count.
+    pub fn position_variance(&self, psf: ArrayView2<f64>, pixels: f64) -> Result<Array2<P>, Error> {
+        let reference = Zip::from(&self.science)
+            .and(&self.image)
+            .par_map_collect(|v, left| P::from_value(v.value() - left.value()));
+        let (light, _) = psf_flux(reference.view(), self.variance.view(), psf)?;
+        let scale = 2.0 * pixels * pixels * psf.iter().map(|v| v * v).sum::<f64>();
+        let steps = [(-1, 0), (1, 0), (0, -1), (0, 1)];
+        Ok(Zip::indexed(&light).par_map_collect(|(y, x), here| {
+            let slopes = steps.iter().filter_map(|&(dy, dx)| {
+                let beside = (y.checked_add_signed(dy)?, x.checked_add_signed(dx)?);
+                let step = light.get(beside)?.value() - here.value();
+                step.is_finite().then_some(step * step)
+            });
+            P::from_value(scale * slopes.sum::<f64>() / 2.0)
+        }))
     }
 }
 

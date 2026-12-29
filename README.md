@@ -15,6 +15,7 @@ A reference image is convolved with a kernel that varies over the field, so that
 - A repeated fit without what changed between the images, so that a supernova on a galaxy does not pull the fit and lose light to it.
 - The flux of a point source and its error at every pixel.
 - Stacks of differences, each weighted by its depth, without the cosmic rays and asteroids of single images. The error counts the noise of the reference, which all layers share.
+- An error for the positions of the stars, so that what bright stars leave on their flanks is not taken for transients.
 - The transients in a difference or a stack, each with a measure of how much of its light does not fit the PSF, which tells stars from cosmic rays, satellite trails and badly subtracted sources.
 - A look at each transient in the two images before the subtraction, which finds those made by cosmic rays and by holes. The convolutions give both the shape of a star.
 - A check of the difference, whole or part by part: the share of their light that bright sources leave in it.
@@ -81,6 +82,8 @@ let parts = residuals(d.image.view(), d.variance.view(), d.science.view(), scien
 ```
 
 `left` is below 0.1 in good subtractions of images from the ground, and about 0.2 or more when they are three pixels apart. `parts` has the same for each of 4 by 4 parts of the image: when a quarter of a ZTF or DECam reference is moved by three pixels, `left` stays below 0.14, and the highest of `parts` is above 0.7.
+
+Bright stars leave light on their flanks when the two images are not aligned to a few hundredths of a pixel. `d.position_variance(psf.view(), 0.05)?`, added to the variance of the layer, counts it as noise.
 
 `check_transients` marks a peak as a hole when the image that the source is missing from is negative there, and as a cosmic ray when one hit the image with the source. In a difference of two DECam images they mark 45 of 63 negative peaks that look like stars, and in five of ZTF 94 of 108; of 2236 simulated transients, 8 were marked as holes, and only those on top of a cosmic ray as one.
 
