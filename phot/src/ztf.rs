@@ -11,6 +11,7 @@ use crate::{Camera, Error, Image, Light, Noise, Wcs};
 
 const CAMERA: Camera = Camera {
     width: None,
+    crowded: None,
     nearest: Some(100),
     sky_cell: 128,
     cutout: 1024,
