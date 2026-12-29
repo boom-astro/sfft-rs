@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Candidate, Error, FEATURES};
 
-/// The trust that stays in what can be a cosmic ray.
-const RAY: f64 = 0.25;
+/// How much lower the logarithm of the odds is for what can be a cosmic ray.
+const RAY: f64 = 8.0;
 
 /// Decision trees that tell real detections from others by their features.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -70,17 +70,18 @@ impl Model {
     }
 
     /// How likely a detection is to be real, from 0 to 1. Where the image does not tell
-    /// which pixels cosmic rays hit, only the change of a star is trusted.
+    /// which pixels cosmic rays hit, anything but the change of a star must be far more likely.
     pub fn score(&self, candidate: &Candidate, rays_marked: bool) -> f64 {
-        let likely = self.likely(&candidate.features);
+        let odds = self.odds(&candidate.features);
         if rays_marked || is_of_a_star(candidate) {
-            likely
+            chance(odds)
         } else {
-            RAY * likely
+            chance(odds - RAY)
         }
     }
 
-    fn likely(&self, features: &[f32]) -> f64 {
+    /// The logarithm of the odds that a detection is real.
+    fn odds(&self, features: &[f32]) -> f64 {
         let leaf = |tree: &Tree| {
             let mut i = 0;
             while let Ok(feature) = usize::try_from(tree.feature[i]) {
@@ -94,9 +95,12 @@ impl Model {
             }
             f64::from(tree.value[i])
         };
-        let sum = self.base + self.trees.iter().map(leaf).sum::<f64>();
-        1.0 / (1.0 + (-sum).exp())
+        self.base + self.trees.iter().map(leaf).sum::<f64>()
     }
+}
+
+fn chance(odds: f64) -> f64 {
+    1.0 / (1.0 + (-odds).exp())
 }
 
 /// Whether a source looks like a star and the references have one there, which did not
@@ -127,21 +131,21 @@ mod tests {
                 missing_left: vec![true, false, false],
             }],
         };
-        assert!(model.likely(&[0.0, 2.9]) < 0.01);
-        assert!(model.likely(&[0.0, 3.0]) > 0.99);
-        assert!(model.likely(&[0.0, f32::NAN]) < 0.01);
+        assert!(chance(model.odds(&[0.0, 2.9])) < 0.01);
+        assert!(chance(model.odds(&[0.0, 3.0])) > 0.99);
+        assert!(chance(model.odds(&[0.0, f32::NAN])) < 0.01);
     }
 
     #[test]
-    fn only_stars_are_trusted_where_no_cosmic_ray_is_marked() {
-        let model = Model {
-            name: "test".into(),
-            threshold: 0.5,
-            features: Vec::new(),
-            base: 20.0,
-            trees: Vec::new(),
-        };
-        let score = |flux: f64, chi2: f64, before: f64, marked: bool| {
+    fn all_but_stars_need_better_odds_where_no_cosmic_ray_is_marked() {
+        let score = |odds: f64, flux: f64, chi2: f64, before: f64, marked: bool| {
+            let model = Model {
+                name: "test".into(),
+                threshold: 0.5,
+                features: Vec::new(),
+                base: odds,
+                trees: Vec::new(),
+            };
             let candidate = Candidate {
                 at: [0.0; 2],
                 at_error: [0.1; 2],
@@ -159,12 +163,13 @@ mod tests {
             };
             model.score(&candidate, marked)
         };
-        assert!(score(30.0, 1.0, 100.0, false) > 0.99);
-        assert!(score(-30.0, 1.0, 100.0, false) > 0.99);
+        assert!(score(5.0, 30.0, 1.0, 100.0, false) > 0.99);
+        assert!(score(5.0, -30.0, 1.0, 100.0, false) > 0.99);
         // Nothing was there, it does not look like a star, or all of it is gone.
         for (flux, chi2, before) in [(30.0, 1.0, 0.0), (30.0, 40.0, 100.0), (-30.0, 1.0, 30.0)] {
-            assert!(score(flux, chi2, before, false) < 0.3);
-            assert!(score(flux, chi2, before, true) > 0.99);
+            assert!(score(5.0, flux, chi2, before, false) < 0.3);
+            assert!(score(5.0, flux, chi2, before, true) > 0.99);
+            assert!(score(13.0, flux, chi2, before, false) > 0.99);
         }
     }
 
