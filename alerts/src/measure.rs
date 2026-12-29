@@ -50,19 +50,28 @@ fn threshold() -> f64 {
     5.0
 }
 
-/// Opens an image of a whole detector.
-pub fn open(path: &Path) -> Result<Exposure, Error> {
+/// Opens an image of a whole detector. It tells by itself whether it is crowded if this
+/// is not given.
+pub fn open(path: &Path, crowded: Option<bool>) -> Result<Exposure, Error> {
     // Only the files of cameras with several detectors need a position.
-    let image = Image::open(path, [0.0; 2])?;
+    let mut image = Image::open(path, [0.0; 2])?;
+    image.camera.crowded = crowded;
     Ok(Exposure::whole(image)?)
 }
 
-/// Gives an image by its name.
-type Get<'a> = dyn Fn(&str) -> Result<Arc<Exposure>, Error> + Sync + 'a;
+/// Gives an image by its name, as crowded as told.
+type Get<'a> = dyn Fn(&str, Option<bool>) -> Result<Arc<Exposure>, Error> + Sync + 'a;
 
 /// Opens images at the same time. Not on the threads of rayon: one that waits for an
 /// image could be needed to read it.
-fn read(files: &[String], get: &Get) -> Vec<Result<Arc<Exposure>, Error>> {
+fn read(files: &[String], crowded: Option<bool>, get: &Get) -> Vec<Result<Arc<Exposure>, Error>> {
+    let get = |file: &str| {
+        let image = get(file, None)?;
+        match crowded {
+            Some(crowded) if crowded != image.crowded => get(file, Some(crowded)),
+            _ => Ok(image),
+        }
+    };
     std::thread::scope(|scope| {
         let open = files.iter().map(|file| scope.spawn(|| get(file)));
         let open: Vec<_> = open.collect();
@@ -97,11 +106,11 @@ pub fn measure(
         add_fakes(&mut image, &job.fakes, name, new);
         Arc::new(image)
     };
-    let science = with_fakes(get(&job.science)?, &name, true);
+    let science = with_fakes(get(&job.science, None)?, &name, true);
     let mut subtraction = Subtraction::new(&science);
     let mut used = Vec::new();
     for files in job.references.chunks(AT_ONCE) {
-        for (file, reference) in files.iter().zip(read(files, get)) {
+        for (file, reference) in files.iter().zip(read(files, Some(science.crowded), get)) {
             if used.len() >= job.most {
                 break;
             }
@@ -123,7 +132,7 @@ pub fn measure(
         "{name}: bright sources are {:.1}% inexact",
         100.0 * subtracted.inexact
     ));
-    let beside = job.beside.iter().zip(read(&job.beside, get));
+    let beside = job.beside.iter().zip(read(&job.beside, None, get));
     let beside = beside.filter_map(|(file, image)| {
         let image = image.inspect_err(|why| say(format!("{file} is not used: {why}")));
         Some(Beside::new(&*image.ok()?, science.mjd))
