@@ -2,12 +2,13 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Candidate, Error, FEATURES};
+use crate::{Candidate, Cutouts, Error, FEATURES, Network};
 
 /// How much lower the logarithm of the odds is for what can be a cosmic ray.
 const RAY: f64 = 8.0;
 
-/// Decision trees that tell real detections from others by their features.
+/// Decision trees that tell real detections from others by their features, and a network
+/// that looks at the cutouts of those that the trees find likely.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Model {
     pub name: String,
@@ -17,6 +18,11 @@ pub struct Model {
     /// The logarithm of the odds before any tree.
     base: f64,
     trees: Vec<Tree>,
+    /// The part of the network in the logarithm of the odds.
+    #[serde(default)]
+    share: f64,
+    #[serde(skip)]
+    network: Option<Network>,
 }
 
 /// The nodes of a tree, the first one at its root.
@@ -35,11 +41,21 @@ struct Tree {
 impl Model {
     /// The one trained on images of Roman.
     pub fn roman() -> Result<Model, Error> {
-        Self::parse(include_bytes!("../model/roman.json"))
+        let network = Network::parse(include_bytes!("../model/roman.net"))?;
+        Ok(Model {
+            network: Some(network),
+            ..Self::parse(include_bytes!("../model/roman.json"))?
+        })
     }
 
+    /// The network is in a file beside that of the trees, with the ending `net`.
     pub fn open(path: &Path) -> Result<Model, Error> {
-        Self::parse(&std::fs::read(path)?)
+        let mut model = Self::parse(&std::fs::read(path)?)?;
+        if model.share > 0.0 {
+            let network = std::fs::read(path.with_extension("net"))?;
+            model.network = Some(Network::parse(&network)?);
+        }
+        Ok(model)
     }
 
     fn parse(json: &[u8]) -> Result<Model, Error> {
@@ -71,8 +87,20 @@ impl Model {
 
     /// How likely a detection is to be real, from 0 to 1. Where the image does not tell
     /// which pixels cosmic rays hit, anything but the change of a star must be far more likely.
-    pub fn score(&self, candidate: &Candidate, rays_marked: bool) -> f64 {
-        let odds = self.odds(&candidate.features);
+    /// Without cutouts, only the trees tell. `noise` is that of a pixel.
+    pub fn score(
+        &self,
+        candidate: &Candidate,
+        cutouts: &Cutouts,
+        noise: f64,
+        rays_marked: bool,
+    ) -> f64 {
+        let mut odds = self.odds(&candidate.features);
+        if let Some(network) = &self.network
+            && let Some(seen) = network.odds(&candidate.features, cutouts, noise)
+        {
+            odds += self.share * (seen - odds);
+        }
         if rays_marked || is_of_a_star(candidate) {
             chance(odds)
         } else {
@@ -130,6 +158,8 @@ mod tests {
                 right: vec![2, 0, 0],
                 missing_left: vec![true, false, false],
             }],
+            share: 0.0,
+            network: None,
         };
         assert!(chance(model.odds(&[0.0, 2.9])) < 0.01);
         assert!(chance(model.odds(&[0.0, 3.0])) > 0.99);
@@ -145,6 +175,8 @@ mod tests {
                 features: Vec::new(),
                 base: odds,
                 trees: Vec::new(),
+                share: 0.0,
+                network: None,
             };
             let candidate = Candidate {
                 at: [0.0; 2],
@@ -161,7 +193,7 @@ mod tests {
                 look: None,
                 near: None,
             };
-            model.score(&candidate, marked)
+            model.score(&candidate, &Cutouts::default(), 1.0, marked)
         };
         assert!(score(5.0, 30.0, 1.0, 100.0, false) > 0.99);
         assert!(score(5.0, -30.0, 1.0, 100.0, false) > 0.99);

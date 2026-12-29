@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use alerts::{
     Archive, Area, Error, Job, Known, Model, Pack, Packed, Packets, Rules, Shelf, Store, Survey,
-    Topic, append, choose, measure, open, plan, read, send, send_each,
+    Topic, append, choose, measure, open, plan, read, send, send_each, vary,
 };
 use phot::parse_mjd;
 use rayon::prelude::*;
@@ -55,7 +55,8 @@ and to look at the results:
   sfft-alerts model                           the name of the model that gives the scores
   sfft-alerts features                        what the model gives the scores from
   sfft-alerts fakes IMAGE COUNT FAINT BRIGHT  prints sources to add to jobs for a test,
-                                              with fluxes between two values in nJy";
+                                              with fluxes between two values in nJy
+  sfft-alerts fakes IMAGE COUNT --stars       prints changes of its stars instead";
 
 /// Candidates with a smaller score are not linked.
 const LEAST: f64 = 0.02;
@@ -121,9 +122,12 @@ fn run(arguments: &[&str]) -> Result<(), Error> {
             for path in packs.iter().map(Path::new) {
                 let pack = Packed::open(path)?;
                 let mut header = pack.header()?;
-                for candidate in &mut header.candidates {
-                    candidate.score = Some(model.score(candidate, header.rays_marked));
-                }
+                let (noise, marked) = (header.noise, header.rays_marked);
+                let all = header.candidates.par_iter_mut().enumerate();
+                all.try_for_each(|(i, one)| {
+                    one.score = Some(model.score(one, &pack.cutouts(i)?, noise, marked));
+                    Ok::<(), Error>(())
+                })?;
                 pack.rewrite(path, &header)?;
             }
         }
@@ -253,6 +257,11 @@ fn run(arguments: &[&str]) -> Result<(), Error> {
             } else {
                 print(position)?;
             }
+        }
+        ["fakes", image, count, "--stars"] => {
+            let exposure = open(Path::new(image))?;
+            let fakes = vary(&exposure, number(count)? as usize, image);
+            println!("{}", serde_json::to_string(&fakes)?);
         }
         ["fakes", image, count, faint, bright] => {
             let flux = [number(faint)?, number(bright)?];
