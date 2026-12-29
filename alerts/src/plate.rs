@@ -85,6 +85,51 @@ impl Plate {
         self.shape.map(|n| (n as f64 - 1.0) / 2.0)
     }
 
+    /// The sky coordinates as cards of a FITS header, a tangent plane with SIP distortion.
+    pub fn cards(&self) -> Vec<(String, String)> {
+        let sky = self.middle_sky();
+        let size = self.half[1].to_degrees() / self.half[0];
+        let powers: Vec<(usize, usize)> = (0..=DEGREE)
+            .flat_map(|i| (0..=DEGREE - i).map(move |j| (i, j)))
+            .collect();
+        let linear = |i: usize, power: (usize, usize)| {
+            let k = powers.iter().position(|p| *p == power);
+            self.to_plane[i][k.expect("every polynomial has it")]
+        };
+        // Of the plane's north and east, along the rows and the columns.
+        let [north, east] = [0, 1].map(|i| [linear(i, (1, 0)), linear(i, (0, 1))]);
+        let area = north[0] * east[1] - north[1] * east[0];
+        let middle = self.middle();
+        let number = |v: f64| format!("{v:.15E}");
+        let text = |v: &str| format!("'{v}'");
+        let mut cards = vec![
+            ("CTYPE1".into(), text("RA---TAN-SIP")),
+            ("CTYPE2".into(), text("DEC--TAN-SIP")),
+            ("CRVAL1".into(), number(sky[0])),
+            ("CRVAL2".into(), number(sky[1])),
+            ("CRPIX1".into(), number(middle[1] + 1.0)),
+            ("CRPIX2".into(), number(middle[0] + 1.0)),
+            ("CD1_1".into(), number(size * east[1])),
+            ("CD1_2".into(), number(size * east[0])),
+            ("CD2_1".into(), number(size * north[1])),
+            ("CD2_2".into(), number(size * north[0])),
+            ("A_ORDER".into(), DEGREE.to_string()),
+            ("B_ORDER".into(), DEGREE.to_string()),
+        ];
+        for (k, (i, j)) in powers
+            .into_iter()
+            .enumerate()
+            .filter(|(_, (i, j))| i + j > 1)
+        {
+            let (n, e) = (self.to_plane[0][k], self.to_plane[1][k]);
+            let scale = self.half[0].powi(1 - (i + j) as i32) / area;
+            let (along_x, along_y) = (north[0] * e - east[0] * n, east[1] * n - north[1] * e);
+            cards.push((format!("A_{j}_{i}"), number(scale * along_x)));
+            cards.push((format!("B_{j}_{i}"), number(scale * along_y)));
+        }
+        cards
+    }
+
     /// The offsets north and east of a direction in the plane that touches the sky at
     /// the middle.
     fn project(&self, v: [f64; 3]) -> Option<[f64; 2]> {
@@ -157,4 +202,28 @@ fn fit(at: &[[f64; 2]], values: &[f64]) -> Option<Vec<f64>> {
         }
     }
     Some((0..n).map(|i| system[i][n] / system[i][i]).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_cards_put_pixels_where_the_plate_does() {
+        let header = "CTYPE1  = 'RA---TAN-SIP'\nCTYPE2  = 'DEC--TAN-SIP'\nCRVAL1  = 359.98\n\
+                      CRVAL2  = -61.0\nCRPIX1  = 900.0\nCRPIX2  = 2500.0\nCD1_1   = -2.1E-5\n\
+                      CD1_2   = 2.2E-5\nCD2_1   = 2.2E-5\nCD2_2   = 2.0E-5\nA_ORDER = 3\n\
+                      B_ORDER = 3\nA_2_0   = 2.0E-6\nA_1_1   = -3.0E-6\nA_0_3   = 2.0E-10\n\
+                      B_0_2   = 1.5E-6\nB_2_1   = -2.0E-10\n";
+        let read = |text: &str| sfft::Wcs::from_header(&sfft::Header::new(text)).unwrap();
+        let plate = Plate::new(&Wcs::Fits(Box::new(read(header))), (4088, 4088)).unwrap();
+        let cards = plate.cards();
+        let lines = cards.iter().map(|(key, v)| format!("{key:<8}= {v}\n"));
+        let wcs = read(&lines.collect::<String>());
+        for at in [[0.0, 0.0], [4087.0, 0.0], [100.0, 4000.0], [2043.5, 2043.5]] {
+            let back = wcs.pixel(plate.sky(at)).unwrap();
+            let off = (back[0] - at[0]).hypot(back[1] - at[1]);
+            assert!(off < 1e-3, "{off} pixels at {at:?}");
+        }
+    }
 }

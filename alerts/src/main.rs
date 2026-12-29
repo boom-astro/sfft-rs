@@ -22,8 +22,10 @@ const USAGE: &str = "usage:
 or, one step at a time:
   sfft-alerts search PROGRAM SINCE CATALOG    adds the images that the archive got
                                               since a date to a catalog
-  sfft-alerts plan CATALOG SINCE JOBS         writes a job for each image filed since a
-                                              date (MJD) that has earlier ones
+  sfft-alerts plan CATALOG SINCE JOBS [--apart HOURS]
+                                              writes a job for each image filed since a
+                                              date (MJD) that has earlier ones, or any
+                                              taken this long before or after it
   sfft-alerts measure JOB PACK [--images DIR] [--model FILE]
                                               subtracts, and measures what changed
   sfft-alerts batch FOLDER JOBS [--images DIR] [--together N] [--keep GB] [--model FILE]
@@ -50,6 +52,8 @@ and to look at the results:
   sfft-alerts show PACK                       prints what was measured as JSON
   sfft-alerts flux PACK [RA DEC]              the flux and its error in nJy at a place, or
                                               at those on the lines of the input
+  sfft-alerts maps PACK FITS                  writes the flux that a source would have at
+                                              each pixel, and its error, as images
   sfft-alerts moving STORE                    detections that move slowly, such as objects
                                               beyond Neptune, as CSV
   sfft-alerts model                           the name of the model that gives the scores
@@ -89,13 +93,18 @@ fn run(arguments: &[&str]) -> Result<(), Error> {
             let new = append(Path::new(catalog), &found)?;
             say(format!("{new} new images"));
         }
-        ["plan", catalog, since, jobs] => {
+        ["plan", catalog, since, jobs, options @ ..] => {
+            let options = Options::read(options, &["--apart"], &[])?;
+            let mut rules = Rules::default();
+            if let Some(hours) = options.get("--apart") {
+                (rules.gap, rules.later) = (number(hours)? / 24.0, true);
+            }
             let known = read(Path::new(catalog))?;
             let since = number(since)?;
             std::fs::create_dir_all(jobs)?;
             let new: Vec<&Known> = known.iter().filter(|image| image.filed >= since).collect();
             let write = |image: &&Known| {
-                let Some(job) = plan(image, &known, &Rules::default()) else {
+                let Some(job) = plan(image, &known, &rules) else {
                     return Ok(0);
                 };
                 let path = Path::new(jobs).join(format!("{}.json", image.name));
@@ -107,7 +116,7 @@ fn run(arguments: &[&str]) -> Result<(), Error> {
                 .map(write)
                 .try_reduce(|| 0, |a, b| Ok(a + b))?;
             say(format!(
-                "{written} of {} images have earlier ones",
+                "{written} of {} images have others to compare with",
                 new.len()
             ));
         }
@@ -238,6 +247,7 @@ fn run(arguments: &[&str]) -> Result<(), Error> {
             "{}",
             serde_json::to_string(&Packed::open(Path::new(pack))?.header()?)?
         ),
+        ["maps", pack, fits] => Packed::open(Path::new(pack))?.write_fits(Path::new(fits))?,
         ["flux", pack, position @ ..] => {
             let pack = Packed::open(Path::new(pack))?;
             let print = |position: &[&str]| {

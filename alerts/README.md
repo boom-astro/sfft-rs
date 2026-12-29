@@ -87,6 +87,18 @@ sfft-alerts alerts 1.sqlite alerts --each
 
 `--within` takes two right ascensions and two declinations. Each area needs a number of its own from 0 to 1999, so that no two objects or detections have the same.
 
+## Difference images
+
+A pack holds a map of its image for searches that add up many exposures: at each pixel, the flux that a source would have there, and its error. `maps` writes both as images with sky coordinates, in nanojanskys:
+
+```
+sfft-alerts plan catalog.jsonl 0 jobs --apart 1             # compare with images at least an hour before or after
+sfft-alerts batch survey jobs.txt                           # subtract and measure
+sfft-alerts maps survey/packs/NAME.pack NAME.fits           # write the maps
+```
+
+The fluxes are those of the PSF fitted at the middle of the pixel, so they need no other filter. `--apart` keeps slow objects: what moves 1″ per hour, as beyond Neptune, would take most of its own light away in exposures minutes apart. With later images as references too, the first visit of a place has a difference as well.
+
 `repack` writes packs of the old format in the new one, with the same values. `show` prints what a pack holds as JSON, `flux` gives the flux at any place in it, and `moving` lists what moves slowly.
 
 ## Training

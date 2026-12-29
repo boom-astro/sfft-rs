@@ -9,7 +9,7 @@ use common::Random;
 use ndarray::Array2;
 use phot::{Camera, Exposure, Image, Light, Noise, Wcs};
 use serde_json::json;
-use sfft::{Header, Interpolation};
+use sfft::{Fits, Header, Interpolation};
 
 const SIDE: usize = 640;
 const NOISE: f64 = 10.0;
@@ -161,6 +161,21 @@ fn a_new_source_becomes_an_alert() {
         pack.write(&path).unwrap();
         let forced = Packed::open(&path).unwrap().fluxes(&[sky]).unwrap()[0].unwrap();
         assert!((forced.flux / found.flux - 1.0).abs() < 0.2, "{forced:?}");
+        // So does the image of them, at the middle of the nearest pixel.
+        let packed = Packed::open(&path).unwrap();
+        let fits = folder.join(format!("{name}.fits"));
+        packed.write_fits(&fits).unwrap();
+        let mut fits = Fits::open(&fits).unwrap();
+        let near = found.at.map(f64::round);
+        let wcs = sfft::Wcs::from_header(&fits.headers()[0]).unwrap();
+        let middle = wcs.sky(near);
+        let there = packed.fluxes(&[middle]).unwrap()[0].unwrap();
+        for (part, value) in [(0, there.flux), (1, there.error)] {
+            let image = fits.image(part).unwrap();
+            assert_eq!(image.dim(), (SIDE, SIDE));
+            let shown = f64::from(image[near.map(|v| v as usize)]);
+            assert!((shown / value - 1.0).abs() < 1e-3, "{shown} {value}");
+        }
         paths.push(path);
     }
 
