@@ -2,20 +2,22 @@
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use alerts::{
-    Archive, Area, Error, Job, Known, Model, Pack, Packets, Rules, Store, Survey, append, choose,
-    date, measure, open, plan, read, send, send_each,
+    Archive, Area, Error, Job, Known, Model, Pack, Packets, Rules, Store, Survey, Topic, append,
+    choose, measure, open, plan, read, send, send_each,
 };
 use phot::parse_mjd;
 use rayon::prelude::*;
 
 const USAGE: &str = "usage:
-  sfft-alerts watch PROGRAM FOLDER [--since DATE] [--detectors 1,2,...]
-              [--near RA,DEC,RADIUS] [--together N] [--keep GB] [--once]
-                                              makes alerts for the images that the archive
-                                              gets, from a date on
+  sfft-alerts watch PROGRAM FOLDER [--since DATE] [--kafka FILE] [--topic NAME]
+              [--detectors 1,2,...] [--near RA,DEC,RADIUS] [--together N] [--keep GB]
+              [--once]                        makes alerts for the images of a program, or
+                                              of `all`, that the archive gets from a date
+                                              on, and sends them to a Kafka topic with the
+                                              settings of a client properties file
 or, one step at a time:
   sfft-alerts search PROGRAM SINCE CATALOG    adds the images that the archive got
                                               since a date to a catalog
@@ -28,9 +30,11 @@ or, one step at a time:
                                               packs of a folder do not have yet
   sfft-alerts score [--model FILE] PACK...    scores the candidates again
   sfft-alerts link STORE PACK...              links what changed to objects
-  sfft-alerts alerts STORE FOLDER [--each]    writes alerts for what is likely to be real:
-                                              a file for each image, or for each alert, in
-                                              a folder for each day, as BOOM reads them
+  sfft-alerts alerts STORE FOLDER [--each] [--kafka FILE] [--topic NAME]
+                                              writes, and sends, alerts for what is likely
+                                              to be real: a file for each image, or for
+                                              each alert, in a folder for each day, as BOOM
+                                              reads them
 to link a large part of the sky on many computers:
   sfft-alerts images STORE [--part N] PACK... adds images, but not what changed in them
   sfft-alerts link STORE --part N --within W,E,S,N
@@ -51,14 +55,9 @@ and to look at the results:
 
 /// Candidates with a smaller score are not linked.
 const LEAST: f64 = 0.02;
-/// Seconds between looks at the archive when it has nothing new.
-const PAUSE: u64 = 300;
-/// Images can enter the archive's list up to this many days late.
-const OVERLAP: f64 = 0.5;
-/// Before Roman's first image.
-const BEGINNING: &str = "2026-01-01T00:00:00";
 /// Images measured before those that take too much space are removed.
 const AT_ONCE: usize = 54;
+const TOPIC: &str = "roman_alerts";
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -77,9 +76,8 @@ fn run(arguments: &[&str]) -> Result<(), Error> {
     let say = |line: String| eprintln!("{:6.1} s  {line}", start.elapsed().as_secs_f64());
     match arguments {
         ["search", program, since, catalog] => {
-            let program = number(program)? as i32;
-            let found = Archive::new(".").search(program, since)?;
-            let new = append(Path::new(catalog), found)?;
+            let found = Archive::new(".").search(one_program(program)?, since)?;
+            let new = append(Path::new(catalog), &found)?;
             say(format!("{new} new images"));
         }
         ["plan", catalog, since, jobs] => {
@@ -105,12 +103,7 @@ fn run(arguments: &[&str]) -> Result<(), Error> {
             ));
         }
         ["watch", program, folder, options @ ..] => {
-            let options = Options::read(
-                options,
-                &["--since", "--detectors", "--near", "--together", "--keep"],
-                &["--once"],
-            )?;
-            watch(number(program)? as i32, folder, &options, &say)?;
+            watch(one_program(program)?, folder, options, &say)?;
         }
         ["score", packs @ ..] => {
             let (model, packs) = match packs {
@@ -156,16 +149,17 @@ fn run(arguments: &[&str]) -> Result<(), Error> {
             say(format!("{new} detections"));
         }
         ["alerts", store, folder, options @ ..] => {
-            let options = Options::read(options, &[], &["--each"])?;
+            let options = Options::read(options, &["--kafka", "--topic"], &["--each"])?;
+            let topic = topic(&options)?;
             let model = Model::roman()?;
             let packets = Packets::new(model.threshold, &model.name)?;
             std::fs::create_dir_all(folder)?;
             let mut store = Store::open(Path::new(store))?;
-            let send = match options.get("--each") {
-                Some(_) => send_each,
-                None => send,
+            let (folder, threshold) = (Path::new(folder), model.threshold);
+            let sent = match options.get("--each") {
+                Some(_) => send_each(&mut store, &packets, folder, threshold)?,
+                None => send(&mut store, &packets, folder, topic.as_ref(), threshold)?,
             };
-            let sent = send(&mut store, &packets, Path::new(folder), model.threshold)?;
             say(format!("{sent} alerts"));
         }
         ["measure", job, pack, options @ ..] => {
@@ -318,7 +312,8 @@ fn batch(
     }
     say(format!("{} images", waiting.len()));
     for some in waiting.chunks(AT_ONCE.max(2 * survey.together)) {
-        say(format!("{:?}", survey.measure(some, say)?));
+        let [good, bad] = survey.measure(some, say);
+        say(format!("{good} measured, {bad} failed"));
         if let Some(keep) = keep {
             survey.tidy((keep * 1e9) as u64)?;
         }
@@ -326,15 +321,53 @@ fn batch(
     Ok(())
 }
 
+fn one_program(text: &str) -> Result<Option<i32>, Error> {
+    Ok(match text {
+        "all" => None,
+        text => Some(number(text)? as i32),
+    })
+}
+
+fn topic(options: &Options) -> Result<Option<Topic>, Error> {
+    let name = options.get("--topic");
+    match options.get("--kafka") {
+        Some(file) => Ok(Some(Topic::open(name.unwrap_or(TOPIC), Path::new(file))?)),
+        None if name.is_some() => Err(Error::Input("--topic needs --kafka".into())),
+        None => Ok(None),
+    }
+}
+
 fn watch(
-    program: i32,
+    program: Option<i32>,
     folder: &str,
-    options: &Options,
+    options: &[&str],
     say: &(dyn Fn(String) + Sync),
 ) -> Result<(), Error> {
+    let with_value = [
+        "--since",
+        "--kafka",
+        "--topic",
+        "--detectors",
+        "--near",
+        "--together",
+        "--keep",
+    ];
+    let options = Options::read(options, &with_value, &["--once"])?;
     let mut survey = Survey::new(folder)?;
+    survey.program = program;
+    survey.topic = topic(&options)?;
+    if let Some(since) = options.get("--since") {
+        survey.since = parse_mjd(since).ok_or_else(|| {
+            Error::Input(format!(
+                "{since:?} is not a date such as 2026-12-28T03:00:00"
+            ))
+        })?;
+    }
     if let Some(together) = options.get("--together") {
         survey.together = number(together)? as usize;
+    }
+    if let Some(keep) = options.get("--keep") {
+        survey.keep = (number(keep)? * 1e9) as u64;
     }
     if let Some(detectors) = options.get("--detectors") {
         let detectors = detectors.split(',').map(|d| Ok(number(d)? as i32));
@@ -347,39 +380,5 @@ fn watch(
         };
         survey.near = Some(([ra, dec], radius));
     }
-    let keep = options.get("--keep").map_or(Ok(500.0), number)?;
-    let since = match options.get("--since") {
-        Some(date) => parse_mjd(date).ok_or_else(|| {
-            Error::Input(format!(
-                "{date:?} is not a date such as 2026-12-28T03:00:00"
-            ))
-        })?,
-        None => alerts::now(),
-    };
-    loop {
-        // References can be older than the images to look at.
-        let last = read(&survey.catalog())?
-            .iter()
-            .map(|image| image.filed)
-            .fold(0.0, f64::max);
-        let from = if last > 0.0 {
-            date(last - OVERLAP)
-        } else {
-            BEGINNING.into()
-        };
-        match survey.search(program, &from) {
-            Ok(new) => say(format!("{new} new images")),
-            Err(why) => say(format!("no answer from the archive: {why}")),
-        }
-        let jobs = survey.waiting(program, since)?;
-        for some in jobs.chunks(AT_ONCE) {
-            let round = survey.round(some, say)?;
-            say(format!("{round:?}"));
-            survey.tidy((keep * 1e9) as u64)?;
-        }
-        if options.get("--once").is_some() {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_secs(PAUSE));
-    }
+    survey.run(options.get("--once").is_some(), say)
 }

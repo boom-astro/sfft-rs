@@ -14,7 +14,7 @@ use crate::{Error, Known};
 
 const ARCHIVE: &str = "https://mast.stsci.edu/search/roman/api/v0.1";
 /// Images asked for at a time.
-const PAGE: usize = 2000;
+const PAGE: usize = 5000;
 const TRIES: u32 = 5;
 
 /// The public Roman images at MAST.
@@ -58,24 +58,26 @@ impl Archive {
         }
     }
 
-    /// The calibrated images of a program that the archive got after a date (UTC),
-    /// such as `2026-12-28T03:00:00`.
-    pub fn search(&self, program: i32, since: &str) -> Result<Vec<Known>, Error> {
+    /// The calibrated images, of a program or of all, that the archive got after a date
+    /// (UTC), such as `2026-12-28T03:00:00`.
+    pub fn search(&self, program: Option<i32>, since: &str) -> Result<Vec<Known>, Error> {
+        let mut conditions = vec![
+            json!({"product_type": "l2"}),
+            json!({"exposure_type": "WFI_IMAGE"}),
+            json!({"filedate": format!(">{since}")}),
+        ];
+        conditions.extend(program.map(|program| json!({"program": program.to_string()})));
         let mut found = Vec::new();
         loop {
             let question = json!({
-                "conditions": [
-                    {"program": program.to_string()},
-                    {"product_type": "l2"},
-                    {"exposure_type": "WFI_IMAGE"},
-                    {"filedate": format!(">{since}")},
-                ],
+                "conditions": conditions,
                 "select_cols": [
                     "fileSetName", "detector", "optical_element", "exposure_start_time",
                     "filedate", "exposure_time", "s_region", "access",
                 ],
                 "limit": PAGE,
                 "offset": found.len(),
+                "skip_count": true,
             });
             let answer: Answer = retry(|| {
                 let mut answer = self.agent.post(format!("{ARCHIVE}/search"));
@@ -106,10 +108,9 @@ impl Archive {
         let _own = own.lock().unwrap_or_else(PoisonError::into_inner);
         if path.exists() {
             // The images used longest ago are the first to go.
-            File::options()
-                .append(true)
-                .open(&path)?
-                .set_modified(SystemTime::now())?;
+            if let Ok(file) = File::options().append(true).open(&path) {
+                file.set_modified(SystemTime::now())?;
+            }
         } else {
             std::fs::create_dir_all(&self.images)?;
             retry(|| self.copy(name, &path))?;

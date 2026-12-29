@@ -62,6 +62,7 @@ CREATE TABLE IF NOT EXISTS sources (
     UNIQUE (image, candidate)
 );
 CREATE INDEX IF NOT EXISTS sources_object ON sources (object);
+CREATE INDEX IF NOT EXISTS sources_unsent ON sources (total) WHERE sent IS NULL;
 CREATE TABLE IF NOT EXISTS forced (
     object INTEGER NOT NULL REFERENCES objects, image INTEGER NOT NULL REFERENCES images,
     flux REAL NOT NULL, error REAL NOT NULL, PRIMARY KEY (object, image)

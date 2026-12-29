@@ -6,6 +6,8 @@ pub enum Error {
     Archive(String),
     #[error("an alert: {0}")]
     Alert(Box<apache_avro::Error>),
+    #[error("Kafka: {0}")]
+    Kafka(#[from] rdkafka::error::KafkaError),
     #[error("the store: {0}")]
     Store(#[from] rusqlite::Error),
     #[error("a file: {0}")]
