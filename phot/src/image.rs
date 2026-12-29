@@ -12,6 +12,8 @@ pub struct Image {
     pub data: Array2<f32>,
     /// The pixels that have a value which may be wrong, if the file tells.
     pub suspect: Option<Array2<bool>>,
+    /// Whether the file tells which pixels cosmic rays hit.
+    pub rays_marked: bool,
     pub noise: Noise,
     pub wcs: Wcs,
     pub camera: Camera,

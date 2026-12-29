@@ -26,6 +26,8 @@ pub struct Exposure {
     pub error: Array2<f32>,
     /// The pixels whose value may be wrong, if the file tells.
     pub suspect: Option<Array2<bool>>,
+    /// Whether the file tells which pixels cosmic rays hit.
+    pub rays_marked: bool,
     /// The noise of a pixel of blank sky.
     pub noise: f64,
     /// The pixels that a kernel can be fitted to.
@@ -151,6 +153,7 @@ impl Exposure {
             origin,
             image: cut,
             error: cut_error,
+            rays_marked: image.rays_marked,
             suspect: image.suspect.map(|suspect| suspect.slice(part).to_owned()),
             fit,
             psf,

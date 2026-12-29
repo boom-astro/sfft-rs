@@ -16,7 +16,8 @@ use crate::{Camera, Error, Image, Noise, Wcs};
 
 /// Flags that leave a pixel usable: persistence, a detected jump, a warm pixel,
 /// low quantum efficiency and an unreliable slope.
-const HARMLESS: u32 = 1 << 5 | 1 << 2 | 1 << 12 | 1 << 13 | 1 << 24;
+const HARMLESS: u32 = 1 << 5 | JUMP | 1 << 12 | 1 << 13 | 1 << 24;
+const JUMP: u32 = 1 << 2;
 /// Janskys per steradian to nanojanskys per steradian, from megajanskys.
 const NJY_PER_MJY: f64 = 1e15;
 
@@ -53,6 +54,8 @@ pub fn open(path: &Path) -> Result<Image, Error> {
         }
     });
     let suspect = flags.mapv(|flags| flags & HARMLESS != 0);
+    // Short series of reads come without a search for jumps.
+    let rays_marked = flags.iter().any(|flags| flags & JUMP != 0);
     drop(flags);
     let error: Array2<f32> = file.image(roman.at("err")?)?;
     if error.dim() != data.dim() {
@@ -71,6 +74,7 @@ pub fn open(path: &Path) -> Result<Image, Error> {
         wcs: Wcs::Roman(Gwcs::from_node(meta.at("wcs")?, data.dim())?),
         data,
         suspect: Some(suspect),
+        rays_marked,
         noise: Noise::Error(error),
         camera: CAMERA,
         light: light::of(band)?,
