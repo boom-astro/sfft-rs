@@ -33,6 +33,8 @@ pub struct Decorrelation {
     shape: (usize, usize),
     blocks: Blocks,
     filter: Vec<f64>,
+    /// How much of the variance is left where the filter stops raising the noise.
+    kept: f64,
     kernels: Vec<Array2<f64>>,
     sigmas: Vec<f64>,
 }
@@ -57,6 +59,13 @@ impl Decorrelation {
     pub(crate) fn margin(parts: &[NoisePart]) -> Result<Option<usize>, Error> {
         let reach = filter_reach(parts, &kernels(parts)?)?;
         Ok((reach <= MAX_REACH).then_some(reach + FILL_DEPTH))
+    }
+
+    /// Raises a variance that does not count what the filter leaves out.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn complete_variance(&self, variance: &mut Array2<f32>) {
+        let more = (1.0 / self.kept) as f32;
+        variance.par_mapv_inplace(|v| v * more);
     }
 
     /// The least that [`padding`](Self::padding) gives.
@@ -92,6 +101,7 @@ impl Decorrelation {
         Ok(Decorrelation {
             shape,
             filter: filter(&blocks.fft, &sigmas, &kernels)?,
+            kept: kept(&sigmas, &kernels)?,
             blocks,
             kernels,
             sigmas,
@@ -157,6 +167,10 @@ impl Decorrelation {
 
     /// The variance of the decorrelated image, from the variance of each part
     /// before its convolution, in the order the parts were given.
+    ///
+    /// It gives the right errors for fluxes. With broad stars, the pixels scatter
+    /// less: the finest details then stay without their noise, which would take
+    /// raising rounding errors.
     pub fn variance<P: Pixel>(&self, parts: &[ArrayView2<P>]) -> Result<Array2<P>, Error> {
         self.variance_of(parts.iter().map(|v| (*v).into()).collect())
     }
@@ -177,7 +191,8 @@ impl Decorrelation {
             check_shape("a variance image", variance.dim(), self.shape)?;
         }
         let shape = self.shape;
-        let (squared, reach) = self.squares()?;
+        let (mut squared, reach) = self.squares()?;
+        squared.iter_mut().for_each(|k| *k /= self.kept);
         // Squares reach less far, so that smaller blocks do.
         let own;
         let blocks = if self.blocks.is_periodic() || 4 * reach > shape.0.min(shape.1) {
@@ -288,6 +303,32 @@ fn filter_reach(parts: &[NoisePart], kernels: &[Array2<f64>]) -> Result<usize, E
 /// The transform of the filter that decorrelates white noise of each of `sigmas`
 /// after its kernel.
 fn filter(fft: &Fft2, sigmas: &[f64], kernels: &[Array2<f64>]) -> Result<Vec<f64>, Error> {
+    let (mut power, floor) = power(fft, sigmas, kernels)?;
+    let zero = (power[0] + floor).sqrt();
+    power
+        .par_iter_mut()
+        .for_each(|p| *p = zero / (*p + floor).sqrt());
+    Ok(power)
+}
+
+/// The variance after the filter, relative to white noise as strong as that on
+/// large scales. The grid depends on the kernels alone, so that every way to
+/// subtract the same images gives the same variance.
+fn kept(sigmas: &[f64], kernels: &[Array2<f64>]) -> Result<f64, Error> {
+    let fft = Fft2::new([(2 * widest(kernels)).next_power_of_two().max(PROBE); 2]);
+    let (power, floor) = power(&fft, sigmas, kernels)?;
+    let left = |p: &f64| p / (p + floor);
+    let columns = power.chunks_exact(fft.n0).enumerate().map(|(c, column)| {
+        // A column stands for the one of the opposite frequency too.
+        let times = if c == 0 || 2 * c == fft.n1 { 1.0 } else { 2.0 };
+        times * column.iter().map(left).sum::<f64>()
+    });
+    Ok(columns.sum::<f64>() / (fft.n0 * fft.n1) as f64 / left(&power[0]))
+}
+
+/// The power of white noise of each of `sigmas` after its kernel, and the least
+/// power that the filter still raises.
+fn power(fft: &Fft2, sigmas: &[f64], kernels: &[Array2<f64>]) -> Result<(Vec<f64>, f64), Error> {
     let mut power = vec![0.0; fft.n0 * (fft.n1 / 2 + 1)];
     let mut total = 0.0;
     for (sigma, kernel) in sigmas.iter().zip(kernels) {
@@ -299,12 +340,7 @@ fn filter(fft: &Fft2, sigmas: &[f64], kernels: &[Array2<f64>]) -> Result<Vec<f64
             .for_each(|(p, k)| *p += sigma.powi(2) * k.norm_sqr());
         total += sigma;
     }
-    let floor = (FLOOR * total).powi(2);
-    let zero = (power[0] + floor).sqrt();
-    power
-        .par_iter_mut()
-        .for_each(|p| *p = zero / (*p + floor).sqrt());
-    Ok(power)
+    Ok((power, (FLOOR * total).powi(2)))
 }
 
 /// The image whose transform is the product of a spectrum and a filter.
