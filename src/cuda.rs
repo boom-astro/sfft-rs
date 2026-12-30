@@ -311,13 +311,15 @@ impl Gpu {
                 science.as_mut_ptr(),
             )
         })?;
+        let decorrelation = Decorrelation::periodic(PSF_GRID, &noise)?;
+        decorrelation.complete_variance(&mut variance);
         Ok(PairDifference {
             image,
             variance,
             science,
             fitted: fitted as usize,
             changed: (usable - fitted) as usize,
-            decorrelation: Decorrelation::periodic(PSF_GRID, &noise)?,
+            decorrelation,
             solution,
             reference_psf,
         })

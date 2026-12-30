@@ -211,14 +211,15 @@ fn broad_stars_and_missing_pixels_leave_the_noise_as_predicted_up_to_the_border(
 
     let border = 2 * 12 + model.half_width;
     assert!(d.image[[border - 1, 200]].is_nan() && d.image[[border, 200]].is_finite());
+    let inside = d.psf(science.psf.view()).unwrap();
+    let (flux, error) = psf_flux(d.image.view(), d.variance.view(), inside.view()).unwrap();
     let bright = near((&science.sources | &reference.sources).view(), 4);
     let gone = near(d.image.mapv(|v| v.is_nan()).view(), 12);
     let spread = |wanted: &dyn Fn(usize, usize) -> bool| {
-        let mut values: Vec<f64> = d
-            .image
+        let mut values: Vec<f64> = flux
             .indexed_iter()
             .filter(|((y, x), v)| v.is_finite() && !bright[[*y, *x]] && wanted(*y, *x))
-            .map(|(p, v)| (v / d.variance[p].sqrt()).abs())
+            .map(|(p, v)| (v / error[p]).abs())
             .collect();
         assert!(values.len() > 1000, "{} pixels", values.len());
         values.sort_by(f64::total_cmp);
