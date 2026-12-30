@@ -8,6 +8,7 @@
 //!
 //! [`difference`] does this for two images on the same pixels. [`subtract_pair`]
 //! also aligns them, matches their PSFs and decorrelates the noise.
+//! [`subtract_zogy`] uses the PSFs of the two images instead of a fitted kernel.
 //!
 //! ```
 //! use ndarray::Array2;
@@ -52,6 +53,7 @@ mod subtract;
 mod system;
 mod wcs;
 mod wide;
+mod zogy;
 
 pub use align::{Interpolation, Mapping};
 pub use basis::Basis;
@@ -69,3 +71,4 @@ pub use sources::{Selection, find_sources, grow};
 pub use stack::{Detection, Layer, Stack};
 pub use subtract::{Difference, difference, near};
 pub use wcs::Wcs;
+pub use zogy::{Calibration, Zogy, ZogyDifference, subtract_zogy};

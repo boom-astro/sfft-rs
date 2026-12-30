@@ -3,12 +3,12 @@
 use std::sync::Mutex;
 
 use ndarray::Array2;
-use numpy::{IntoPyArray, PyArray2, PyArrayMethods, PyReadonlyArray2, ToPyArray};
+use numpy::{IntoPyArray, PyArray2, PyArrayMethods, PyReadonlyArray2, PyReadonlyArray4, ToPyArray};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use sfft::{
-    Basis, Changes, Detection, Error, Header, Interpolation, Layer, Mapping, Model, PairDifference,
-    Scaling, Selection, Wcs,
+    Basis, Calibration, Changes, Detection, Error, Header, Interpolation, Layer, Mapping, Model,
+    PairDifference, Scaling, Selection, Wcs, Zogy,
 };
 
 pyo3::import_exception!(sfft_rs.errors, FitError);
@@ -110,10 +110,7 @@ impl Difference {
     /// of the science image. It is below 0.1 in good subtractions of images from
     /// the ground, and about 0.2 or more when they are three pixels apart.
     fn residual(&self, py: Python<'_>, sources: PyReadonlyArray2<bool>) -> PyResult<Option<f64>> {
-        let [image, variance, science] =
-            [&self.image, &self.variance, &self.science].map(|a| a.bind(py).readonly());
-        let views = (image.as_array(), variance.as_array(), science.as_array());
-        sfft::residual(views.0, views.1, views.2, sources.as_array()).map_err(to_python)
+        residual(py, [&self.image, &self.variance, &self.science], &sources)
     }
 
     /// ``residual`` in each part of the image, cut into rows and columns of so many
@@ -127,11 +124,8 @@ impl Difference {
         sources: PyReadonlyArray2<bool>,
         parts: usize,
     ) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        let [image, variance, science] =
-            [&self.image, &self.variance, &self.science].map(|a| a.bind(py).readonly());
-        let views = (image.as_array(), variance.as_array(), science.as_array());
-        let shares = sfft::residuals(views.0, views.1, views.2, sources.as_array(), parts);
-        Ok(shares.map_err(to_python)?.into_pyarray(py))
+        let images = [&self.image, &self.variance, &self.science];
+        residuals(py, images, &sources, parts)
     }
 
     /// How much of the variance of a flux in the difference comes from the noise
@@ -157,6 +151,29 @@ impl Difference {
     }
 }
 
+/// The light left in a difference, given with its variance and the science image.
+fn residual(
+    py: Python<'_>,
+    images: [&Py<PyArray2<f32>>; 3],
+    sources: &PyReadonlyArray2<bool>,
+) -> PyResult<Option<f64>> {
+    let [image, variance, science] = images.map(|a| a.bind(py).readonly());
+    let views = (image.as_array(), variance.as_array(), science.as_array());
+    sfft::residual(views.0, views.1, views.2, sources.as_array()).map_err(to_python)
+}
+
+fn residuals<'py>(
+    py: Python<'py>,
+    images: [&Py<PyArray2<f32>>; 3],
+    sources: &PyReadonlyArray2<bool>,
+    parts: usize,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let [image, variance, science] = images.map(|a| a.bind(py).readonly());
+    let views = (image.as_array(), variance.as_array(), science.as_array());
+    let shares = sfft::residuals(views.0, views.1, views.2, sources.as_array(), parts);
+    Ok(shares.map_err(to_python)?.into_pyarray(py))
+}
+
 /// The sky coordinates of both images, or `None` if they have the same pixels.
 fn both_wcs(science: &Exposure, reference: &Exposure) -> PyResult<Option<(Wcs, Wcs)>> {
     match (science.wcs()?, reference.wcs()?) {
@@ -165,6 +182,184 @@ fn both_wcs(science: &Exposure, reference: &Exposure) -> PyResult<Option<(Wcs, W
         _ => Err(PyValueError::new_err(
             "give the headers of both images, or of neither if they have the same pixels",
         )),
+    }
+}
+
+/// What is left of a science image after the subtraction of a reference with ZOGY.
+#[pyclass(frozen)]
+struct ZogyDifference {
+    /// The difference, on the pixels and the flux scale of the science image,
+    /// with noise that is independent from pixel to pixel. NaN has no value.
+    #[pyo3(get)]
+    image: Py<PyArray2<f32>>,
+    #[pyo3(get)]
+    variance: Py<PyArray2<f32>>,
+    /// The science image filtered as it is in the difference.
+    #[pyo3(get)]
+    science: Py<PyArray2<f32>>,
+    /// The flux of a point source at each pixel.
+    #[pyo3(get)]
+    flux: Py<PyArray2<f32>>,
+    /// Its error, with the noise of the sources.
+    #[pyo3(get)]
+    error: Py<PyArray2<f32>>,
+    /// The flux in units of its error with that of the stars' positions: the image
+    /// in which to look for transients.
+    #[pyo3(get)]
+    corrected_score: Py<PyArray2<f32>>,
+    /// How much of the light of a source at each pixel would be on pixels with a
+    /// value in both images. Its flux is low by up to the rest.
+    #[pyo3(get)]
+    covered: Py<PyArray2<f32>>,
+    /// The number of pixels that the fit of the calibration used.
+    #[pyo3(get)]
+    fitted: usize,
+    /// The number that it left out as they differ too much.
+    #[pyo3(get)]
+    changed: usize,
+    rest: sfft::ZogyDifference<f32>,
+}
+
+#[pymethods]
+impl ZogyDifference {
+    /// Science counts per reference count.
+    #[getter]
+    fn scale(&self) -> f64 {
+        self.rest.calibration.scale
+    }
+
+    /// The sky of the science image above that of the scaled reference.
+    #[getter]
+    fn background(&self) -> f64 {
+        self.rest.calibration.background
+    }
+
+    /// ``(y, x)`` in the aligned reference of a source, from where the science image
+    /// has it.
+    #[getter]
+    fn shift(&self) -> (f64, f64) {
+        self.rest.calibration.shift.into()
+    }
+
+    /// The PSF in the difference of a source with this PSF in the science image, at
+    /// a position ``(y, x)`` or in the middle.
+    #[pyo3(signature = (psf, position=None))]
+    fn psf<'py>(
+        &self,
+        py: Python<'py>,
+        psf: PyReadonlyArray2<'py, f64>,
+        position: Option<[f64; 2]>,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let position = position.unwrap_or(self.middle());
+        let psf = self.rest.psf(psf.as_array(), position).map_err(to_python)?;
+        Ok(psf.into_pyarray(py))
+    }
+
+    /// How much of the variance of a flux in the difference comes from the noise
+    /// of the reference, for a source with this PSF in the science image.
+    #[pyo3(signature = (psf, position=None))]
+    fn reference_share(
+        &self,
+        psf: PyReadonlyArray2<f64>,
+        position: Option<[f64; 2]>,
+    ) -> PyResult<f64> {
+        let position = position.unwrap_or(self.middle());
+        let psf = self.rest.psf(psf.as_array(), position).map_err(to_python)?;
+        let share = self.rest.reference_share(psf.view(), position);
+        share.map_err(to_python)
+    }
+
+    /// The flux and its error at a position between the pixels; `None` where the
+    /// nearest pixel has no flux.
+    fn flux_at(&self, y: f64, x: f64) -> Option<(f64, f64)> {
+        self.rest.flux_at([y, x])
+    }
+
+    /// The score without the noise of the sources and of the stars' positions: the
+    /// paper's S.
+    fn score<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f32>> {
+        self.rest.score().into_pyarray(py)
+    }
+
+    /// As for ``Difference``.
+    fn residual(&self, py: Python<'_>, sources: PyReadonlyArray2<bool>) -> PyResult<Option<f64>> {
+        residual(py, [&self.image, &self.variance, &self.science], &sources)
+    }
+
+    /// As for ``Difference``.
+    #[pyo3(signature = (sources, parts=4))]
+    fn residuals<'py>(
+        &self,
+        py: Python<'py>,
+        sources: PyReadonlyArray2<bool>,
+        parts: usize,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let images = [&self.image, &self.variance, &self.science];
+        residuals(py, images, &sources, parts)
+    }
+}
+
+impl ZogyDifference {
+    fn middle(&self) -> [f64; 2] {
+        let (ny, nx) = self.rest.flux.dim();
+        [ny, nx].map(|n| (n as f64 - 1.0) / 2.0)
+    }
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn subtract_zogy(
+    py: Python<'_>,
+    science: Exposure<'_>,
+    reference: Exposure<'_>,
+    calibration: Option<(f64, f64, [f64; 2])>,
+    position_error: f64,
+    part: usize,
+    psfs: [Option<PyReadonlyArray4<'_, f64>>; 2],
+    lanczos: bool,
+) -> PyResult<ZogyDifference> {
+    let mapping = both_wcs(&science, &reference)?;
+    let settings = Zogy {
+        calibration: calibration.map(|(scale, background, shift)| Calibration {
+            scale,
+            background,
+            shift,
+        }),
+        position_error,
+        part,
+        psfs: psfs.each_ref().map(|v| v.as_ref().map(|v| v.as_array())),
+    };
+    let (a, b) = (science.view(), reference.view());
+    let shape = a.image.dim();
+    let result = py.detach(|| {
+        let map = mapping.map(|(from, to)| Mapping::between(&from, &to, shape));
+        sfft::subtract_zogy(&settings, &a, &b, map.as_ref(), interpolation(lanczos))
+    });
+    let mut rest = result.map_err(to_python)?;
+    let mut take =
+        |image: fn(&mut sfft::ZogyDifference<f32>) -> &mut Array2<f32>| -> Py<PyArray2<f32>> {
+            std::mem::take(image(&mut rest)).into_pyarray(py).unbind()
+        };
+    Ok(ZogyDifference {
+        image: take(|d| &mut d.image),
+        variance: take(|d| &mut d.variance),
+        science: take(|d| &mut d.science),
+        corrected_score: take(|d| &mut d.corrected_score),
+        covered: take(|d| &mut d.covered),
+        // `flux_at` needs these too.
+        flux: rest.flux.to_pyarray(py).unbind(),
+        error: rest.error.to_pyarray(py).unbind(),
+        fitted: rest.fitted,
+        changed: rest.changed,
+        rest,
+    })
+}
+
+fn interpolation(lanczos: bool) -> Interpolation {
+    if lanczos {
+        Interpolation::Lanczos3
+    } else {
+        Interpolation::Bilinear
     }
 }
 
@@ -190,11 +385,7 @@ fn subtract(
         background: background_degree.map(polynomial),
         regularization: None,
     };
-    let interpolation = if lanczos {
-        Interpolation::Lanczos3
-    } else {
-        Interpolation::Bilinear
-    };
+    let interpolation = interpolation(lanczos);
     let mapping = both_wcs(&science, &reference)?;
     let changes = changes.map(|(sigma, share)| Changes { sigma, share });
     let (a, b) = (science.view(), reference.view());
@@ -391,9 +582,11 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Gpu>()?;
     m.add_class::<Difference>()?;
     m.add_class::<Stack>()?;
+    m.add_class::<ZogyDifference>()?;
     m.add_function(wrap_pyfunction!(device_count, m)?)?;
     m.add_function(wrap_pyfunction!(check_transients, m)?)?;
     m.add_function(wrap_pyfunction!(find_cosmic_rays, m)?)?;
     m.add_function(wrap_pyfunction!(find_sources, m)?)?;
-    m.add_function(wrap_pyfunction!(subtract, m)?)
+    m.add_function(wrap_pyfunction!(subtract, m)?)?;
+    m.add_function(wrap_pyfunction!(subtract_zogy, m)?)
 }

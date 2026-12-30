@@ -1,8 +1,11 @@
-use std::f64::consts::FRAC_PI_3;
+use std::f64::consts::{FRAC_PI_3, TAU};
+use std::ops::Range;
 
 use ndarray::parallel::prelude::*;
 use ndarray::{Array2, ArrayView2, ArrayViewMut1, Axis, CowArray, Ix2};
+use rustfft::num_complex::Complex64;
 
+use crate::fourier::{Fft2, even_fast_size};
 use crate::subtract::fill;
 use crate::wide::with_avx2;
 use crate::{Pixel, Wcs};
@@ -13,6 +16,8 @@ const STEP: usize = 16;
 const NEGLIGIBLE: f64 = 1e-6;
 /// Positions whose weights are found together.
 const BLOCK: usize = 64;
+/// The pixels that tell where between the other image's pixels this one's fall.
+const PLACES: usize = 256;
 const HALF_SQRT_3: f64 = 0.866_025_403_784_438_6;
 
 /// How a value between pixels is found.
@@ -243,6 +248,80 @@ impl Mapping {
             let there = [center[0] + a * dy + b * dx, center[1] + c * dy + d * dx];
             area * interpolate(&psf, there, interpolation, Outside::Zero)
         })
+    }
+
+    /// The PSF, of unit sum, that the sources of the other image have after
+    /// [`resample`](Self::resample) on some rows and columns of this one: turned and
+    /// stretched as the pixels are in their middle, and smoothed as much as the
+    /// interpolation does there on average.
+    pub(crate) fn psf_after_resampling(
+        &self,
+        psf: ArrayView2<f64>,
+        [rows, columns]: [Range<usize>; 2],
+        interpolation: Interpolation,
+    ) -> Array2<f64> {
+        let middle = [&rows, &columns].map(|r| (r.start + r.end) as f64 / 2.0 - 0.5);
+        let [[a, b], [c, d]] = self.jacobian(middle);
+        // Places without a pattern, which could repeat the same part of a pixel.
+        let place = |pixels: &Range<usize>, k: usize, step: f64| {
+            (pixels.start as f64 + (k as f64 * step).fract() * pixels.len() as f64).floor()
+        };
+        let places = (0..PLACES).map(|k| {
+            let at = [
+                place(&rows, k, 0.618_033_988_749_895),
+                place(&columns, k, 0.414_213_562_373_095),
+            ];
+            self.at(at).map(|v| v - v.floor())
+        });
+        let places: Vec<[f64; 2]> = places.filter(|p| p.iter().all(|v| v.is_finite())).collect();
+
+        // Room for the corners of a stamp that is turned.
+        let side = even_fast_size(2 * psf.nrows().max(psf.ncols()));
+        let fft = Fft2::new([side; 2]);
+        let frequency = |k: usize| {
+            let f = k as f64 / side as f64;
+            if 2 * k < side { f } else { f - 1.0 }
+        };
+        let wave = |turns: f64| Complex64::from_polar(1.0, TAU * turns);
+        let smoothing = |axis: usize| -> Vec<Complex64> {
+            let factor = |k: usize| {
+                let sum: Complex64 = places
+                    .iter()
+                    .flat_map(|past| {
+                        let past = past[axis];
+                        let (weights, n, before) = interpolation.weights(past);
+                        (0..n).map(move |i| {
+                            weights[i] * wave(frequency(k) * (i as f64 - before as f64 - past))
+                        })
+                    })
+                    .sum();
+                sum / places.len() as f64
+            };
+            (0..side).map(factor).collect()
+        };
+        let smoothing = [smoothing(0), smoothing(1)];
+        let mut spectrum = fft.kernel(psf);
+        for (c, column) in spectrum.chunks_exact_mut(side).enumerate() {
+            // A column stands for the one of the opposite frequency too.
+            let times = if c == 0 || 2 * c == side { 1.0 } else { 2.0 };
+            for (value, along_y) in column.iter_mut().zip(&smoothing[0]) {
+                *value *= times * along_y * smoothing[1][c];
+            }
+        }
+        let center = [psf.nrows() / 2, psf.ncols() / 2].map(|n| n as f64);
+        let out = Array2::from_shape_fn(psf.dim(), |(y, x)| {
+            let (dy, dx) = (y as f64 - center[0], x as f64 - center[1]);
+            let there = [a * dy + b * dx, c * dy + d * dx];
+            let along_y: Vec<Complex64> =
+                (0..side).map(|k| wave(frequency(k) * there[0])).collect();
+            let columns = spectrum.chunks_exact(side).enumerate().map(|(c, column)| {
+                let sum: Complex64 = column.iter().zip(&along_y).map(|(v, w)| v * w).sum();
+                (sum * wave(frequency(c) * there[1])).re
+            });
+            columns.sum::<f64>()
+        });
+        let sum = out.sum();
+        out / sum
     }
 }
 
@@ -549,6 +628,41 @@ mod tests {
         });
         let out = map.resample_psf(psf.view(), [50.0, 50.0], Interpolation::Bilinear);
         assert!((out.sum() - 1.0).abs() < 1e-3, "{}", out.sum());
+    }
+
+    #[test]
+    fn a_resampled_star_has_the_psf_that_is_predicted() {
+        let star = |shape: (usize, usize), at: [f64; 2]| {
+            Array2::from_shape_fn(shape, |(y, x)| {
+                let r2 = (y as f64 - at[0]).powi(2) + (x as f64 - at[1]).powi(2);
+                (-r2 / 2.0 / 1.21).exp() / std::f64::consts::TAU / 1.21
+            })
+        };
+        let psf = star((25, 25), [12.0; 2]);
+        let there = |[y, x]: [f64; 2]| [0.9 * y - 0.45 * x + 60.0, 0.44 * y + 0.92 * x - 5.0];
+        let turned = Mapping::new((100, 100), |p| Some(there(p)));
+        let whole = || [0..100, 0..100];
+        for interpolation in [Interpolation::Bilinear, Interpolation::Lanczos3] {
+            let predicted = turned.psf_after_resampling(psf.view(), whole(), interpolation);
+            // The mean of stars on the centres of pixels all over the image.
+            let mut mean = Array2::<f64>::zeros((25, 25));
+            for (y, x) in (0..10).flat_map(|y| (0..10).map(move |x| (20 + 6 * y, 20 + 6 * x))) {
+                let image = star((140, 150), there([y as f64, x as f64]));
+                let image = turned.resample(image.view(), interpolation);
+                mean += &image.slice(ndarray::s![y - 12..y + 13, x - 12..x + 13]);
+            }
+            mean /= mean.sum();
+            let apart = |psf: &Array2<f64>| {
+                (psf - &mean).iter().map(|v| v.abs()).fold(0.0, f64::max) / mean[[12, 12]]
+            };
+            let without = turned.resample_psf(psf.view(), [49.5; 2], interpolation);
+            let (with, without) = (apart(&predicted), apart(&(&without / without.sum())));
+            println!("{interpolation:?}: {with:.1e} off, {without:.1e} without the smoothing");
+            assert!(with < 0.004 && without > 4.0 * with);
+        }
+        let same = Mapping::new((100, 100), |p| Some(p.map(|v| v + 3.0)));
+        let kept = same.psf_after_resampling(psf.view(), whole(), Interpolation::Lanczos3);
+        assert!((kept - &psf / psf.sum()).iter().all(|v| v.abs() < 1e-9));
     }
 
     #[test]

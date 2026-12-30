@@ -221,6 +221,56 @@ def test_a_stack_goes_deeper_than_its_layers(pair):
         sfft_rs.Stack([])
 
 
+def test_zogy_measures_a_transient(pair):
+    science, reference = pair
+    d = sfft_rs.subtract_zogy(science, reference)
+    y, x, true = TRANSIENT
+    flux, error = d.flux_at(y, x)
+    assert abs(flux - true) < 4 * error and d.corrected_score[y, x] > 10
+    assert abs(flux - d.flux[y, x]) < 1e-3 * error and abs(error - d.error[y, x]) < 1e-3
+    assert d.image.shape == SHAPE and d.image.dtype == np.float32
+    assert np.isnan(d.image[42, 100]) and d.flux_at(42.0, 130.0) is None
+    assert d.covered[42, 130] < 0.5 and d.covered[y, x] == 1
+    assert abs(d.scale - 0.8) < 0.01 and np.hypot(*d.shift) < 0.05
+    assert d.fitted > 1000 and d.residual(science.sources) < 0.05
+    assert abs(d.psf(science.psf).sum() - 1) < 0.01
+    assert abs(np.nanstd(d.corrected_score[np.abs(d.corrected_score) < 5]) - 1) < 0.03
+    found = sfft_rs.find_transients(d, science.psf)
+    star = found[np.hypot(found["y"] - y, found["x"] - x) < 1.5][0]
+    assert star["like_a_star"] and abs(star["flux"] - flux) < error
+
+
+def test_a_stack_takes_differences_of_zogy(pair):
+    _, reference = pair
+    y, x, true = TRANSIENT
+    layers = []
+    for seed in range(4):
+        science = exposure(1.4, 1.2, 0.8, 0.0, True, 20 + seed)
+        d = sfft_rs.subtract_zogy(science, reference)
+        layers.append(sfft_rs.Layer(d, science.psf, science.header))
+    stack = sfft_rs.Stack(layers)
+    flux, error = stack.flux[y, x], stack.error[y, x]
+    assert abs(flux - true) < 4 * error
+    # The noise of the reference, which the layers share, does not average out.
+    assert 0.5 < error / d.error[y, x] < 0.9
+
+
+def test_zogy_takes_psfs_that_vary_and_a_known_calibration(pair):
+    science, reference = pair
+    known = sfft_rs.Calibration(0.8)
+    d = sfft_rs.subtract_zogy(science, reference, calibration=known)
+    assert (d.scale, d.background, d.shift, d.fitted) == (0.8, 0, (0, 0), 0)
+    stamps = np.broadcast_to(science.psf, (2, 3, 25, 25))
+    same = sfft_rs.subtract_zogy(
+        science, reference, calibration=known, psfs=(stamps, None), part=100
+    )
+    assert np.nanmax(np.abs(same.flux - d.flux) / d.error) < 0.05
+    with pytest.raises(ValueError, match="interpolation"):
+        sfft_rs.subtract_zogy(science, reference, interpolation="nearest")
+    with pytest.raises(sfft_rs.SfftError):
+        sfft_rs.subtract_zogy(science, reference, calibration=sfft_rs.Calibration(-1.0))
+
+
 def test_errors_tell_what_went_wrong(pair):
     science, reference = pair
     dark = sfft_rs.Exposure(**{**vars(science), "sources": np.zeros(SHAPE, bool)})
