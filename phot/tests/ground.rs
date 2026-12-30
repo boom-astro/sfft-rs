@@ -83,6 +83,7 @@ fn image(sources: &[([f64; 2], f64)], fwhm: f64, shift: [f64; 2], seed: u64) -> 
             radius: 12.0,
             share: within(12.0, fwhm),
         },
+        model: None,
     }
 }
 

@@ -1,6 +1,7 @@
 use ndarray::{Array2, ArrayView2, Axis, Zip};
 use rayon::prelude::*;
 
+use crate::Psf;
 use crate::psf::{SHARP, reach, scale};
 use crate::sky::median;
 
@@ -27,6 +28,10 @@ const CLEAN: f64 = 4.0;
 /// The share of a star's light in its brightest pixel, roughly, if it is as sharp
 /// as `SHARP`.
 const PEAK_SHARE: f64 = 0.3;
+/// So many sources tell where an image with few stars is.
+const LANDMARKS: usize = 200;
+/// The core share of a cosmic ray's hit is this much larger than that of a star.
+const SHARPER: f64 = 0.1;
 /// The share of the brightest stars left out, as their cores may be saturated.
 const BRIGHTEST: f64 = 0.03;
 
@@ -48,9 +53,16 @@ pub struct Star {
 
 /// The bright, isolated stars among the sources of an image, brightest first. The
 /// image has its sky subtracted and is NaN where it has no value. Positions are
-/// good to a tenth of a pixel, and fluxes to a factor of two.
-pub fn find(image: ArrayView2<f32>, noise: f64, sources: &[Source], width: f64) -> Vec<Star> {
-    find_enough(image, noise, sources, width, ENOUGH)
+/// good to a tenth of a pixel, and fluxes to a factor of two. What stars look like is known
+/// from their `typical_share`, or from most of them.
+pub fn find(
+    image: ArrayView2<f32>,
+    noise: f64,
+    sources: &[Source],
+    width: f64,
+    typical: Option<f64>,
+) -> Vec<Star> {
+    find_enough(image, noise, sources, width, ENOUGH, typical)
 }
 
 /// More of the stars of a crowded image, with neighbours nearer to them.
@@ -60,7 +72,7 @@ pub fn find_plenty(
     sources: &[Source],
     width: f64,
 ) -> Vec<Star> {
-    find_enough(image, noise, sources, width, PLENTY)
+    find_enough(image, noise, sources, width, PLENTY, None)
 }
 
 fn find_enough(
@@ -69,6 +81,7 @@ fn find_enough(
     sources: &[Source],
     width: f64,
     enough: usize,
+    typical: Option<f64>,
 ) -> Vec<Star> {
     let crowded = are_crowded(sources, image.len(), width);
     let scale = scale(width);
@@ -77,7 +90,7 @@ fn find_enough(
     let mut most = Vec::new();
     for &distance in std::iter::once(&ALONE).chain(nearer) {
         let alone = alone.iter().map(|room| *room >= distance * scale);
-        let stars = among(image, noise, sources, alone, width, enough);
+        let stars = among(image, noise, sources, alone, width, enough, typical);
         if stars.len() > most.len() {
             most = stars;
         }
@@ -103,6 +116,7 @@ fn among(
     alone: impl Iterator<Item = bool>,
     width: f64,
     enough: usize,
+    typical: Option<f64>,
 ) -> Vec<Star> {
     let scale = scale(width);
     let (reach, clean) = (reach(scale), (CLEAN * scale).round() as usize);
@@ -134,7 +148,8 @@ fn among(
     let first = candidates.partition_point(bright).max(enough);
     let skipped = (BRIGHTEST * first.min(candidates.len()) as f64) as usize;
     candidates.drain(..skipped);
-    let Some(typical) = commonest(candidates.iter().take(first).map(|c| c.1)) else {
+    let shares = candidates.iter().take(first).map(|c| c.1);
+    let Some(typical) = typical.or_else(|| commonest(shares)) else {
         return Vec::new();
     };
     candidates.retain(|(_, share)| (share - typical).abs() < 0.05);
@@ -217,6 +232,26 @@ pub fn sources(image: ArrayView2<f32>, noise: f64, width: f64) -> Vec<Source> {
         .collect()
 }
 
+/// The brightest sources of an image, stars or not, without most hits of cosmic rays, whose
+/// light is closer together than that of a star.
+pub fn landmarks(image: ArrayView2<f32>, sources: &[Source], psf: &Psf) -> Vec<[f64; 2]> {
+    let reach = psf.reach();
+    let most = typical_share(psf) + SHARPER;
+    let (ny, nx) = image.dim();
+    let is_wide = |source: &&Source| {
+        let [y, x] = source.at.map(|v| v.round() as usize);
+        let inside = |p: usize, n: usize| p >= reach && p + reach < n;
+        inside(y, ny) && inside(x, nx) && {
+            let part = ndarray::s![y - reach..=y + reach, x - reach..=x + reach];
+            core_share(image.slice(part), source.at, psf.scale()) < most
+        }
+    };
+    let mut brightest: Vec<&Source> = sources.iter().collect();
+    brightest.sort_by(|a, b| b.height.total_cmp(&a.height));
+    let wide = brightest.into_iter().filter(is_wide);
+    wide.take(LANDMARKS).map(|source| source.at).collect()
+}
+
 /// The image convolved with a taper along both axes, missing pixels as zero.
 fn smoothed(image: ArrayView2<f32>, taper: &[f32]) -> Array2<f32> {
     let (ny, nx) = image.dim();
@@ -279,6 +314,13 @@ fn core_share(stamp: ArrayView2<f32>, at: [f64; 2], scale: f64) -> f64 {
     let light = |within: f64| -> f64 { values(&|r| r <= within).iter().map(|v| v - level).sum() };
     let total = light(6.0);
     if total > 0.0 { light(1.5) / total } else { 0.0 }
+}
+
+/// The core share of a star with this PSF, wherever its centre falls in a pixel.
+pub fn typical_share(psf: &Psf) -> f64 {
+    let places = (0..16).map(|i| [i / 4, i % 4].map(|k| f64::from(k) / 4.0 - 0.375));
+    let share = |at| core_share(psf.stamp(at).mapv(|v| v as f32).view(), at, psf.scale());
+    places.map(share).sum::<f64>() / 16.0
 }
 
 /// The core share of the stars: galaxies fall below it and hot pixels above. Deep images

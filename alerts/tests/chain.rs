@@ -92,6 +92,7 @@ fn exposure(sources: &[Source], shift: [f64; 2], mjd: f64, seed: u64) -> Exposur
         nominal_area: None,
         linear: 1e6,
         light: Light::All,
+        model: None,
     };
     Exposure::whole(image).unwrap()
 }

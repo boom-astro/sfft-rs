@@ -4,7 +4,7 @@
 //! pixel without errors that look like new sources. Images with different places of the
 //! pixels on the sky together tell what is in between.
 
-use ndarray::{Array2, Zip, s};
+use ndarray::{Array2, ArrayView2, Zip, s};
 use rayon::prelude::*;
 use skydiff::Mapping;
 
@@ -51,10 +51,12 @@ pub struct Scene {
 }
 
 impl Scene {
-    /// Leaves out pixels of the images that disagree with the others.
-    pub fn new(shape: (usize, usize), images: &mut [Earlier], likeness: &Likeness) -> Scene {
+    /// Leaves out pixels of the images that disagree with the others. Where there are only
+    /// two, the `new` image tells which one is right.
+    pub fn new(new: ArrayView2<f32>, images: &mut [Earlier], likeness: &Likeness) -> Scene {
+        let shape = new.dim();
         let dark = dark(images);
-        clean(shape, images, dark);
+        clean(new, images, dark);
         let tiles = (shape.0.div_ceil(TILE), shape.1.div_ceil(TILE));
         let images = &*images;
         let solved: Vec<Tile> = (0..tiles.0 * tiles.1)
@@ -117,7 +119,8 @@ fn dark(images: &[Earlier]) -> f32 {
 }
 
 /// Blanks the pixels that differ from the median of the images.
-fn clean(shape: (usize, usize), images: &mut [Earlier], dark: f32) {
+fn clean(new: ArrayView2<f32>, images: &mut [Earlier], dark: f32) {
+    let shape = new.dim();
     if images.len() < 2 {
         return;
     }
@@ -135,6 +138,9 @@ fn clean(shape: (usize, usize), images: &mut [Earlier], dark: f32) {
             for (x, out) in row.iter_mut().enumerate() {
                 values.clear();
                 values.extend(moved.iter().map(|m| m[[y, x]]).filter(|v| v.is_finite()));
+                if values.len() == 2 {
+                    values.extend(Some(new[[y, x]]).filter(|v| v.is_finite()));
+                }
                 if !values.is_empty() {
                     // Of two, the fainter, as defects are bright.
                     let k = (values.len() - 1) / 2;
@@ -707,8 +713,8 @@ mod tests {
                 star([y as f64 - 8.0 - offset[0], x as f64 - 8.0 - offset[1]])
             })
         });
-        let scene = Scene::new(shape, &mut images, &likeness);
-        (scene, sky(shape, [0.0; 2], &stars) - level)
+        let new = sky(shape, [0.0; 2], &stars) - level;
+        (Scene::new(new.view(), &mut images, &likeness), new)
     }
 
     fn worst(shifts: &[[f64; 2]]) -> f32 {

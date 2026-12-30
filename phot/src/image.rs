@@ -4,7 +4,7 @@ use std::path::Path;
 use ndarray::Array2;
 use skydiff::{Fits, Interpolation};
 
-use crate::{Error, Wcs, atlas, decam, roman, ztf};
+use crate::{Error, Psf, Wcs, atlas, decam, jwst, roman, ztf};
 
 /// A calibrated image.
 pub struct Image {
@@ -30,6 +30,9 @@ pub struct Image {
     pub linear: f32,
     /// The light that `njy` turns into the flux of a star.
     pub light: Light,
+    /// What a star looks like, from a model of the telescope. Without one, it takes a
+    /// dozen stars on the image to tell.
+    pub model: Option<Psf>,
 }
 
 /// The noise of an image.
@@ -89,7 +92,9 @@ impl Image {
             return roman::open(path);
         }
         let fits = Fits::open(path)?;
-        if ztf::holds(&fits) {
+        if jwst::holds(&fits) {
+            jwst::open(fits)
+        } else if ztf::holds(&fits) {
             ztf::open(path, fits)
         } else if decam::holds(&fits) {
             decam::open(path, fits, position)

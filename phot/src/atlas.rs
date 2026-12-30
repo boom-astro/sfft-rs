@@ -48,5 +48,6 @@ pub fn open(mut fits: Fits) -> Result<Image, Error> {
         nominal_area: None,
         linear: (LINEAR * header.number("SATURATE")?) as f32,
         light: Light::All,
+        model: None,
     })
 }

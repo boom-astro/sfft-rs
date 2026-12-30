@@ -85,6 +85,7 @@ pub fn open(path: &Path) -> Result<Image, Error> {
         njy: number("photometry.conversion_megajanskys")? * nominal_area * NJY_PER_MJY,
         nominal_area: Some(nominal_area),
         linear: LINEAR,
+        model: None,
     })
 }
 

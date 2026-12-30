@@ -73,6 +73,7 @@ pub fn open(path: &Path, mut fits: Fits, position: [f64; 2]) -> Result<Image, Er
         nominal_area: None,
         linear: (LINEAR * header.number("SATURATE")?) as f32,
         light: Light::All,
+        model: None,
     })
 }
 
