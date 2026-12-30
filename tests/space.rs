@@ -3,7 +3,7 @@
 
 use ndarray::{Array1, Array2, ArrayView2, s};
 use ndarray_npy::NpzReader;
-use sfft::{
+use skydiff::{
     Decorrelation, Header, Interpolation, Mapping, NoisePart, Wcs, compose, convolve, psf_flux,
 };
 

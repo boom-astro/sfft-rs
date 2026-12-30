@@ -560,7 +560,7 @@ dependencies = [
  "saphyr-parser",
  "serde",
  "serde_json",
- "sfft-rs",
+ "skydiff",
  "thiserror 2.0.24",
 ]
 
@@ -1834,39 +1834,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sfft-alerts"
-version = "0.1.0"
-dependencies = [
- "apache-avro",
- "flate2",
- "forced-phot",
- "ndarray",
- "rayon",
- "rdkafka",
- "rusqlite",
- "serde",
- "serde_json",
- "sfft-rs",
- "thiserror 2.0.24",
- "ureq",
-]
-
-[[package]]
-name = "sfft-rs"
-version = "0.1.0"
-dependencies = [
- "faer",
- "flate2",
- "libloading",
- "ndarray",
- "ndarray-npy",
- "rayon",
- "realfft",
- "rustfft",
- "thiserror 2.0.24",
-]
-
-[[package]]
 name = "sharded-slab"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1895,6 +1862,39 @@ checksum = "fe0bb60b4d32f2b470fe03345e9595395ea33f6ae1e41d2b2d83a8d7efe03fab"
 dependencies = [
  "adler32furious",
  "crc32fast",
+]
+
+[[package]]
+name = "skydiff"
+version = "0.1.0"
+dependencies = [
+ "faer",
+ "flate2",
+ "libloading",
+ "ndarray",
+ "ndarray-npy",
+ "rayon",
+ "realfft",
+ "rustfft",
+ "thiserror 2.0.24",
+]
+
+[[package]]
+name = "skydiff-alerts"
+version = "0.1.0"
+dependencies = [
+ "apache-avro",
+ "flate2",
+ "forced-phot",
+ "ndarray",
+ "rayon",
+ "rdkafka",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "skydiff",
+ "thiserror 2.0.24",
+ "ureq",
 ]
 
 [[package]]

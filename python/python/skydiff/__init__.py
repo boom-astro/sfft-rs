@@ -1,13 +1,13 @@
-"""Image subtraction with SFFT, on CPUs or NVIDIA GPUs.
+"""Image subtraction with SFFT or ZOGY, on CPUs or NVIDIA GPUs.
 
-    import sfft_rs
+    import skydiff
 
-    sources = sfft_rs.find_sources(image, sky_sigma, psf, saturation=60000)
-    science = sfft_rs.Exposure(image, variance, psf, sky_sigma, sources, header)
-    difference = sfft_rs.subtract(science, reference)
+    sources = skydiff.find_sources(image, sky_sigma, psf, saturation=60000)
+    science = skydiff.Exposure(image, variance, psf, sky_sigma, sources, header)
+    difference = skydiff.subtract(science, reference)
     difference.image, difference.variance
 
-A GPU is used if there is one. ``sfft_rs.set_device("cpu")`` or ``"gpu"``
+A GPU is used if there is one. ``skydiff.set_device("cpu")`` or ``"gpu"``
 changes that for every call, and ``subtract(..., device="gpu:1")`` for one.
 """
 
@@ -30,7 +30,7 @@ from ._native import find_cosmic_rays as _find_cosmic_rays
 from ._native import find_sources as _find_sources
 from ._native import subtract as _subtract
 from ._native import subtract_zogy as _subtract_zogy
-from .errors import FitError, GpuError, InputError, SfftError
+from .errors import FitError, GpuError, InputError, SkydiffError
 
 __all__ = [
     "Calibration",
@@ -40,7 +40,7 @@ __all__ = [
     "GpuError",
     "InputError",
     "Layer",
-    "SfftError",
+    "SkydiffError",
     "Stack",
     "ZogyDifference",
     "check_transients",

@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use ndarray::Array2;
 use ndarray_npy::{read_npy, write_npy};
-use sfft::{Basis, Model, Scaling};
+use skydiff::{Basis, Model, Scaling};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -33,7 +33,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (image, solution) = match mask.first() {
         Some(mask) => {
             let mask: Array2<f64> = read_npy(mask)?;
-            let d = sfft::difference(
+            let d = skydiff::difference(
                 &model,
                 reference.view(),
                 science.view(),

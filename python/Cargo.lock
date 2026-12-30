@@ -1202,30 +1202,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1bc711410fbe7399f390ca1c3b60ad0f53f80e95c5eb935e52268a0e2cd49acc"
 
 [[package]]
-name = "sfft-rs"
-version = "0.1.0"
-dependencies = [
- "faer",
- "flate2",
- "libloading",
- "ndarray",
- "rayon",
- "realfft",
- "rustfft",
- "thiserror 2.0.24",
-]
-
-[[package]]
-name = "sfft-rs-python"
-version = "0.1.0"
-dependencies = [
- "ndarray",
- "numpy",
- "pyo3",
- "sfft-rs",
-]
-
-[[package]]
 name = "sharded-slab"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1254,6 +1230,30 @@ checksum = "fe0bb60b4d32f2b470fe03345e9595395ea33f6ae1e41d2b2d83a8d7efe03fab"
 dependencies = [
  "adler32furious",
  "crc32fast",
+]
+
+[[package]]
+name = "skydiff"
+version = "0.1.0"
+dependencies = [
+ "faer",
+ "flate2",
+ "libloading",
+ "ndarray",
+ "rayon",
+ "realfft",
+ "rustfft",
+ "thiserror 2.0.24",
+]
+
+[[package]]
+name = "skydiff-python"
+version = "0.1.0"
+dependencies = [
+ "ndarray",
+ "numpy",
+ "pyo3",
+ "skydiff",
 ]
 
 [[package]]

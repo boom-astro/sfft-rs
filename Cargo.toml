@@ -4,19 +4,16 @@ members = ["alerts", "phot"]
 exclude = ["python"]
 
 [package]
-name = "sfft-rs"
+name = "skydiff"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
-description = "Rust port of the Saccadic Fast Fourier Transform (SFFT) algorithm for astronomical image subtraction in Fourier space"
+description = "Astronomical image subtraction with SFFT and ZOGY, and the transients in the differences"
 license = "MIT"
 readme = "README.md"
-repository = "https://github.com/boom-astro/sfft-rs"
+repository = "https://github.com/boom-astro/skydiff"
 keywords = ["astronomy", "image-subtraction", "fft"]
 categories = ["science", "mathematics"]
-
-[lib]
-name = "sfft"
 
 [features]
 # Subtraction on NVIDIA GPUs, with the library that `cuda/Makefile` builds.

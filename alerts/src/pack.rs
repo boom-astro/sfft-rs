@@ -11,7 +11,7 @@ use ndarray::{Array2, Axis, s};
 use phot::Exposure;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use sfft::Stack;
+use skydiff::Stack;
 
 use crate::subtract::{Quality, Subtracted};
 use crate::{Candidate, Error, Plate, Shape};

@@ -1,14 +1,14 @@
-# sfft_rs
+# skydiff
 
-The Python interface of [sfft-rs](https://github.com/boom-astro/sfft-rs): image subtraction with SFFT, on CPUs or NVIDIA GPUs.
+The Python interface of [skydiff](https://github.com/boom-astro/skydiff): image subtraction with SFFT or ZOGY, on CPUs or NVIDIA GPUs.
 
 ```python
-import sfft_rs
+import skydiff
 
-sources = sfft_rs.find_sources(image, sky_sigma, psf, saturation=50000)
-science = sfft_rs.Exposure(image, variance, psf, sky_sigma, sources, header)
-reference = sfft_rs.Exposure(...)
-difference = sfft_rs.subtract(science, reference, half_width=1, kernel_degree=2)
+sources = skydiff.find_sources(image, sky_sigma, psf, saturation=50000)
+science = skydiff.Exposure(image, variance, psf, sky_sigma, sources, header)
+reference = skydiff.Exposure(...)
+difference = skydiff.subtract(science, reference, half_width=1, kernel_degree=2)
 
 difference.image  # NaN where there is no value
 difference.variance
@@ -19,20 +19,20 @@ difference.psf(psf)  # the PSF of a transient in the difference
 
 `subtract` repeats the fit without the sources that changed, so that a supernova on a galaxy keeps its light; `difference.changed` counts the pixels left out. `change_sigma` and `change_share` set what counts as a change, and `change_sigma=None` turns this off. For images with stars about two pixels wide, such as ZTF's, use `half_width=2`.
 
-A GPU is used if there is one. `sfft_rs.set_device("cpu")` or `"gpu"` changes that for every call, and `subtract(..., device="gpu:1")` for one. `subtract` lets other Python threads run, so that a few threads can keep a GPU busy while they read images.
+A GPU is used if there is one. `skydiff.set_device("cpu")` or `"gpu"` changes that for every call, and `subtract(..., device="gpu:1")` for one. `subtract` lets other Python threads run, so that a few threads can keep a GPU busy while they read images.
 
 ## ZOGY
 
 `subtract_zogy` is the method of Zackay, Ofek & Gal-Yam (2016). It fits no kernel, and needs accurate PSFs: when they are 5% too wide, bright sources keep about 5% of their light.
 
 ```python
-d = sfft_rs.subtract_zogy(science, reference)
-d.scale, d.background, d.shift  # fitted, unless given as a sfft_rs.Calibration
+d = skydiff.subtract_zogy(science, reference)
+d.scale, d.background, d.shift  # fitted, unless given as a skydiff.Calibration
 d.corrected_score  # the image in which to look for transients, in units of its noise
 d.flux_at(y, x)  # the flux and its error, in science counts
 d.covered  # the part of a source's light that would be on pixels with a value
 
-sfft_rs.find_transients(d, psf)  # also works with this difference
+skydiff.find_transients(d, psf)  # also works with this difference
 ```
 
 `psfs` takes PSFs that vary over the images, as a grid of stamps for each.
@@ -42,12 +42,12 @@ sfft_rs.find_transients(d, psf)  # also works with this difference
 With a few dozen sources or fewer, as in small fields away from the Milky Way, one that changed can pull the fit even though it is repeated. A transient on a galaxy a few times brighter than itself then loses light. When the position is known, leave it out, and compare with a fit that has it:
 
 ```python
-known = sfft_rs.find_sources(image, sky_sigma, psf, exclude=[(y, x)])
-difference = sfft_rs.subtract(
-    sfft_rs.Exposure(image, variance, psf, sky_sigma, known, header), reference
+known = skydiff.find_sources(image, sky_sigma, psf, exclude=[(y, x)])
+difference = skydiff.subtract(
+    skydiff.Exposure(image, variance, psf, sky_sigma, known, header), reference
 )
-other = sfft_rs.subtract(
-    sfft_rs.Exposure(image, variance, psf, sky_sigma, sources, header), reference
+other = skydiff.subtract(
+    skydiff.Exposure(image, variance, psf, sky_sigma, sources, header), reference
 )
 ```
 
@@ -58,15 +58,15 @@ The variance takes the noise as independent from pixel to pixel. In images that 
 ## Transients, stacks and checks
 
 ```python
-found = sfft_rs.find_transients(difference, psf, threshold=5)
+found = skydiff.find_transients(difference, psf, threshold=5)
 found[found["like_a_star"]]  # y, x, flux, error and misfit of each
 
 # What the images of the pair show there: cosmic rays, and holes that leave light.
-doubts = sfft_rs.check_transients(found, science, reference)
+doubts = skydiff.check_transients(found, science, reference)
 found[found["like_a_star"] & ~doubts["hole"] & ~doubts["cosmic_ray"]]
 
-layers = [sfft_rs.Layer(d, psf, header) for d, psf, header in nights]
-stack = sfft_rs.Stack(layers)
+layers = [skydiff.Layer(d, psf, header) for d, psf, header in nights]
+stack = skydiff.Stack(layers)
 stack.flux, stack.error, stack.used
 stack.find_transients()
 
@@ -78,17 +78,17 @@ A subtraction can fail in one part of the image alone, which shows in the highes
 
 All differences of a stack need the same reference. `Layer` also takes a `scale`, for images with different zero points.
 
-The errors of the package are `InputError`, `FitError` and `GpuError`, which are all `SfftError`s. `sfft_rs.batch` uses them to work through many images with a log: a run that was stopped goes on where it was, does not repeat images that cannot work, and tries the others again.
+The errors of the package are `InputError`, `FitError` and `GpuError`, which are all `SkydiffError`s. `skydiff.batch` uses them to work through many images with a log: a run that was stopped goes on where it was, does not repeat images that cannot work, and tries the others again.
 
 ```python
 import numpy as np
-from sfft_rs import batch
+from skydiff import batch
 
 
 def work(name):
     ...  # read the images, subtract, save
     if np.nanmax(difference.residuals(sources)) > 0.2:
-        raise sfft_rs.SfftError("the images do not match")
+        raise skydiff.SkydiffError("the images do not match")
     return {"found": len(found)}
 
 
@@ -97,14 +97,14 @@ batch.run(work, names, "log.jsonl", workers=4)
 
 ## Installing
 
-The container `ghcr.io/boom-astro/sfft-rs-gpu` has everything: `docker run --gpus all`, or `apptainer exec --nv`.
+The container `ghcr.io/boom-astro/skydiff-gpu` has everything: `docker run --gpus all`, or `apptainer exec --nv`.
 
-`pip install ./python` in a checkout of sfft-rs needs Rust. On a cluster without it, conda has what a wheel takes, and the wheel then works with any Python from 3.10 on:
+`pip install ./python` in a checkout of skydiff needs Rust. On a cluster without it, conda has what a wheel takes, and the wheel then works with any Python from 3.10 on:
 
 ```bash
 conda create -p ./rust -c conda-forge python=3.11 rust maturin c-compiler
 conda activate ./rust
-cd sfft-rs/python && maturin build --release --out ../wheels
+cd skydiff/python && maturin build --release --out ../wheels
 ```
 
-For GPUs, first run `make -C cuda` with the CUDA toolkit and copy `cuda/libsfft_cuda.so` to `python/python/sfft_rs/`, or give its path in `SFFT_CUDA_LIBRARY`.
+For GPUs, first run `make -C cuda` with the CUDA toolkit and copy `cuda/libsfft_cuda.so` to `python/python/skydiff/`, or give its path in `SFFT_CUDA_LIBRARY`.

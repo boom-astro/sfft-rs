@@ -2,7 +2,7 @@ use ndarray::{Array2, ArrayView2};
 use phot::Exposure;
 use rayon::prelude::*;
 use serde::{Deserialize, Deserializer, Serialize};
-use sfft::{Detection, Stack, find_cosmic_rays};
+use skydiff::{Detection, Stack, find_cosmic_rays};
 
 use crate::beside::Beside;
 use crate::look::Look;
@@ -124,7 +124,7 @@ pub fn find(
     threshold: f64,
 ) -> Result<Vec<Candidate>, Error> {
     let (places, rest) = changed(subtracted, shape, threshold);
-    let layer = |image| sfft::Layer {
+    let layer = |image| skydiff::Layer {
         image,
         variance: subtracted.variance.view(),
         psf: shape.centered(),

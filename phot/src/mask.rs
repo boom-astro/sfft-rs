@@ -1,5 +1,5 @@
 use ndarray::{Array2, ArrayView2, Zip};
-use sfft::grow;
+use skydiff::grow;
 
 /// A source is this many times brighter than the sky noise, in this many
 /// neighbouring pixels.

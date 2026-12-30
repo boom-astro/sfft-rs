@@ -1,4 +1,4 @@
-//! The compiled part of the Python package `sfft_rs`.
+//! The compiled part of the Python package `skydiff`.
 
 use std::sync::Mutex;
 
@@ -6,14 +6,14 @@ use ndarray::Array2;
 use numpy::{IntoPyArray, PyArray2, PyArrayMethods, PyReadonlyArray2, PyReadonlyArray4, ToPyArray};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use sfft::{
+use skydiff::{
     Basis, Calibration, Changes, Detection, Error, Header, Interpolation, Layer, Mapping, Model,
     PairDifference, Scaling, Selection, Wcs, Zogy,
 };
 
-pyo3::import_exception!(sfft_rs.errors, FitError);
-pyo3::import_exception!(sfft_rs.errors, GpuError);
-pyo3::import_exception!(sfft_rs.errors, InputError);
+pyo3::import_exception!(skydiff.errors, FitError);
+pyo3::import_exception!(skydiff.errors, GpuError);
+pyo3::import_exception!(skydiff.errors, InputError);
 
 fn to_python(error: Error) -> PyErr {
     let message = error.to_string();
@@ -24,7 +24,7 @@ fn to_python(error: Error) -> PyErr {
     }
 }
 
-/// The attributes of `sfft_rs.Exposure`, with arrays of these types.
+/// The attributes of `skydiff.Exposure`, with arrays of these types.
 #[derive(FromPyObject)]
 struct Exposure<'py> {
     image: PyReadonlyArray2<'py, f32>,
@@ -36,8 +36,8 @@ struct Exposure<'py> {
 }
 
 impl Exposure<'_> {
-    fn view(&self) -> sfft::Exposure<'_, f32> {
-        sfft::Exposure {
+    fn view(&self) -> skydiff::Exposure<'_, f32> {
+        skydiff::Exposure {
             image: self.image.as_array(),
             variance: self.variance.as_array(),
             psf: self.psf.as_array(),
@@ -56,20 +56,20 @@ impl Exposure<'_> {
 }
 
 #[pyclass(frozen)]
-struct Gpu(Mutex<sfft::cuda::Gpu>);
+struct Gpu(Mutex<skydiff::cuda::Gpu>);
 
 #[pymethods]
 impl Gpu {
     #[new]
     fn new(device: usize) -> PyResult<Self> {
-        let gpu = sfft::cuda::Gpu::new(device).map_err(to_python)?;
+        let gpu = skydiff::cuda::Gpu::new(device).map_err(to_python)?;
         Ok(Gpu(Mutex::new(gpu)))
     }
 }
 
 #[pyfunction]
 fn device_count() -> usize {
-    sfft::cuda::device_count()
+    skydiff::cuda::device_count()
 }
 
 /// What is left of a science image after the subtraction of a reference.
@@ -159,7 +159,7 @@ fn residual(
 ) -> PyResult<Option<f64>> {
     let [image, variance, science] = images.map(|a| a.bind(py).readonly());
     let views = (image.as_array(), variance.as_array(), science.as_array());
-    sfft::residual(views.0, views.1, views.2, sources.as_array()).map_err(to_python)
+    skydiff::residual(views.0, views.1, views.2, sources.as_array()).map_err(to_python)
 }
 
 fn residuals<'py>(
@@ -170,7 +170,7 @@ fn residuals<'py>(
 ) -> PyResult<Bound<'py, PyArray2<f64>>> {
     let [image, variance, science] = images.map(|a| a.bind(py).readonly());
     let views = (image.as_array(), variance.as_array(), science.as_array());
-    let shares = sfft::residuals(views.0, views.1, views.2, sources.as_array(), parts);
+    let shares = skydiff::residuals(views.0, views.1, views.2, sources.as_array(), parts);
     Ok(shares.map_err(to_python)?.into_pyarray(py))
 }
 
@@ -217,7 +217,7 @@ struct ZogyDifference {
     /// The number that it left out as they differ too much.
     #[pyo3(get)]
     changed: usize,
-    rest: sfft::ZogyDifference<f32>,
+    rest: skydiff::ZogyDifference<f32>,
 }
 
 #[pymethods]
@@ -333,11 +333,11 @@ fn subtract_zogy(
     let shape = a.image.dim();
     let result = py.detach(|| {
         let map = mapping.map(|(from, to)| Mapping::between(&from, &to, shape));
-        sfft::subtract_zogy(&settings, &a, &b, map.as_ref(), interpolation(lanczos))
+        skydiff::subtract_zogy(&settings, &a, &b, map.as_ref(), interpolation(lanczos))
     });
     let mut rest = result.map_err(to_python)?;
     let mut take =
-        |image: fn(&mut sfft::ZogyDifference<f32>) -> &mut Array2<f32>| -> Py<PyArray2<f32>> {
+        |image: fn(&mut skydiff::ZogyDifference<f32>) -> &mut Array2<f32>| -> Py<PyArray2<f32>> {
             std::mem::take(image(&mut rest)).into_pyarray(py).unbind()
         };
     Ok(ZogyDifference {
@@ -399,7 +399,7 @@ fn subtract(
                 let mut gpu = gpu.0.lock().unwrap_or_else(|broken| broken.into_inner());
                 gpu.subtract_pair(&model, &a, &b, map, interpolation, changes)
             }
-            None => sfft::subtract_pair(&model, &a, &b, map, interpolation, changes),
+            None => skydiff::subtract_pair(&model, &a, &b, map, interpolation, changes),
         }
     });
     let mut rest = result.map_err(to_python)?;
@@ -432,11 +432,11 @@ fn find_sources<'py>(
         saturation,
         exclude: &exclude,
     };
-    let sources = py.detach(|| sfft::find_sources(image, sky_sigma, psf, &selection));
+    let sources = py.detach(|| skydiff::find_sources(image, sky_sigma, psf, &selection));
     Ok(sources.map_err(to_python)?.into_pyarray(py))
 }
 
-/// The attributes of a layer of `sfft_rs.Stack`, with arrays of these types.
+/// The attributes of a layer of `skydiff.Stack`, with arrays of these types.
 #[derive(FromPyObject)]
 struct StackLayer<'py> {
     image: PyReadonlyArray2<'py, f32>,
@@ -485,7 +485,7 @@ fn with_layers<T: Send>(
 }
 
 #[pyclass(frozen)]
-struct Stack(sfft::Stack);
+struct Stack(skydiff::Stack);
 
 type Found = (f64, f64, f64, f64, f64, bool);
 
@@ -499,7 +499,7 @@ impl Stack {
         shape: (usize, usize),
         clip: Option<f64>,
     ) -> PyResult<Self> {
-        let stack = |layers: &[Layer<f32>]| sfft::Stack::new(shape, layers, clip);
+        let stack = |layers: &[Layer<f32>]| skydiff::Stack::new(shape, layers, clip);
         with_layers(py, &layers, header, shape, stack).map(Stack)
     }
 
@@ -559,7 +559,7 @@ fn check_transients(
     let shape = a.image.dim();
     let doubts = py.detach(|| {
         let map = mapping.map(|(from, to)| Mapping::between(&from, &to, shape));
-        sfft::check_transients(&detections, &a, &b, map.as_ref())
+        skydiff::check_transients(&detections, &a, &b, map.as_ref())
     });
     let doubts = doubts.map_err(to_python)?;
     Ok(doubts.iter().map(|d| (d.hole, d.cosmic_ray)).collect())
@@ -573,7 +573,7 @@ fn find_cosmic_rays<'py>(
     psf: PyReadonlyArray2<'py, f64>,
 ) -> PyResult<Bound<'py, PyArray2<bool>>> {
     let views = (image.as_array(), variance.as_array(), psf.as_array());
-    let hits = py.detach(|| sfft::find_cosmic_rays(views.0, views.1, views.2));
+    let hits = py.detach(|| skydiff::find_cosmic_rays(views.0, views.1, views.2));
     Ok(hits.map_err(to_python)?.into_pyarray(py))
 }
 

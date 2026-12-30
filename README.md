@@ -1,8 +1,8 @@
-# sfft-rs
+# skydiff
 
-Image subtraction in Fourier space with the Saccadic Fast Fourier Transform (SFFT) algorithm of [Hu et al. (2022)](https://doi.org/10.3847/1538-4357/ac7394), in Rust. It is a port of [SFFT](https://github.com/thomasvrussell/sfft), the authors' Python package.
+Astronomical image subtraction in Rust, and what comes after it: transients, light curves and alerts.
 
-A reference image is convolved with a kernel that varies over the field, so that it matches a science image, and is subtracted from it. The kernel, the flux scale and the background difference are fitted together by linear least squares.
+Its main method is the Saccadic Fast Fourier Transform (SFFT) algorithm of [Hu et al. (2022)](https://doi.org/10.3847/1538-4357/ac7394), ported from [SFFT](https://github.com/thomasvrussell/sfft), the authors' Python package. A reference image is convolved with a kernel that varies over the field, so that it matches a science image, and is subtracted from it. The kernel, the flux scale and the background difference are fitted together by linear least squares.
 
 ## What works
 
@@ -30,12 +30,12 @@ SFFT takes the PSFs and the noise to be the same over the whole image; ZOGY can 
 
 ## Alerts from Roman's images
 
-[`alerts`](alerts) holds `sfft-alerts`, which watches Roman's public archive, subtracts earlier images from each new one, tells real changes from false ones with a model trained on Roman's images, and writes alerts.
+[`alerts`](alerts) holds `skydiff-alerts`, which watches Roman's public archive, subtracts earlier images from each new one, tells real changes from false ones with a model trained on Roman's images, and writes alerts.
 
 ## Use
 
 ```rust
-use sfft::{Basis, Model, Scaling, difference};
+use skydiff::{Basis, Model, Scaling, difference};
 
 let model = Model {
     half_width: 4,
@@ -53,7 +53,7 @@ println!("flux scale {}", d.solution.scale_at([512.0, 512.0]));
 `subtract_pair` runs the whole chain on two images with their own pixels and PSFs:
 
 ```rust
-use sfft::{Changes, Exposure, Interpolation, Mapping, Selection, find_sources, psf_flux, subtract_pair};
+use skydiff::{Changes, Exposure, Interpolation, Mapping, Selection, find_sources, psf_flux, subtract_pair};
 
 let sources = find_sources(image.view(), sky_sigma, psf.view(), &Selection::default())?;
 let science = Exposure { image: image.view(), variance: variance.view(), psf: psf.view(), sky_sigma, sources: sources.view() };
@@ -70,7 +70,7 @@ let (flux, error) = psf_flux(d.image.view(), d.variance.view(), psf.view())?;
 A `Stack` adds up differences, and finds the transients in one or several:
 
 ```rust
-use sfft::{Layer, Stack, check_transients, residual, residuals};
+use skydiff::{Layer, Stack, check_transients, residual, residuals};
 
 let layer = Layer { image: d.image.view(), variance: d.variance.view(), psf: psf.view(), scale: 1.0, from_stack: None, shared: d.reference_share(psf.view())? };
 let layers = [layer]; // the other nights
@@ -99,7 +99,7 @@ The two convolutions already match the PSFs, so a `half_width` of 1 or 2 is enou
 `subtract_zogy` does without a fitted kernel. It takes the PSFs of the two images as they are given, and makes the difference and the score that find the faintest transients. It suits images with few or no sources to fit a kernel to, or whose PSFs are known well. It does not suit images whose PSFs are uncertain: with accurate PSFs both methods leave about 1% of the light of bright sources in images of ZTF and DECam, but when the PSFs are 5% too wide ZOGY leaves about 5%, and SFFT hardly changes.
 
 ```rust
-use sfft::{Zogy, subtract_zogy};
+use skydiff::{Zogy, subtract_zogy};
 
 // Fits the flux scale, the background and a small shift, unless `calibration` gives them.
 let d = subtract_zogy(&Zogy::default(), &science, &reference, Some(&to_reference), Interpolation::Lanczos3)?;
@@ -120,16 +120,16 @@ A pair of 4094 × 2046 pixels (one CCD of DECam) takes 0.15 s on an RTX A5000 an
 
 ### From Python
 
-[`python`](python) holds the package `sfft_rs`, which runs on a GPU if there is one and on the CPU otherwise:
+[`python`](python) holds the package `skydiff`, which runs on a GPU if there is one and on the CPU otherwise:
 
 ```python
-difference = sfft_rs.subtract(science, reference, half_width=1, device="gpu")
-difference = sfft_rs.subtract_zogy(science, reference)
+difference = skydiff.subtract(science, reference, half_width=1, device="gpu")
+difference = skydiff.subtract_zogy(science, reference)
 ```
 
 ### Containers
 
-`ghcr.io/boom-astro/sfft-rs` holds `forced-phot` and the Python package. `ghcr.io/boom-astro/sfft-rs-gpu` adds the CUDA library, and also runs on a machine without a GPU.
+`ghcr.io/boom-astro/skydiff` holds `forced-phot`, `skydiff-alerts` and the Python package. `ghcr.io/boom-astro/skydiff-gpu` adds the CUDA library, and also runs on a machine without a GPU.
 
 ## Tests
 
@@ -139,4 +139,4 @@ difference = sfft_rs.subtract_zogy(science, reference)
 
 ## Citation and license
 
-Please cite Hu et al. 2022, ApJ, 936, 157, for the algorithm, and Zackay, Ofek & Gal-Yam 2016, ApJ, 830, 27, for ZOGY. MIT license; SFFT is copyright its author under the same license.
+Please cite Hu et al. 2022, ApJ, 936, 157, for SFFT, and Zackay, Ofek & Gal-Yam 2016, ApJ, 830, 27, for ZOGY. MIT license; SFFT is copyright its author under the same license.

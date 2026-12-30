@@ -2,8 +2,8 @@ import json
 
 import numpy as np
 import pytest
-import sfft_rs
-from sfft_rs import batch
+import skydiff
+from skydiff import batch
 
 SHAPE = (300, 360)
 TRANSIENT = (150, 171, 400.0)
@@ -49,7 +49,7 @@ def exposure(width, sigma, scale, shift, transient, seed):
     image[40:44, 60:200] = np.nan
     offsets = np.arange(25) - 12
     psf = star(offsets[:, None], offsets[None, :], width)
-    return sfft_rs.Exposure(image, variance, psf, sigma, sources, header(shift))
+    return skydiff.Exposure(image, variance, psf, sigma, sources, header(shift))
 
 
 @pytest.fixture(scope="module")
@@ -61,7 +61,7 @@ def pair():
 
 def test_a_transient_keeps_its_flux(pair):
     science, reference = pair
-    d = sfft_rs.subtract(science, reference, device="cpu")
+    d = skydiff.subtract(science, reference, device="cpu")
     psf = d.psf(science.psf)
     y, x, flux = TRANSIENT
     at = np.s_[y - 12 : y + 13, x - 12 : x + 13]
@@ -78,8 +78,8 @@ def test_a_transient_keeps_its_flux(pair):
 
 def test_arrays_of_any_layout_give_the_same(pair):
     science, reference = pair
-    expected = sfft_rs.subtract(science, reference, device="cpu").image
-    turned = sfft_rs.Exposure(
+    expected = skydiff.subtract(science, reference, device="cpu").image
+    turned = skydiff.Exposure(
         np.asfortranarray(science.image).astype(">f4"),
         np.asfortranarray(science.variance),
         science.psf,
@@ -88,29 +88,29 @@ def test_arrays_of_any_layout_give_the_same(pair):
         science.header,
     )
     assert np.array_equal(
-        sfft_rs.subtract(turned, reference, device="cpu").image, expected, equal_nan=True
+        skydiff.subtract(turned, reference, device="cpu").image, expected, equal_nan=True
     )
 
 
 def test_wrong_input_is_refused(pair):
     science, reference = pair
     with pytest.raises(ValueError, match="device"):
-        sfft_rs.subtract(science, reference, device="tpu")
+        skydiff.subtract(science, reference, device="tpu")
     with pytest.raises(ValueError, match="headers"):
-        bare = sfft_rs.Exposure(
+        bare = skydiff.Exposure(
             *(getattr(reference, f) for f in ("image", "variance", "psf", "sky_sigma", "sources"))
         )
-        sfft_rs.subtract(science, bare, device="cpu")
+        skydiff.subtract(science, bare, device="cpu")
     with pytest.raises(ValueError, match="shape"):
-        small = sfft_rs.Exposure(
+        small = skydiff.Exposure(
             science.image, science.variance[1:], science.psf, 1.0, science.sources
         )
-        sfft_rs.subtract(small, small, device="cpu")
+        skydiff.subtract(small, small, device="cpu")
 
 
 def test_sources_are_found_and_left_out(pair):
     science, _ = pair
-    find = lambda **kwargs: sfft_rs.find_sources(
+    find = lambda **kwargs: skydiff.find_sources(
         science.image, science.sky_sigma, science.psf, **kwargs
     )
     found = find()
@@ -126,20 +126,20 @@ def test_sources_are_found_and_left_out(pair):
 
 def test_a_repeated_fit_leaves_out_what_changed(pair):
     science, reference = (
-        sfft_rs.Exposure(
+        skydiff.Exposure(
             e.image.copy(),
             e.variance,
             e.psf,
             e.sky_sigma,
-            sfft_rs.find_sources(e.image, e.sky_sigma, e.psf),
+            skydiff.find_sources(e.image, e.sky_sigma, e.psf),
             e.header,
         )
         for e in pair
     )
     y, x, flux = TRANSIENT
     science.image[y - 12 : y + 13, x - 12 : x + 13] += np.float32(20 * flux) * science.psf
-    once = sfft_rs.subtract(science, reference, change_sigma=None, device="cpu")
-    again = sfft_rs.subtract(science, reference, device="cpu")
+    once = skydiff.subtract(science, reference, change_sigma=None, device="cpu")
+    again = skydiff.subtract(science, reference, device="cpu")
     assert once.changed == 0 < again.changed
     assert again.changed + again.fitted == once.fitted
     assert abs(again.scale_at(150, 180) - 0.8) < 0.01
@@ -148,59 +148,59 @@ def test_a_repeated_fit_leaves_out_what_changed(pair):
 def test_transients_are_found_and_told_from_cosmic_rays(pair):
     science, reference = pair
     y, x, flux = TRANSIENT
-    hit = sfft_rs.Exposure(**vars(science))
+    hit = skydiff.Exposure(**vars(science))
     hit.image = science.image.copy()
     hit.image[200:203, 250] += 90
-    d = sfft_rs.subtract(hit, reference, device="cpu")
-    found = sfft_rs.find_transients(d, science.psf)
+    d = skydiff.subtract(hit, reference, device="cpu")
+    found = skydiff.find_transients(d, science.psf)
     near = lambda y, x: found[np.hypot(found["y"] - y, found["x"] - x) < 1.5]
     star, cosmic_ray = near(y, x)[0], near(201, 250)[0]
     assert abs(star["flux"] - flux) < 4 * star["error"]
     assert star["like_a_star"] and star["misfit"] < 0.1
     assert not cosmic_ray["like_a_star"] and cosmic_ray["misfit"] > 0.3
-    assert len(sfft_rs.find_transients(d, science.psf, threshold=60)) < len(found)
+    assert len(skydiff.find_transients(d, science.psf, threshold=60)) < len(found)
 
 
 def test_a_failed_subtraction_leaves_the_light_of_bright_sources(pair):
     science, reference = pair
-    good = sfft_rs.subtract(science, reference, device="cpu").residual(science.sources)
-    apart = sfft_rs.Exposure(**{**vars(science), "header": header(6.0)})
-    bad = sfft_rs.subtract(apart, reference, device="cpu").residual(science.sources)
+    good = skydiff.subtract(science, reference, device="cpu").residual(science.sources)
+    apart = skydiff.Exposure(**{**vars(science), "header": header(6.0)})
+    bad = skydiff.subtract(apart, reference, device="cpu").residual(science.sources)
     assert good < 0.05 and bad > 0.2
     nothing = np.zeros(SHAPE, bool)
-    assert sfft_rs.subtract(science, reference, device="cpu").residual(nothing) is None
+    assert skydiff.subtract(science, reference, device="cpu").residual(nothing) is None
 
 
 def test_the_residual_of_a_part_needs_bright_sources(pair):
     science, reference = pair
-    d = sfft_rs.subtract(science, reference, device="cpu")
+    d = skydiff.subtract(science, reference, device="cpu")
     whole = d.residuals(science.sources, parts=1)
     assert whole.shape == (1, 1) and whole[0, 0] == d.residual(science.sources)
     parts = d.residuals(science.sources)
     assert parts.shape == (4, 4) and np.isnan(parts).any() and not (parts > 0.1).any()
-    with pytest.raises(sfft_rs.InputError):
+    with pytest.raises(skydiff.InputError):
         d.residuals(science.sources, parts=0)
 
 
 def test_peaks_from_cosmic_rays_and_holes_are_doubted(pair):
-    hit, holed = (sfft_rs.Exposure(**{**vars(e), "image": e.image.copy()}) for e in pair)
+    hit, holed = (skydiff.Exposure(**{**vars(e), "image": e.image.copy()}) for e in pair)
     hit.image[230, 90] += 200
     offsets = np.arange(25) - 12
     # The reference is shifted by (2.6, -1.3) pixels.
     holed.image[53 - 12 : 53 + 13, 279 - 12 : 279 + 13] -= np.float32(400) * star(
         offsets[:, None], offsets[None, :], 1.2
     )
-    d = sfft_rs.subtract(hit, holed, device="cpu")
-    found = sfft_rs.find_transients(d, hit.psf)
-    doubts = sfft_rs.check_transients(found, hit, holed)
+    d = skydiff.subtract(hit, holed, device="cpu")
+    found = skydiff.find_transients(d, hit.psf)
+    doubts = skydiff.check_transients(found, hit, holed)
     at = lambda y, x: doubts[np.hypot(found["y"] - y, found["x"] - x) < 2][0]
     assert not any(at(*TRANSIENT[:2]))
     assert at(230, 90)["cosmic_ray"] and not at(230, 90)["hole"]
     hole = found[doubts["hole"]]
     assert len(hole) == 1 and hole["flux"] > 0
-    mask = sfft_rs.find_cosmic_rays(hit.image, hit.variance, hit.psf)
+    mask = skydiff.find_cosmic_rays(hit.image, hit.variance, hit.psf)
     assert mask[230, 90] and mask.sum() < 5
-    assert len(sfft_rs.check_transients(found[:0], hit, holed)) == 0
+    assert len(skydiff.check_transients(found[:0], hit, holed)) == 0
 
 
 def test_a_stack_goes_deeper_than_its_layers(pair):
@@ -208,22 +208,22 @@ def test_a_stack_goes_deeper_than_its_layers(pair):
     layers = []
     for seed in range(4):
         science = exposure(1.4, 1.2, 0.8, 0.4 * seed, False, 20 + seed)
-        d = sfft_rs.subtract(science, reference, device="cpu")
-        layers.append(sfft_rs.Layer(d, science.psf, science.header, scale=1.0))
-    one = sfft_rs.Stack(layers[:1])
-    stack = sfft_rs.Stack(layers, header=reference.header, shape=(280, 350))
+        d = skydiff.subtract(science, reference, device="cpu")
+        layers.append(skydiff.Layer(d, science.psf, science.header, scale=1.0))
+    one = skydiff.Stack(layers[:1])
+    stack = skydiff.Stack(layers, header=reference.header, shape=(280, 350))
     assert stack.flux.shape == stack.error.shape == stack.used.shape == (280, 350)
     assert stack.used.max() == 4
     assert np.nanmedian(stack.error) < 0.8 * np.nanmedian(one.error)
     sky = (stack.used == 4) & (np.abs(stack.flux) < 5 * stack.error)
     assert abs(np.std((stack.flux / stack.error)[sky]) - 1) < 0.1
-    with pytest.raises(sfft_rs.InputError):
-        sfft_rs.Stack([])
+    with pytest.raises(skydiff.InputError):
+        skydiff.Stack([])
 
 
 def test_zogy_measures_a_transient(pair):
     science, reference = pair
-    d = sfft_rs.subtract_zogy(science, reference)
+    d = skydiff.subtract_zogy(science, reference)
     y, x, true = TRANSIENT
     flux, error = d.flux_at(y, x)
     assert abs(flux - true) < 4 * error and d.corrected_score[y, x] > 10
@@ -235,7 +235,7 @@ def test_zogy_measures_a_transient(pair):
     assert d.fitted > 1000 and d.residual(science.sources) < 0.05
     assert abs(d.psf(science.psf).sum() - 1) < 0.01
     assert abs(np.nanstd(d.corrected_score[np.abs(d.corrected_score) < 5]) - 1) < 0.03
-    found = sfft_rs.find_transients(d, science.psf)
+    found = skydiff.find_transients(d, science.psf)
     star = found[np.hypot(found["y"] - y, found["x"] - x) < 1.5][0]
     assert star["like_a_star"] and abs(star["flux"] - flux) < error
 
@@ -246,9 +246,9 @@ def test_a_stack_takes_differences_of_zogy(pair):
     layers = []
     for seed in range(4):
         science = exposure(1.4, 1.2, 0.8, 0.0, True, 20 + seed)
-        d = sfft_rs.subtract_zogy(science, reference)
-        layers.append(sfft_rs.Layer(d, science.psf, science.header))
-    stack = sfft_rs.Stack(layers)
+        d = skydiff.subtract_zogy(science, reference)
+        layers.append(skydiff.Layer(d, science.psf, science.header))
+    stack = skydiff.Stack(layers)
     flux, error = stack.flux[y, x], stack.error[y, x]
     assert abs(flux - true) < 4 * error
     # The noise of the reference, which the layers share, does not average out.
@@ -257,29 +257,29 @@ def test_a_stack_takes_differences_of_zogy(pair):
 
 def test_zogy_takes_psfs_that_vary_and_a_known_calibration(pair):
     science, reference = pair
-    known = sfft_rs.Calibration(0.8)
-    d = sfft_rs.subtract_zogy(science, reference, calibration=known)
+    known = skydiff.Calibration(0.8)
+    d = skydiff.subtract_zogy(science, reference, calibration=known)
     assert (d.scale, d.background, d.shift, d.fitted) == (0.8, 0, (0, 0), 0)
     stamps = np.broadcast_to(science.psf, (2, 3, 25, 25))
-    same = sfft_rs.subtract_zogy(
+    same = skydiff.subtract_zogy(
         science, reference, calibration=known, psfs=(stamps, None), part=100
     )
     assert np.nanmax(np.abs(same.flux - d.flux) / d.error) < 0.05
     with pytest.raises(ValueError, match="interpolation"):
-        sfft_rs.subtract_zogy(science, reference, interpolation="nearest")
-    with pytest.raises(sfft_rs.SfftError):
-        sfft_rs.subtract_zogy(science, reference, calibration=sfft_rs.Calibration(-1.0))
+        skydiff.subtract_zogy(science, reference, interpolation="nearest")
+    with pytest.raises(skydiff.SkydiffError):
+        skydiff.subtract_zogy(science, reference, calibration=skydiff.Calibration(-1.0))
 
 
 def test_errors_tell_what_went_wrong(pair):
     science, reference = pair
-    dark = sfft_rs.Exposure(**{**vars(science), "sources": np.zeros(SHAPE, bool)})
-    with pytest.raises(sfft_rs.FitError):
-        sfft_rs.subtract(dark, reference, device="cpu")
-    small = sfft_rs.Exposure(**{**vars(science), "variance": science.variance[1:]})
-    with pytest.raises(sfft_rs.InputError):
-        sfft_rs.subtract(small, reference, device="cpu")
-    assert issubclass(sfft_rs.InputError, ValueError)
+    dark = skydiff.Exposure(**{**vars(science), "sources": np.zeros(SHAPE, bool)})
+    with pytest.raises(skydiff.FitError):
+        skydiff.subtract(dark, reference, device="cpu")
+    small = skydiff.Exposure(**{**vars(science), "variance": science.variance[1:]})
+    with pytest.raises(skydiff.InputError):
+        skydiff.subtract(small, reference, device="cpu")
+    assert issubclass(skydiff.InputError, ValueError)
 
 
 def test_a_batch_goes_on_where_it_stopped(tmp_path):
@@ -288,7 +288,7 @@ def test_a_batch_goes_on_where_it_stopped(tmp_path):
     def work(name):
         calls.append(name)
         if name == "bad":
-            raise sfft_rs.FitError("too few pixels")
+            raise skydiff.FitError("too few pixels")
         if name == "absent" and calls.count(name) == 1:
             raise FileNotFoundError(name)
         return {"flux": len(name)}
@@ -310,24 +310,24 @@ def test_a_batch_goes_on_where_it_stopped(tmp_path):
 
 def test_the_device_can_be_chosen():
     try:
-        sfft_rs.set_device("cpu")
-        assert sfft_rs.get_device() == "cpu"
+        skydiff.set_device("cpu")
+        assert skydiff.get_device() == "cpu"
         with pytest.raises(ValueError):
-            sfft_rs.set_device("gpu:x")
+            skydiff.set_device("gpu:x")
     finally:
-        sfft_rs.set_device(None)
-    assert sfft_rs.get_device() == ("gpu" if sfft_rs.device_count() else "cpu")
+        skydiff.set_device(None)
+    assert skydiff.get_device() == ("gpu" if skydiff.device_count() else "cpu")
 
 
-@pytest.mark.skipif(sfft_rs.device_count() > 0, reason="there is a GPU")
+@pytest.mark.skipif(skydiff.device_count() > 0, reason="there is a GPU")
 def test_a_missing_gpu_is_an_error(pair):
     with pytest.raises(RuntimeError, match="GPU"):
-        sfft_rs.subtract(*pair, device="gpu")
+        skydiff.subtract(*pair, device="gpu")
 
 
-@pytest.mark.skipif(sfft_rs.device_count() == 0, reason="needs a GPU")
+@pytest.mark.skipif(skydiff.device_count() == 0, reason="needs a GPU")
 def test_a_gpu_gives_the_same(pair):
-    cpu, gpu = (sfft_rs.subtract(*pair, device=device) for device in ("cpu", "gpu"))
+    cpu, gpu = (skydiff.subtract(*pair, device=device) for device in ("cpu", "gpu"))
     assert gpu.fitted == cpu.fitted
     np.testing.assert_allclose(gpu.image, cpu.image, atol=1e-3)
     np.testing.assert_allclose(gpu.variance, cpu.variance, rtol=1e-5)

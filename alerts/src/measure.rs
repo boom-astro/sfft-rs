@@ -4,7 +4,7 @@ use std::sync::Arc;
 use phot::{Exposure, Image};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use sfft::Stack;
+use skydiff::Stack;
 
 use crate::fakes::{Fake, add_fakes};
 use crate::neighbors::Neighbors;
@@ -155,7 +155,7 @@ pub fn examine(
 ) -> Result<Pack, Error> {
     // A source looks the same as in the new image, which nothing was done to.
     let shape = Shape::new(&science.psf);
-    let layer = sfft::Layer {
+    let layer = skydiff::Layer {
         image: subtracted.image.view(),
         variance: subtracted.variance.view(),
         psf: shape.centered(),

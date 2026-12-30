@@ -1,7 +1,7 @@
 //! Pixels without a value, inside sources too, leave the fit exact.
 
 use ndarray::Array2;
-use sfft::{Basis, Model, Scaling, difference, near};
+use skydiff::{Basis, Model, Scaling, difference, near};
 
 const N: usize = 160;
 const HALF_WIDTH: usize = 2;

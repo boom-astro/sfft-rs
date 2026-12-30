@@ -3,8 +3,8 @@
 #![cfg(feature = "cuda")]
 
 use ndarray::{Array2, ArrayView2, s};
-use sfft::cuda::{Gpu, device_count};
-use sfft::{
+use skydiff::cuda::{Gpu, device_count};
+use skydiff::{
     Basis, Changes, Exposure, Interpolation, Mapping, Model, PairDifference, Scaling, near,
     subtract_pair,
 };

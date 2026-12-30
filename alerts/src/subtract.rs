@@ -2,7 +2,7 @@ use ndarray::{Array2, ArrayView2, Axis, Zip, s};
 use phot::{Exposure, Tie};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use sfft::Mapping;
+use skydiff::Mapping;
 
 use crate::blend::Blend;
 use crate::points::{self, Change, Frame};

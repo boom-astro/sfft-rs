@@ -2,7 +2,7 @@ use std::io::Read;
 use std::path::Path;
 
 use ndarray::Array2;
-use sfft::{Fits, Interpolation};
+use skydiff::{Fits, Interpolation};
 
 use crate::{Error, Wcs, decam, roman, ztf};
 

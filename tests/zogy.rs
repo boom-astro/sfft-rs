@@ -1,7 +1,7 @@
 //! ZOGY on simulated images whose truth is known.
 
 use ndarray::{Array2, Array4, s};
-use sfft::{
+use skydiff::{
     Calibration, Error, Exposure, Interpolation, Mapping, Zogy, ZogyDifference, near, psf_flux,
     residual, subtract_zogy,
 };

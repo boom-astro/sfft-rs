@@ -6,7 +6,7 @@
 
 use ndarray::{Array2, Zip, s};
 use rayon::prelude::*;
-use sfft::Mapping;
+use skydiff::Mapping;
 
 /// Fine cells along a pixel.
 pub const FINE: usize = 2;
@@ -125,7 +125,7 @@ fn clean(shape: (usize, usize), images: &mut [Earlier], dark: f32) {
         .iter()
         .map(|e| {
             e.back
-                .resample(e.image.view(), sfft::Interpolation::Bilinear)
+                .resample(e.image.view(), skydiff::Interpolation::Bilinear)
         })
         .collect();
     let mut median = Array2::from_elem(shape, f32::NAN);

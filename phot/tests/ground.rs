@@ -6,7 +6,7 @@ mod common;
 use common::Random;
 use ndarray::Array2;
 use phot::{Camera, Exposure, Image, Light, Noise, Wcs, light_curve};
-use sfft::{Header, Interpolation};
+use skydiff::{Header, Interpolation};
 
 const SIDE: usize = 900;
 /// Electrons per unit.
@@ -60,7 +60,7 @@ fn image(sources: &[([f64; 2], f64)], fwhm: f64, shift: [f64; 2], seed: u64) -> 
         rays_marked: true,
         noise: Noise::Gain(GAIN),
         wcs: Wcs::Fits(Box::new(
-            sfft::Wcs::from_header(&Header::new(&header)).unwrap(),
+            skydiff::Wcs::from_header(&Header::new(&header)).unwrap(),
         )),
         camera: Camera {
             width: None,
