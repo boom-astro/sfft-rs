@@ -106,7 +106,7 @@ fn fluxes_are_right_in_any_seeing() {
         assert!((width / (0.4 * fwhm) - 1.0).abs() < 0.1, "{widths:?}");
     }
     let template = Exposure::new(template, asked).unwrap();
-    let curve = light_curve(&exposures, &[template], asked);
+    let curve = light_curve(&exposures, &[template], asked, false);
     assert!((curve.offset.unwrap() - 0.263).abs() < 0.02, "{curve:?}");
     for (point, flux) in curve.points.iter().zip(put) {
         let point = point.as_ref().unwrap();

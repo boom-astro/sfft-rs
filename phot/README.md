@@ -15,7 +15,7 @@ exposure r0108413002001002001_0007_wfi02_f158_cal.asdf
 template r0108410002001001002_0003_wfi18_f158_cal.asdf
 {"image":"r0108410002001001002_0003_wfi18_f158_cal.asdf","stars":111}
 measure
-{"points":[…],"left_out":[],"position":[264.25192,73.20757],"offset":0.023}
+{"points":[…],"left_out":[],"position":[264.25192,73.20757],"offset":0.023,"detected":true}
 ```
 
 Each command takes a line and is answered with a line of JSON, so that a program can fetch the images one by one and delete each once it is read. All images must be from the same camera and in the same filter, and the templates must be without the transient's light. Of a DECam file, the detector with the position is read. Fluxes are in nanojanskys, an AB zero point of 31.4.
@@ -28,7 +28,7 @@ Each command takes a line and is answered with a line of JSON, so that a program
 2. **PSF.** Bright, isolated stars of the detector give its PSF, as a smooth curve on a grid finer than the pixels. ZTF and DECam use the 100 stars nearest to the source, because stars change across their detectors. It takes 12 stars, which give fluxes within 1% of those with 50 or 150; where few are bright, fainter ones count too.
 3. **Same sky.** The same stars tell whether another image shows the same place, by how much their coordinates differ, and whether their zero points agree. A template that does not match is not used, and pointing errors are taken out.
 4. **Subtraction.** The part of the image around the source is aligned, matched and subtracted with a small kernel, which for ZTF and DECam varies over the field. It is fitted to sources without saturated stars, and not to the transient itself. Roman's stars are too sharp to be aligned without a trace, so those of the template near the source are measured there and taken out of both images first, each with its own PSF.
-5. **Flux.** The PSF is fitted at the position in the difference. If a source is detected there with a signal-to-noise ratio of 10 or more, all images are measured at its centre. Fluxes against several templates are averaged, and so are their errors, because they share the exposure's noise. Where a star was taken out, 2% of its flux is added to the error.
+5. **Flux.** The PSF is fitted at the position in the difference. If a source is detected there with a signal-to-noise ratio of 10 or more, all images are measured at its centre. If not, they are measured at the star of the templates within a pixel of the position, if there is one. When another filter shows where the source is, give that position followed by `known`, and the star is not used. Fluxes against several templates are averaged, and so are their errors, because they share the exposure's noise. Where a star was taken out, 2% of its flux is added to the error.
 
 An exposure is left out, with the reason, if it has a bad pixel within 3 pixels of the source (more where stars are wider than Roman's), if its zero point is off by more than 0.1 magnitudes, if no template matches it, or if it has too few stars.
 
