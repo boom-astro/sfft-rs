@@ -872,8 +872,8 @@ struct Past {
     /// The sum of the squares of their shares, and of those from before the object.
     all: f32,
     before: f32,
-    /// The images among them that can have the object, with their shares.
-    after: Vec<(i64, f32)>,
+    /// The images among them that can have the object, with their shares and dates (MJD).
+    after: Vec<(i64, f32, f64)>,
 }
 
 /// What the references of an image have of an object.
@@ -933,14 +933,16 @@ impl Past {
                 past.before += square;
             } else if *share > SHARE {
                 let id = images.get(&*reference.name).copied().unwrap_or_default();
-                past.after.push((id, (share * reference.scale) as f32));
+                let share = (share * reference.scale) as f32;
+                past.after.push((id, share, reference.mjd));
             }
         }
         past
     }
 
     /// Adds up what the references have, from the whole flux of the object in each of them
-    /// and the error that its own references gave that. `None` if one is not known.
+    /// and the error that its own references gave that. One that did not measure it has
+    /// what the one closest in time has; `None` if none did.
     fn held(
         &self,
         error: f64,
@@ -949,8 +951,16 @@ impl Past {
         // Images of the same sky have about the same noise.
         let own = error / f64::from(1.0 + self.all).sqrt();
         let (mut flux, mut base, mut part) = (0.0, 0.0, 0.0);
-        for (id, share) in &self.after {
-            let Some([light, error]) = known(*id)? else {
+        let mut lights = Vec::new();
+        for (id, _, mjd) in &self.after {
+            lights.extend(known(*id)?.map(|light| (*mjd, light)));
+        }
+        let closest = |mjd: f64| {
+            let away = |light: &&(f64, [f64; 2])| (light.0 - mjd).abs();
+            lights.iter().min_by(|a, b| away(a).total_cmp(&away(b)))
+        };
+        for (_, share, mjd) in &self.after {
+            let Some((_, [light, error])) = closest(*mjd) else {
                 return Ok(None);
             };
             let share = f64::from(*share);
@@ -1322,6 +1332,24 @@ mod tests {
             look: None,
             near: None,
         }
+    }
+
+    #[test]
+    fn references_that_did_not_measure_an_object_have_what_the_closest_one_has() {
+        let past = Past {
+            all: 0.0,
+            before: 0.0,
+            after: vec![(1, 0.2, 0.0), (2, 0.3, 0.1), (3, 0.1, 9.0), (4, 0.4, 9.1)],
+        };
+        let held = |known: &[(i64, f64)]| {
+            let light = |id| known.iter().find(|(k, _)| *k == id).map(|(_, v)| [*v, 1.0]);
+            let held = past.held(1.0, |id| Ok(light(id))).unwrap();
+            held.map(|held| held.flux)
+        };
+        let all = held(&[(1, 100.0), (2, 100.0), (3, 200.0), (4, 200.0)]);
+        assert!((all.unwrap() - 150.0).abs() < 1e-4);
+        assert_eq!(held(&[(1, 100.0), (4, 200.0)]), all);
+        assert_eq!(held(&[]), None);
     }
 
     #[test]
