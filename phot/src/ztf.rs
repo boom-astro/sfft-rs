@@ -18,6 +18,7 @@ const CAMERA: Camera = Camera {
     half_width: 2,
     kernel_degree: 2,
     interpolation: Interpolation::Lanczos3,
+    sharp: false,
     farthest: 1.5,
 };
 /// Bits of the mask that make a pixel useless: a satellite's track, an odd

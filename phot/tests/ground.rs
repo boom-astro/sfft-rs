@@ -71,6 +71,7 @@ fn image(sources: &[([f64; 2], f64)], fwhm: f64, shift: [f64; 2], seed: u64) -> 
             half_width: 1,
             kernel_degree: 2,
             interpolation: Interpolation::Lanczos3,
+            sharp: false,
             farthest: 3.0,
         },
         band: "r".into(),

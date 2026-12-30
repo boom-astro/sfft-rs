@@ -83,6 +83,7 @@ fn exposure(sources: &[Source], shift: [f64; 2], mjd: f64, seed: u64) -> Exposur
             half_width: 2,
             kernel_degree: 0,
             interpolation: Interpolation::Bilinear,
+            sharp: true,
             farthest: 5.5,
         },
         band: "F158".into(),

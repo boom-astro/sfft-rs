@@ -91,6 +91,7 @@ fn image(sources: &[Source], origin: [usize; 2], shift: [f64; 2], seed: u64) -> 
             half_width: 2,
             kernel_degree: 0,
             interpolation: Interpolation::Bilinear,
+            sharp: true,
             farthest: 5.5,
         },
         band: "F158".into(),
@@ -148,4 +149,40 @@ fn a_transient_is_measured_where_it_is() {
     let curve = light_curve(&exposures, &[elsewhere], asked);
     assert!(curve.points.iter().all(|p| *p == Err(LeftOut::NoMatch)));
     assert_eq!((curve.position, curve.offset), (asked, None));
+}
+
+#[test]
+fn a_bright_star_that_stays_the_same_has_no_flux() {
+    let stars = stars(7);
+    let truth = wcs([1700, 1700]).sky([320.3, 319.6]);
+    let asked = [truth[0], truth[1] - 0.05 / 3600.0];
+    let with = |flux: f64| [stars.as_slice(), &[(truth, flux)]].concat();
+    let steady = 50_000.0;
+    let changes = [0.0, 0.0, 5000.0, -5000.0];
+    let places = [[1712, 1691], [1695, 1704], [1703, 1709], [1698, 1693]];
+    let exposures: Vec<Exposure> = changes
+        .iter()
+        .zip(places)
+        .zip(21..)
+        .map(|((change, place), seed)| {
+            let image = image(&with(steady + change), place, [0.3, -0.2], seed);
+            Exposure::new(image, asked).unwrap()
+        })
+        .collect();
+    let template = image(&with(steady), [1706, 1698], [0.4, 0.3], 15);
+    let template = Exposure::new(template, asked).unwrap();
+
+    let curve = light_curve(&exposures, &[template], asked);
+    assert!((curve.offset.unwrap() - 0.05).abs() < 0.1, "{curve:?}");
+    for (point, change) in curve.points.iter().zip(changes) {
+        let point = point.as_ref().unwrap();
+        assert!(
+            (point.flux - change).abs() < 0.01 * steady,
+            "{point:?}, and {change} was put in"
+        );
+        assert!(
+            (0.015..0.025).contains(&(point.error / steady)),
+            "{point:?}"
+        );
+    }
 }
