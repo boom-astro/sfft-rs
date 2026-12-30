@@ -17,7 +17,7 @@ pub enum Error {
     #[error(transparent)]
     Image(#[from] phot::Error),
     #[error(transparent)]
-    Subtraction(#[from] sfft::Error),
+    Subtraction(#[from] skydiff::Error),
 }
 
 impl From<apache_avro::Error> for Error {

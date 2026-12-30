@@ -1,6 +1,6 @@
 # forced-phot
 
-Light curves of supernovae and other transients in public images. It reads calibrated images, subtracts earlier ones of the same place with [sfft-rs](..), and measures the flux at a position. It runs on CPUs and needs nothing but the images: no calibration files, models or Python.
+Light curves of supernovae and other transients in public images. It reads calibrated images, subtracts earlier ones of the same place with [skydiff](..), and measures the flux at a position. It runs on CPUs and needs nothing but the images: no calibration files, models or Python.
 
 | Camera | Images | Beside them |
 |---|---|---|
@@ -57,6 +57,6 @@ A ZTF light curve of five nights takes 9 s on one core and 0.6 GB of memory.
 
 ## Use
 
-The container image `ghcr.io/boom-astro/sfft-rs` holds the program.
+The container image `ghcr.io/boom-astro/skydiff` holds the program.
 
 As a library, `Image`, `Exposure` and `light_curve` do the same, and `Wcs`, `Sky` and `Psf` are useful on their own. For another camera, fill in an `Image` from its files, with the `Camera` that says how to treat them.

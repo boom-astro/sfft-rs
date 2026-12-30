@@ -3,7 +3,7 @@ use crate::roman::Gwcs;
 /// The sky coordinates of an image, as its file stores them.
 #[derive(Debug, Clone)]
 pub enum Wcs {
-    Fits(Box<sfft::Wcs>),
+    Fits(Box<skydiff::Wcs>),
     Roman(Gwcs),
 }
 

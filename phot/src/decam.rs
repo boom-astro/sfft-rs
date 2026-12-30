@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use sfft::{Fits, Header, Interpolation};
+use skydiff::{Fits, Header, Interpolation};
 
 use crate::image::{beside, njy};
 use crate::{Camera, Error, Image, Light, Noise, Wcs, separation, unit_vector};
@@ -77,12 +77,12 @@ pub fn open(path: &Path, mut fits: Fits, position: [f64; 2]) -> Result<Image, Er
 }
 
 /// The part of the file whose detector holds a position.
-fn detector(fits: &Fits, position: [f64; 2]) -> Result<(usize, Header, sfft::Wcs), Error> {
+fn detector(fits: &Fits, position: [f64; 2]) -> Result<(usize, Header, skydiff::Wcs), Error> {
     for (part, header) in fits.headers().iter().enumerate() {
         let Some((ny, nx)) = header.shape() else {
             continue;
         };
-        let wcs = sfft::Wcs::from_header(header)?;
+        let wcs = skydiff::Wcs::from_header(header)?;
         let on = |at: &[f64; 2]| {
             let inside = at[0] >= 0.0 && at[1] >= 0.0 && at[0] < ny as f64 && at[1] < nx as f64;
             // The distortion is only right on the detector.

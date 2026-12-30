@@ -6,7 +6,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-from .errors import GpuError, SfftError
+from .errors import GpuError, SkydiffError
 
 
 def read(log):
@@ -31,7 +31,7 @@ def run(function, tasks, log, *, workers=1):
     function returned or the type of its ``error`` with a ``message``. A result that
     JSON cannot hold is an error.
 
-    An ``SfftError``, which ``function`` can also raise for a difference that it turns
+    An ``SkydiffError``, which ``function`` can also raise for a difference that it turns
     down, settles its task, because the same images would fail again. A task whose
     error has another cause, such as a ``GpuError`` or a missing file, is tried again
     by the next run. ``workers`` threads can share a GPU.
@@ -52,7 +52,7 @@ def run(function, tasks, log, *, workers=1):
         except Exception as error:  # noqa: BLE001
             line.pop("result", None)
             line.update(error=type(error).__name__, message=str(error))
-            line["again"] = not isinstance(error, SfftError) or isinstance(error, GpuError)
+            line["again"] = not isinstance(error, SkydiffError) or isinstance(error, GpuError)
         line["seconds"] = round(time.monotonic() - start, 3)
         return line
 

@@ -104,7 +104,7 @@ impl Packets {
         let recent = &points[points.len().saturating_sub(HISTORY)..];
         let alert = json!({
             "schemaVersion": VERSION,
-            "pipelineVersion": concat!("sfft-alerts ", env!("CARGO_PKG_VERSION")),
+            "pipelineVersion": concat!("skydiff-alerts ", env!("CARGO_PKG_VERSION")),
             "timeProcessedMjd": now,
             "diaSourceId": source.id,
             "diaSource": self.detection(source, header, first, now),

@@ -3,20 +3,20 @@ requires = ["maturin>=1.7,<2"]
 build-backend = "maturin"
 
 [project]
-name = "sfft-rs"
+name = "skydiff"
 version = "0.1.0"
-description = "Image subtraction with the Saccadic Fast Fourier Transform algorithm, on CPUs and NVIDIA GPUs"
+description = "Astronomical image subtraction with SFFT and ZOGY, on CPUs and NVIDIA GPUs"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
 dependencies = ["numpy"]
 
 [project.urls]
-Repository = "https://github.com/boom-astro/sfft-rs"
+Repository = "https://github.com/boom-astro/skydiff"
 
 [tool.maturin]
-module-name = "sfft_rs._native"
+module-name = "skydiff._native"
 python-source = "python"
 features = ["pyo3/extension-module"]
 # The GPU library of ../cuda, where it was built and copied here.
-include = [{ path = "python/sfft_rs/libsfft_cuda.so", format = "wheel" }]
+include = [{ path = "python/skydiff/libsfft_cuda.so", format = "wheel" }]

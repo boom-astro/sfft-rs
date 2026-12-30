@@ -1,9 +1,9 @@
-# sfft-alerts
+# skydiff-alerts
 
 Alerts for what changed on the sky, from the calibrated images of the Roman Space Telescope that enter the public archive at [MAST](https://archive.stsci.edu). It looks for new images, subtracts earlier ones of the same sky, scores what is left, links it to objects and writes alerts in the format of [RAPID](https://github.com/Caltech-IPAC/rapid), so that brokers that read RAPID's alerts read these too. It runs on CPUs and needs nothing but the images.
 
 ```
-sfft-alerts watch all survey --since 2026-12-28T00:00:00 --kafka kafka.properties
+skydiff-alerts watch all survey --since 2026-12-28T00:00:00 --kafka kafka.properties
 ```
 
 makes alerts for each image that the archive gets from that date on, until it is stopped, and sends them to Kafka. If it is started again, it goes on where it was. The number of a program in place of `all` takes only its images. The folder `survey` then holds
@@ -64,11 +64,11 @@ makes alerts for each image that the archive gets from that date on, until it is
 `watch` does this:
 
 ```
-sfft-alerts search 1400 2026-12-28T00:00:00 catalog.jsonl   # what the archive got since then
-sfft-alerts plan catalog.jsonl 61402.0 jobs                 # a job for each image since then (MJD)
-sfft-alerts measure jobs/NAME.json packs/NAME.pack          # subtract and measure
-sfft-alerts link store.sqlite packs/*.pack                  # link to objects
-sfft-alerts alerts store.sqlite alerts                      # write what was not yet written
+skydiff-alerts search 1400 2026-12-28T00:00:00 catalog.jsonl   # what the archive got since then
+skydiff-alerts plan catalog.jsonl 61402.0 jobs                 # a job for each image since then (MJD)
+skydiff-alerts measure jobs/NAME.json packs/NAME.pack          # subtract and measure
+skydiff-alerts link store.sqlite packs/*.pack                  # link to objects
+skydiff-alerts alerts store.sqlite alerts                      # write what was not yet written
 ```
 
 Only `measure` takes long, and its jobs do not depend on each other. [`osg`](osg) runs them on HTCondor. Each needs about 2 GB of images, which it gets from the archive. `batch` measures a list of jobs, several at a time, and goes on where it was if it is started again.
@@ -80,10 +80,10 @@ Only `measure` takes long, and its jobs do not depend on each other. [`osg`](osg
 Many computers can link different areas at the same time:
 
 ```
-sfft-alerts images all.sqlite --part 1999 packs/*.pack      # every image, but not what changed
+skydiff-alerts images all.sqlite --part 1999 packs/*.pack      # every image, but not what changed
 cp all.sqlite 1.sqlite                                      # for each area
-sfft-alerts link 1.sqlite --part 1 --within 149.8,150.1,2.0,2.3
-sfft-alerts alerts 1.sqlite alerts --each
+skydiff-alerts link 1.sqlite --part 1 --within 149.8,150.1,2.0,2.3
+skydiff-alerts alerts 1.sqlite alerts --each
 ```
 
 `--within` takes two right ascensions and two declinations. Each area needs a number of its own from 0 to 1999, so that no two objects or detections have the same.
@@ -93,9 +93,9 @@ sfft-alerts alerts 1.sqlite alerts --each
 A pack holds a map of its image for searches that add up many exposures: at each pixel, the flux that a source would have there, and its error. `maps` writes both as images with sky coordinates, in nanojanskys:
 
 ```
-sfft-alerts plan catalog.jsonl 0 jobs --apart 1             # compare with images at least an hour before or after
-sfft-alerts batch survey jobs.txt                           # subtract and measure
-sfft-alerts maps survey/packs/NAME.pack NAME.fits           # write the maps
+skydiff-alerts plan catalog.jsonl 0 jobs --apart 1             # compare with images at least an hour before or after
+skydiff-alerts batch survey jobs.txt                           # subtract and measure
+skydiff-alerts maps survey/packs/NAME.pack NAME.fits           # write the maps
 ```
 
 The fluxes are those of the PSF fitted at the middle of the pixel, so they need no other filter. `--apart` keeps slow objects: what moves 1″ per hour, as beyond Neptune, would take most of its own light away in exposures minutes apart. With later images as references too, the first visit of a place has a difference as well.
@@ -107,9 +107,9 @@ The fluxes are those of the PSF fitted at the middle of the pixel, so they need 
 The model is in [`model`](model), with the script that trains it. It needs jobs with sources added to them, which `fakes` chooses:
 
 ```
-sfft-alerts fakes images/NAME_cal.asdf 400 250 100000       # the "fakes" of a job
-sfft-alerts fakes images/NAME_cal.asdf 300 --stars           # changes of stars, for other jobs of the same images
-sfft-alerts measure jobs/NAME.json packs/NAME.pack --model none
+skydiff-alerts fakes images/NAME_cal.asdf 400 250 100000       # the "fakes" of a job
+skydiff-alerts fakes images/NAME_cal.asdf 300 --stars           # changes of stars, for other jobs of the same images
+skydiff-alerts measure jobs/NAME.json packs/NAME.pack --model none
 python model/train.py jobs packs model/roman.json --stars star-jobs star-packs --variables variables.txt --test 7,9
 ```
 
@@ -120,7 +120,7 @@ All exposures of a visit should get the same sources. Everything else that is fo
 They follow version 00.10 of RAPID's schemas, which are in [`schema`](schema) with their license. Fluxes are in nanojanskys. What differs:
 
 - Numbers of objects and detections start at 8 000 000 000 000 000, so that they cannot be mistaken for RAPID's.
-- `pipelineVersion` starts with `sfft-alerts`, and `reliabilityVersion` names the model.
+- `pipelineVersion` starts with `skydiff-alerts`, and `reliabilityVersion` names the model.
 - `refStarMatches` and `refGalaxyMatches` have the three nearest stars and galaxies within 5″ in the references of the image itself, which are deeper than any catalog. `classStar` tells how likely it is a star, from how much of its light is in its core.
 - `isSSCandidate` is true if the exposures of a night show that the source moves. RAPID has it for known objects only.
 - `psfFlux` is the whole flux of the object, with what the references have of it, in the detection, the history and the forced photometry. `refFlux` is without that part.

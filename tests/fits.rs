@@ -5,7 +5,7 @@ use std::path::Path;
 
 use ndarray::Array2;
 use ndarray_npy::NpzReader;
-use sfft::Fits;
+use skydiff::Fits;
 
 fn data(name: &str) -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -34,7 +34,7 @@ fn images_agree_with_astropy() {
 #[test]
 fn files_cut_short_and_other_files_are_refused() {
     let whole = std::fs::read(data("fits.fits")).unwrap();
-    let path = std::env::temp_dir().join(format!("sfft-{}.fits", std::process::id()));
+    let path = std::env::temp_dir().join(format!("skydiff-{}.fits", std::process::id()));
     for (bytes, message) in [
         (&whole[..whole.len() - 2880], "failed to fill whole buffer"),
         (&whole[..100], "failed to fill whole buffer"),

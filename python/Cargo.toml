@@ -1,5 +1,5 @@
 [package]
-name = "sfft-rs-python"
+name = "skydiff-python"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
@@ -13,4 +13,4 @@ crate-type = ["cdylib"]
 ndarray = "0.17.2"
 numpy = "0.30"
 pyo3 = { version = "0.30", features = ["abi3-py310"] }
-sfft-rs = { path = "..", features = ["cuda"] }
+skydiff = { path = "..", features = ["cuda"] }

@@ -2,7 +2,7 @@
 
 use ndarray::{Array1, Array2, Array3, Axis};
 use ndarray_npy::NpzReader;
-use sfft::{Basis, Model, Noise, Regularization, Scaling, Solution};
+use skydiff::{Basis, Model, Noise, Regularization, Scaling, Solution};
 
 struct Data(std::cell::RefCell<NpzReader<std::fs::File>>);
 

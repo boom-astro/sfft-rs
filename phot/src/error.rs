@@ -11,5 +11,5 @@ pub enum Error {
     #[error("{0}")]
     Input(String),
     #[error(transparent)]
-    Subtraction(#[from] sfft::Error),
+    Subtraction(#[from] skydiff::Error),
 }

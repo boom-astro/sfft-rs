@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use ndarray::{Array0, Array1, Array2, Zip};
 use ndarray_npy::{NpzReader, NpzWriter};
-use sfft::{
+use skydiff::{
     Basis, Changes, Exposure, Header, Interpolation, Mapping, Model, Scaling, Wcs, subtract_pair,
 };
 

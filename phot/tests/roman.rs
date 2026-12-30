@@ -10,7 +10,7 @@ use phot::roman::{File, Gwcs};
 use phot::{
     Camera, Exposure, Image, LeftOut, Light, Noise, Wcs, light_curve, separation, unit_vector,
 };
-use sfft::Interpolation;
+use skydiff::Interpolation;
 
 const SIDE: usize = 640;
 /// Nanojanskys per DN/s, and the area of a nominal pixel.

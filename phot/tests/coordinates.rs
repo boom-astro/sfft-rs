@@ -48,7 +48,7 @@ fn a_part_of_the_image_has_the_same_sky() {
 fn coordinates_of_fits_files_work_the_same_way() {
     let header = "CTYPE1  = 'RA---TAN'\nCTYPE2  = 'DEC--TAN'\nCRVAL1  = 244.0\nCRVAL2  = 22.0\n\
                   CRPIX1  = 51.0\nCRPIX2  = 21.0\nCD1_1   = -2.8E-4\nCD2_2   = 2.8E-4\n";
-    let wcs = sfft::Wcs::from_header(&sfft::Header::new(header)).unwrap();
+    let wcs = skydiff::Wcs::from_header(&skydiff::Header::new(header)).unwrap();
     let wcs = Wcs::Fits(Box::new(wcs));
     let back = wcs.pixel([244.0, 22.0]).unwrap();
     assert!((back[0] - 20.0).hypot(back[1] - 50.0) < 1e-9);

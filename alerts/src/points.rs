@@ -3,7 +3,7 @@
 
 use ndarray::{Array2, ArrayView2};
 use rayon::prelude::*;
-use sfft::Mapping;
+use skydiff::Mapping;
 
 use crate::Shape;
 

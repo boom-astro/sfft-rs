@@ -1,4 +1,4 @@
-//! Image subtraction in Fourier space with the Saccadic Fast Fourier Transform
+//! Astronomical image subtraction, mainly with the Saccadic Fast Fourier Transform
 //! (SFFT) algorithm of Hu et al. (2022, ApJ 936, 157).
 //!
 //! A reference image is convolved with a kernel that varies over the field, so
@@ -12,7 +12,7 @@
 //!
 //! ```
 //! use ndarray::Array2;
-//! use sfft::{Basis, Model, Scaling};
+//! use skydiff::{Basis, Model, Scaling};
 //!
 //! let reference = Array2::from_shape_fn((64, 64), |(y, x)| ((y * 7 + x * 13) % 11) as f64);
 //! let science = &reference * 0.8 + 3.0;

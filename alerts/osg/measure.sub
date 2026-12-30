@@ -1,7 +1,7 @@
 # Measures the images of a list of jobs: condor_submit measure.sub
 # Each line of jobs.txt is the name of an image, with its job at jobs/NAME.json.
 universe = vanilla
-+SingularityImage = "/cvmfs/singularity.opensciencegrid.org/boom-astro/sfft-rs:latest"
++SingularityImage = "/cvmfs/singularity.opensciencegrid.org/boom-astro/skydiff:latest"
 requirements = HAS_SINGULARITY && OpSys == "LINUX" && Arch == "X86_64"
 
 executable = measure.sh

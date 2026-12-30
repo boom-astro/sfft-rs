@@ -215,7 +215,7 @@ mod tests {
                       CD1_2   = 2.2E-5\nCD2_1   = 2.2E-5\nCD2_2   = 2.0E-5\nA_ORDER = 3\n\
                       B_ORDER = 3\nA_2_0   = 2.0E-6\nA_1_1   = -3.0E-6\nA_0_3   = 2.0E-10\n\
                       B_0_2   = 1.5E-6\nB_2_1   = -2.0E-10\n";
-        let read = |text: &str| sfft::Wcs::from_header(&sfft::Header::new(text)).unwrap();
+        let read = |text: &str| skydiff::Wcs::from_header(&skydiff::Header::new(text)).unwrap();
         let plate = Plate::new(&Wcs::Fits(Box::new(read(header))), (4088, 4088)).unwrap();
         let cards = plate.cards();
         let lines = cards.iter().map(|(key, v)| format!("{key:<8}= {v}\n"));

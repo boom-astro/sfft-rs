@@ -2,7 +2,7 @@
 
     python train.py JOBS PACKS MODEL.json [--stars JOBS PACKS] [--variables FILE] [--test 7,9]
 
-JOBS holds the jobs of images with sources added to them, and PACKS what `sfft-alerts
+JOBS holds the jobs of images with sources added to them, and PACKS what `skydiff-alerts
 measure --model none` made of them. Sources that were added are real, and all else is
 false, but counts little if another exposure of the visit has it too. Those of --stars
 have changes of their stars instead, of which only what was added is used. --variables
@@ -66,7 +66,7 @@ SHARE = 0.4
 
 
 def run(*arguments):
-    return subprocess.run(["sfft-alerts", *arguments], check=True, capture_output=True).stdout
+    return subprocess.run(["skydiff-alerts", *arguments], check=True, capture_output=True).stdout
 
 
 class Measured:

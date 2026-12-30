@@ -1,5 +1,5 @@
 use ndarray::{Array2, ArrayView2};
-use sfft::{Basis, Mapping, Model, Scaling, match_pair};
+use skydiff::{Basis, Mapping, Model, Scaling, match_pair};
 
 use crate::psf::{Psf, solve3};
 use crate::sky::median;
@@ -673,8 +673,8 @@ impl Noise {
         from: &'a Exposure,
         image: ArrayView2<'a, f32>,
         sources: ArrayView2<'a, bool>,
-    ) -> sfft::Exposure<'a, f32> {
-        sfft::Exposure {
+    ) -> skydiff::Exposure<'a, f32> {
+        skydiff::Exposure {
             image,
             variance: self.variance.view(),
             psf: self.psf.view(),

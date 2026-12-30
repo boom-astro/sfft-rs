@@ -1,7 +1,7 @@
 //! The whole chain on simulated images whose truth is known.
 
 use ndarray::{Array2, s};
-use sfft::{
+use skydiff::{
     Basis, Changes, Exposure, Interpolation, Layer, Mapping, Model, Scaling, Stack,
     check_transients, find_cosmic_rays, match_pair, near, psf_flux, residual, residuals,
     subtract_pair,

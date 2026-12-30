@@ -9,7 +9,7 @@ use common::Random;
 use ndarray::Array2;
 use phot::{Camera, Exposure, Image, Light, Noise, Wcs};
 use serde_json::json;
-use sfft::{Fits, Header, Interpolation};
+use skydiff::{Fits, Header, Interpolation};
 
 const SIDE: usize = 640;
 const NOISE: f64 = 10.0;
@@ -72,7 +72,7 @@ fn exposure(sources: &[Source], shift: [f64; 2], mjd: f64, seed: u64) -> Exposur
         rays_marked: true,
         noise: Noise::Error(variance.mapv(|v| v.sqrt() as f32)),
         wcs: Wcs::Fits(Box::new(
-            sfft::Wcs::from_header(&Header::new(&header)).unwrap(),
+            skydiff::Wcs::from_header(&Header::new(&header)).unwrap(),
         )),
         camera: Camera {
             width: Some(0.64),
@@ -135,7 +135,7 @@ fn a_new_source_becomes_an_alert() {
     let at = [host[0] + 3.3, host[1] - 2.4];
     let now = [earlier.as_slice(), &[(at, 3000.0, WIDTH)]].concat();
 
-    let folder = std::env::temp_dir().join(format!("sfft-alerts-{}", std::process::id()));
+    let folder = std::env::temp_dir().join(format!("skydiff-alerts-{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
     let model = model();
     let mut paths = Vec::new();
@@ -169,7 +169,7 @@ fn a_new_source_becomes_an_alert() {
         packed.write_fits(&fits).unwrap();
         let mut fits = Fits::open(&fits).unwrap();
         let near = found.at.map(f64::round);
-        let wcs = sfft::Wcs::from_header(&fits.headers()[0]).unwrap();
+        let wcs = skydiff::Wcs::from_header(&fits.headers()[0]).unwrap();
         let middle = wcs.sky(near);
         let there = packed.fluxes(&[middle]).unwrap()[0].unwrap();
         for (part, value) in [(0, there.flux), (1, there.error)] {

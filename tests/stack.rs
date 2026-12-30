@@ -1,7 +1,7 @@
 //! Stacks of differences whose noise and sources are known.
 
 use ndarray::Array2;
-use sfft::{Decorrelation, Layer, Mapping, NoisePart, Stack};
+use skydiff::{Decorrelation, Layer, Mapping, NoisePart, Stack};
 
 const SHAPE: (usize, usize) = (260, 300);
 const PSF: f64 = 1.3;

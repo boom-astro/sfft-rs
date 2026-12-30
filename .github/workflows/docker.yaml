@@ -1,8 +1,8 @@
 name: Docker images
 
 # Built on pull requests to show breakage, and published from main and from
-# version tags. CVMFS copies ghcr.io/boom-astro/sfft-rs:latest and
-# ghcr.io/boom-astro/sfft-rs-gpu:latest.
+# version tags. CVMFS copies ghcr.io/boom-astro/skydiff:latest and
+# ghcr.io/boom-astro/skydiff-gpu:latest.
 on:
   push:
     branches: [main]

@@ -1,4 +1,4 @@
-//! `sfft-alerts`: see the README.
+//! `skydiff-alerts`: see the README.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -13,54 +13,54 @@ use phot::parse_mjd;
 use rayon::prelude::*;
 
 const USAGE: &str = "usage:
-  sfft-alerts watch PROGRAM FOLDER [--since DATE] [--kafka FILE] [--topic NAME]
+  skydiff-alerts watch PROGRAM FOLDER [--since DATE] [--kafka FILE] [--topic NAME]
               [--detectors 1,2,...] [--near RA,DEC,RADIUS] [--together N] [--keep GB]
               [--once]                        makes alerts for the images of a program, or
                                               of `all`, that the archive gets from a date
                                               on, and sends them to a Kafka topic with the
                                               settings of a client properties file
 or, one step at a time:
-  sfft-alerts search PROGRAM SINCE CATALOG    adds the images that the archive got
+  skydiff-alerts search PROGRAM SINCE CATALOG    adds the images that the archive got
                                               since a date to a catalog
-  sfft-alerts plan CATALOG SINCE JOBS [--apart HOURS]
+  skydiff-alerts plan CATALOG SINCE JOBS [--apart HOURS]
                                               writes a job for each image filed since a
                                               date (MJD) that has earlier ones, or any
                                               taken this long before or after it
-  sfft-alerts measure JOB PACK [--images DIR] [--model FILE]
+  skydiff-alerts measure JOB PACK [--images DIR] [--model FILE]
                                               subtracts, and measures what changed
-  sfft-alerts batch FOLDER JOBS [--images DIR] [--together N] [--keep GB] [--model FILE]
+  skydiff-alerts batch FOLDER JOBS [--images DIR] [--together N] [--keep GB] [--model FILE]
                                               measures those of a list of jobs that the
                                               packs of a folder do not have yet
-  sfft-alerts score [--model FILE] PACK...    scores the candidates again
-  sfft-alerts repack PACK...                  writes packs of the old format in the new one
-  sfft-alerts link STORE PACK...              links what changed to objects
-  sfft-alerts follow STORE EARLIER            gives objects the numbers they have in the
+  skydiff-alerts score [--model FILE] PACK...    scores the candidates again
+  skydiff-alerts repack PACK...                  writes packs of the old format in the new one
+  skydiff-alerts link STORE PACK...              links what changed to objects
+  skydiff-alerts follow STORE EARLIER            gives objects the numbers they have in the
                                               store of an earlier run
-  sfft-alerts alerts STORE FOLDER [--each] [--kafka FILE] [--topic NAME]
+  skydiff-alerts alerts STORE FOLDER [--each] [--kafka FILE] [--topic NAME]
                                               writes, and sends, alerts for what is likely
                                               to be real: a file for each image, or for
                                               each alert, in a folder for each day, as BOOM
                                               reads them
 to link a large part of the sky on many computers:
-  sfft-alerts images STORE [--part N] PACK... adds images, but not what changed in them
-  sfft-alerts link STORE --part N --within W,E,S,N
+  skydiff-alerts images STORE [--part N] PACK... adds images, but not what changed in them
+  skydiff-alerts link STORE --part N --within W,E,S,N
                                               links what changed between two right
                                               ascensions and two declinations. Give each
                                               copy of the store an area and a number of its
                                               own, so that their alerts can be used together
 and to look at the results:
-  sfft-alerts show PACK                       prints what was measured as JSON
-  sfft-alerts flux PACK [RA DEC]              the flux and its error in nJy at a place, or
+  skydiff-alerts show PACK                       prints what was measured as JSON
+  skydiff-alerts flux PACK [RA DEC]              the flux and its error in nJy at a place, or
                                               at those on the lines of the input
-  sfft-alerts maps PACK FITS                  writes the flux that a source would have at
+  skydiff-alerts maps PACK FITS                  writes the flux that a source would have at
                                               each pixel, and its error, as images
-  sfft-alerts moving STORE                    detections that move slowly, such as objects
+  skydiff-alerts moving STORE                    detections that move slowly, such as objects
                                               beyond Neptune, as CSV
-  sfft-alerts model                           the name of the model that gives the scores
-  sfft-alerts features                        what the model gives the scores from
-  sfft-alerts fakes IMAGE COUNT FAINT BRIGHT  prints sources to add to jobs for a test,
+  skydiff-alerts model                           the name of the model that gives the scores
+  skydiff-alerts features                        what the model gives the scores from
+  skydiff-alerts fakes IMAGE COUNT FAINT BRIGHT  prints sources to add to jobs for a test,
                                               with fluxes between two values in nJy
-  sfft-alerts fakes IMAGE COUNT --stars       prints changes of its stars instead";
+  skydiff-alerts fakes IMAGE COUNT --stars       prints changes of its stars instead";
 
 /// Candidates with a smaller score are not linked.
 const LEAST: f64 = 0.02;
@@ -78,7 +78,7 @@ fn main() -> ExitCode {
     match run(&arguments) {
         Ok(()) => ExitCode::SUCCESS,
         Err(why) => {
-            eprintln!("sfft-alerts: {why}");
+            eprintln!("skydiff-alerts: {why}");
             ExitCode::FAILURE
         }
     }

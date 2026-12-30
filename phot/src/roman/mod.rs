@@ -7,7 +7,7 @@ mod light;
 use std::path::Path;
 
 use ndarray::Array2;
-use sfft::Interpolation;
+use skydiff::Interpolation;
 
 pub use asdf::{Element, File, Node};
 pub use gwcs::Gwcs;

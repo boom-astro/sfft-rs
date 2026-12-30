@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use sfft::{Fits, Header, Interpolation};
+use skydiff::{Fits, Header, Interpolation};
 
 use crate::image::{beside, njy};
 use crate::{Camera, Error, Image, Light, Noise, Wcs};
@@ -69,7 +69,7 @@ pub fn open(path: &Path, mut fits: Fits) -> Result<Image, Error> {
         suspect: None,
         rays_marked: true,
         noise: Noise::Gain(gain),
-        wcs: Wcs::Fits(Box::new(sfft::Wcs::from_header(&header)?)),
+        wcs: Wcs::Fits(Box::new(skydiff::Wcs::from_header(&header)?)),
         camera: CAMERA,
         band: band.into(),
         mjd,
