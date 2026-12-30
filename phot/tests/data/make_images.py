@@ -1,5 +1,5 @@
-"""Writes small images as IRSA has those of ZTF, and NOIRLab those of DECam. The first
-pixel of each row holds the row's number plus 1000."""
+"""Writes small images as IRSA has those of ZTF, NOIRLab those of DECam and NASA's
+Planetary Data System those of ATLAS. The first pixel of each row holds the row's number plus 1000."""
 
 from pathlib import Path
 
@@ -9,6 +9,7 @@ from astropy.io import fits
 HERE = Path(__file__).parent
 ZTF = "ztf_20180619298125_000584_zr_c15_o_q2_"
 DECAM = "c4d_180802_062754_"
+ATLAS = "02a58995o0131o.fits"
 
 
 def sky(ra, dec, scale, shape):
@@ -58,3 +59,14 @@ for kind, data, how in [
         pairs.reverse()
     compressed = [fits.CompImageHDU(d, h, name=name, **how) for (name, h), d in pairs]
     fits.HDUList([first, *compressed]).writeto(HERE / f"{DECAM}{kind}_i_v1.fits.fz", overwrite=True)
+
+shape = (12, 16)
+header = sky(137.0, 14.7, 5.17e-4, shape)
+header.update({"CTYPE1": "RA---TPV", "CTYPE2": "DEC--TPV", "PV1_1": 1.0, "PV2_1": 1.0})
+# The distortion is there twice, and only that of CTYPE counts.
+header.update({"A_ORDER": 2, "B_ORDER": 2, "A_2_0": 1e-3, "B_0_2": 1e-3})
+header.update({"OBSNAME": "02a58995o0131o", "FILTER": "o", "MJD-OBS": 58995.25, "EXPTIME": 30.0})
+header.update({"MAGZPT": 22.5, "GAIN": 2.05, "SATURATE": 39024})
+image = rows(shape).astype("u2")
+image[2, 4] = 0
+fits.writeto(HERE / ATLAS, image, header, overwrite=True)

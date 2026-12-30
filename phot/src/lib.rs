@@ -1,9 +1,10 @@
-//! Forced photometry by image subtraction, on images of Roman, ZTF and DECam.
+//! Forced photometry by image subtraction, on images of Roman, ZTF, DECam and ATLAS.
 //!
 //! [`Image`] has what a file of any camera is read into; [`Exposure`] is the part of
 //! it that a measurement needs, with its PSF and its stars, and [`light_curve`]
 //! measures a source in several of them.
 
+mod atlas;
 mod coordinates;
 mod decam;
 mod error;

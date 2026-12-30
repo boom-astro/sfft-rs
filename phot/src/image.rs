@@ -4,7 +4,7 @@ use std::path::Path;
 use ndarray::Array2;
 use skydiff::{Fits, Interpolation};
 
-use crate::{Error, Wcs, decam, roman, ztf};
+use crate::{Error, Wcs, atlas, decam, roman, ztf};
 
 /// A calibrated image.
 pub struct Image {
@@ -93,6 +93,8 @@ impl Image {
             ztf::open(path, fits)
         } else if decam::holds(&fits) {
             decam::open(path, fits, position)
+        } else if atlas::holds(&fits) {
+            atlas::open(fits)
         } else {
             Err(Error::Input("it is not from a camera that is known".into()))
         }
