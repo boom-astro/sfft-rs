@@ -109,7 +109,11 @@ impl<P: Pixel> PairDifference<P> {
     /// misses their positions by `pixels` along each axis.
     ///
     /// It is large on the flanks of bright stars of the reference, and close to
-    /// zero elsewhere. The light of what changed does not count.
+    /// zero elsewhere. The light of what changed does not count. Transients on
+    /// bright sources are hidden too: [`Detection::is_like_a_star`] drops what
+    /// stars leave and keeps those.
+    ///
+    /// [`Detection::is_like_a_star`]: crate::Detection::is_like_a_star
     pub fn position_variance(&self, psf: ArrayView2<f64>, pixels: f64) -> Result<Array2<P>, Error> {
         let reference = Zip::from(&self.science)
             .and(&self.image)
