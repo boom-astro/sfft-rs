@@ -84,6 +84,10 @@ pub struct Subtracted {
     pub inexact: f64,
     /// Where the sources of the new image are.
     pub sources: Vec<[f64; 2]>,
+    /// Which references have no part in each pixel: a bit for each.
+    pub holes: Array2<u32>,
+    /// How much a pixel of each reference counts.
+    pub weights: Vec<f32>,
 }
 
 impl<'a> Subtraction<'a> {
@@ -196,6 +200,11 @@ impl<'a> Subtraction<'a> {
             return Err(Error::Input("no reference matches the image".into()));
         }
         let science = self.science;
+        let weights = self
+            .references
+            .par_iter()
+            .map(|e| usual(&e.variance).recip());
+        let weights = weights.collect();
         let own = science.error.mapv(|e| e * e);
         let reference = self.reference(own.view());
         let shape = &self.shape;
@@ -238,6 +247,8 @@ impl<'a> Subtraction<'a> {
             disagreement: scene.misfit,
             inexact: f64::from(inexact),
             sources,
+            holes: scene.holes,
+            weights,
         })
     }
 }
@@ -335,6 +346,17 @@ fn frame<'a>(of: &'a Earlier, shape: &'a Shape) -> Frame<'a> {
         shape,
         back: Some(&of.back),
     }
+}
+
+/// The median of some of the values.
+fn usual(values: &Array2<f32>) -> f32 {
+    let some = values.iter().step_by(101).copied();
+    let mut some: Vec<f32> = some.filter(|v| v.is_finite()).collect();
+    if some.is_empty() {
+        return f32::INFINITY;
+    }
+    let middle = some.len() / 2;
+    *some.select_nth_unstable_by(middle, f32::total_cmp).1
 }
 
 /// How much an image changes from each pixel to its neighbours.

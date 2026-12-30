@@ -35,25 +35,26 @@ makes alerts for each image that the archive gets from that date on, until it is
 4. **Detection.** Sources at five times their error or more, brighter or fainter than before, are fitted with the PSF.
 5. **Score.** Decision trees give each a score from 0 to 1 from 34 features: its shape in the difference and in the image before anything was done to it, how much light the references have there, streaks and bright stars nearby, flagged pixels, and what the same pixels had in the exposures just before and after, of other parts of the sky. The last ones find hot pixels and the afterglow of bright stars. A small network then looks at the cutouts of those that are not already unlikely, and gives two fifths of the logarithm of the odds.
 6. **Other exposures.** Exposures of the same night that hold the same place raise the score of a source that is in all of them and lower that of one that is not. On bright galaxies and around bright stars they count less, and on the spikes of bright stars not at all, as what a subtraction leaves there is in all of them too. A source that is a little further along a line in each exposure moves, as objects beyond Neptune do, and is supported by that.
-7. **Objects.** Detections within 0.09″ are one object. Each object is measured in all images of its place, before and after its detection. Small errors of the images' coordinates are taken out.
+7. **Objects.** Detections within 0.09″ are one object. Each object is measured in all images of its place, before and after its detection. Small errors of the images' coordinates are taken out. Later images have the object in their references too, which takes a part of its flux away or all of it. A pack tells how much each reference counts at each place, and what the object had in it is known from its earlier fluxes, so that part is added back. All fluxes of a light curve then count from before the first detection.
 8. **Alerts.** Detections with a score of 0.3 or more are written with the history of their object, its fluxes in all images, and cutouts of the new image, the reference and the difference. This is done when all exposures that a detector took in a visit are measured.
 
 ## How well it works
 
-300 sources were added to each of 553 real images, and up to 300 stars were made brighter or fainter in a copy of each. The model was trained on 370 of them, and these are results for the others, of detectors that it was not trained on. The depth is the error of a flux on blank sky. "False" is the number per image of detections that were not added, that the other exposure of the visit does not have, and that are not at a known variable star. The last columns are the shares found with a score above 0.3, of sources with a flux of 20–50 times the depth on blank sky, and of more than 50 times on the centres of galaxies and stars.
+400 sources were added to each of 644 real images, and up to 300 stars were made brighter or fainter in a copy of each. The model was trained on 442 of them, and these are results for the others, of detectors that it was not trained on. The depth is the error of a flux on blank sky. "False" is the number per image of detections that were not added, that the other exposure of the visit does not have, and that are not at a known variable star. The last columns are the shares found with a score above 0.3, of sources with a flux of 20–50 times the depth on blank sky, and of more than 50 times on the centres of galaxies and stars.
 
 | Field | Program | Filter | Depth (nJy) | False | On blank sky | On centres |
 |---|---|---|---|---|---|---|
-| Large Magellanic Cloud | 1008 | F062 | 79 | 18 | 0.73 | 0.68 |
-| M13 | 1055 | F158 | 95 | 10 | 0.91 | 0.88 |
-| Kepler field | 1007 | F087 | 42 | 6 | 0.94 | 0.81 |
-| Kepler field | 1043 | F158 | 57 | 14 | 0.91 | 0.98 |
-| COSMOS | 1049 | F062 | 139 | 5 | 0.88 | 0.73 |
-| COSMOS | 1049 | F158 | 88 | 0 | 1.00 | 0.78 |
-| High-latitude survey | 1400 | F129 | 18 | 13 | 0.82 | 0.82 |
-| High-latitude survey | 1400 | F213 | 74 | 5 | 0.95 | 0.76 |
+| Large Magellanic Cloud | 1008 | F062 | 79 | 20 | 0.71 | 0.73 |
+| Large Magellanic Cloud | 1028 | F146 | 73 | 28 | 0.80 | 0.89 |
+| M13 | 1055 | F158 | 95 | 9 | 1.00 | 0.89 |
+| Kepler field | 1007 | F087 | 42 | 5 | 0.95 | 0.80 |
+| Kepler field | 1043 | F158 | 57 | 8 | 0.97 | 0.99 |
+| COSMOS | 1049 | F062 | 154 | 4 | 0.96 | 0.64 |
+| COSMOS | 1049 | F158 | 90 | 0.5 | 0.94 | 0.84 |
+| High-latitude survey | 1400 | F129 | 18 | 6 | 0.81 | 0.81 |
+| High-latitude survey | 1400 | F213 | 74 | 5 | 0.95 | 0.70 |
 
-- Over all 104 combinations of 32 programs and their filters, the median is 5 false detections per image, and the most is 145, in crowded fields.
+- Over all 96 combinations of 31 programs and their filters, the median is 5 false detections per image, and the most is 119, in crowded fields.
 - Shares count places that no reference covers as not found.
 - What is left of the light of a bright star or galaxy is about 2–4% of it, and its error says so. A new source on a bright nucleus has to be brighter than that.
 - An image with 8 references takes 100 s on one core, or 12 s on 32, and about 3 GB of memory. With several at a time, 64 cores finish one every 4 s.
@@ -99,20 +100,20 @@ sfft-alerts maps survey/packs/NAME.pack NAME.fits           # write the maps
 
 The fluxes are those of the PSF fitted at the middle of the pixel, so they need no other filter. `--apart` keeps slow objects: what moves 1″ per hour, as beyond Neptune, would take most of its own light away in exposures minutes apart. With later images as references too, the first visit of a place has a difference as well.
 
-`repack` writes packs of the old format in the new one, with the same values. `show` prints what a pack holds as JSON, `flux` gives the flux at any place in it, and `moving` lists what moves slowly.
+`repack` writes packs of the old format in the new one, with the same values. They do not tell how much each reference counts, so the fluxes of their light curves stay those of the differences. `show` prints what a pack holds as JSON, `flux` gives the flux at any place in it, and `moving` lists what moves slowly.
 
 ## Training
 
 The model is in [`model`](model), with the script that trains it. It needs jobs with sources added to them, which `fakes` chooses:
 
 ```
-sfft-alerts fakes images/NAME_cal.asdf 300 250 25000        # the "fakes" of a job
-sfft-alerts fakes images/NAME_cal.asdf 300 --stars          # changes of stars, for other jobs of the same images
+sfft-alerts fakes images/NAME_cal.asdf 400 250 100000       # the "fakes" of a job
+sfft-alerts fakes images/NAME_cal.asdf 300 --stars           # changes of stars, for other jobs of the same images
 sfft-alerts measure jobs/NAME.json packs/NAME.pack --model none
 python model/train.py jobs packs model/roman.json --stars star-jobs star-packs --variables variables.txt --test 7,9
 ```
 
-All exposures of a visit should get the same sources. Everything else that is found counts as false, but little if it is in more than one of them, and not at all if it is at a known variable star. The trees go to `roman.json` and the network to `roman.net`.
+All exposures of a visit should get the same sources. Everything else that is found counts as false, but little if it is in more than one of them, and not at all if it is at a place of `variables.txt`: known variable stars, and what was found at three visits or more, as most of that varies too. The trees go to `roman.json` and the network to `roman.net`.
 
 ## The alerts
 
@@ -122,7 +123,8 @@ They follow version 00.10 of RAPID's schemas, which are in [`schema`](schema) wi
 - `pipelineVersion` starts with `sfft-alerts`, and `reliabilityVersion` names the model.
 - `refStarMatches` and `refGalaxyMatches` have the three nearest stars and galaxies within 5″ in the references of the image itself, which are deeper than any catalog. `classStar` tells how likely it is a star, from how much of its light is in its core.
 - `isSSCandidate` is true if the exposures of a night show that the source moves. RAPID has it for known objects only.
-- `refMayContainObject` is true if a reference is not older than the first detection of the object, so that the flux is only a change.
+- `psfFlux` is the whole flux of the object, with what the references have of it, in the detection, the history and the forced photometry. `refFlux` is without that part.
+- `refMayContainObject` is true only if a reference is not older than the first detection of the object and what it has of the object is not known, so that the flux is only a change.
 - Matches with other catalogs and with solar system objects are left empty.
 - `sharpness`, `roundness1` and `roundness2` are those of DAOFIND with the settings of RAPID. The aperture has a diameter of 3 pixels, and its flux is that of the whole PSF.
 - `prvDiaForcedSources` has the flux of the object in every image before the alert.
@@ -133,4 +135,4 @@ They follow version 00.10 of RAPID's schemas, which are in [`schema`](schema) wi
 - The first image of a place has nothing to be compared with, and makes no alerts.
 - A source that was already there in the references, such as a supernova that lasts longer than the survey, only shows its change.
 - Asteroids leave trails in minutes and get low scores. What moves less than 10″ per hour is found, but its alerts do not say how fast, as the format has no place for it: `moving` does.
-- The model was trained on sources of 250 to 25 000 nJy.
+- The model was trained on sources of 250 to 100 000 nJy, and on stars that change by 5% to ten times their light.

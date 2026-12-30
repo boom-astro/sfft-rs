@@ -206,7 +206,9 @@ pub fn examine(
         response: Vec::new(),
         candidates,
     };
-    Ok(Pack::new(header, &shape, &stack, science, cutouts))
+    Ok(Pack::new(
+        header, &shape, &stack, science, cutouts, subtracted,
+    ))
 }
 
 fn score(model: &Model, science: &Exposure, one: &Candidate, cutouts: &Cutouts) -> f64 {

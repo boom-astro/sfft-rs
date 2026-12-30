@@ -13,7 +13,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sfft::Stack;
 
-use crate::subtract::Quality;
+use crate::subtract::{Quality, Subtracted};
 use crate::{Candidate, Error, Plate, Shape};
 
 const MAGIC: &[u8; 8] = b"SFFTALR2";
@@ -34,6 +34,10 @@ const TILE: usize = 128;
 const FINE: f32 = 50.0;
 /// The offsets within a pixel that the response is stored at.
 const PHASES: usize = 11;
+/// What a source weighs in the pixels up to this far from its own, for as many offsets
+/// within that pixel along both axes, tells how much each reference counts for it.
+const HALF: usize = 2;
+const ACROSS: usize = 2 * HALF + 1;
 
 /// What is kept of a new image less its references: enough to measure any place in it
 /// again, in a tenth of the size of the image.
@@ -78,6 +82,20 @@ pub struct Pack {
     error: Array2<u8>,
     /// Around each candidate.
     pub cutouts: Vec<Cutouts>,
+    /// Which references have no part in each pixel, a bit for each, and how much a pixel
+    /// of each counts.
+    holes: Array2<u32>,
+    weights: Vec<f32>,
+    core: Vec<f32>,
+}
+
+/// A reference as its pack has it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Reference {
+    pub name: String,
+    pub mjd: f64,
+    /// The flux scale of the new image over its own.
+    pub scale: f64,
 }
 
 /// The new image, the reference and the difference around a candidate, in
@@ -126,6 +144,7 @@ impl Pack {
         stack: &Stack,
         science: &Exposure,
         cutouts: Vec<Cutouts>,
+        subtracted: &Subtracted,
     ) -> Pack {
         let phase = |i: usize| i as f64 / (PHASES - 1) as f64 - 0.5;
         header.response = (0..PHASES * PHASES)
@@ -159,11 +178,21 @@ impl Pack {
         });
         header.noise = science.noise;
         header.response.push(f64::from(least));
+        let part = |i: usize| i as f64 / (ACROSS - 1) as f64 - 0.5;
+        let step = |i: usize| i as isize - HALF as isize;
+        let core = (0..ACROSS.pow(4)).map(|i| {
+            let [v, u, y, x] = [3, 2, 1, 0].map(|k| i / ACROSS.pow(k) % ACROSS);
+            let light = shape.light([step(y), step(x)], [part(v), part(u)]);
+            light.powi(2) as f32
+        });
         Pack {
             header,
             ratio,
             error,
             cutouts,
+            holes: subtracted.holes.clone(),
+            weights: subtracted.weights.clone(),
+            core: core.collect(),
         }
     }
 
@@ -189,7 +218,11 @@ impl Pack {
         let corners =
             (0..ny.div_ceil(TILE)).flat_map(|y| (0..nx.div_ceil(TILE)).map(move |x| (y, x)));
         let corners: Vec<(usize, usize)> = corners.collect();
-        let tiles: Vec<Vec<u8>> = corners.into_par_iter().map(|at| self.tile(at)).collect();
+        let tiles: Vec<Vec<u8>> = corners.par_iter().map(|at| self.tile(*at)).collect();
+        let holes = match self.weights.is_empty() {
+            true => Vec::new(),
+            false => corners.par_iter().map(|at| self.missing(*at)).collect(),
+        };
         let noise = self.header.noise as f32;
         let cutouts = self.cutouts.par_iter().map(|c| {
             // Steps grow with the light, as its noise does.
@@ -207,6 +240,12 @@ impl Pack {
         let cutouts: Vec<Vec<u8>> = cutouts.collect();
         let header = deflated(&serde_json::to_vec(&self.header)?);
         let sizes = |blocks: &[Vec<u8>]| blocks.iter().map(Vec::len).collect();
+        let past = self.header.references.iter();
+        let past = past.map(|(name, mjd, quality)| Reference {
+            name: name.clone(),
+            mjd: *mjd,
+            scale: quality.scale,
+        });
         let front = Front {
             plate: self.header.plate.clone(),
             response: self.header.response.clone(),
@@ -214,8 +253,13 @@ impl Pack {
             header: header.len(),
             tiles: sizes(&tiles),
             cutouts: sizes(&cutouts),
+            holes: sizes(&holes),
+            weights: self.weights.clone(),
+            core: self.core.clone(),
+            references: past.collect(),
         };
-        write_blocks(path, &front, &[vec![header], tiles, cutouts].concat())
+        let blocks = [vec![header], tiles, cutouts, holes].concat();
+        write_blocks(path, &front, &blocks)
     }
 
     /// Writes a file of the old format again in this one, with the same values. `false` if
@@ -268,6 +312,9 @@ impl Pack {
             ratio,
             error,
             cutouts,
+            holes: Array2::zeros((0, 0)),
+            weights: Vec::new(),
+            core: Vec::new(),
         };
         pack.write(path)?;
         Ok(true)
@@ -289,6 +336,22 @@ impl Pack {
         put(&mut self.error.slice(part).iter().copied());
         deflated(&bytes)
     }
+
+    /// The holes of a square, with some pixels around it.
+    fn missing(&self, (y, x): (usize, usize)) -> Vec<u8> {
+        let (ny, nx) = self.holes.dim();
+        let part = self.holes.slice(s![wide(y, ny), wide(x, nx)]);
+        let planes = (0..self.weights.len().div_ceil(8)).flat_map(|k| {
+            let bytes = part.iter().map(move |v| v.to_le_bytes()[k]);
+            bytes.collect::<Vec<u8>>()
+        });
+        deflated(&planes.collect::<Vec<u8>>())
+    }
+}
+
+/// The rows or columns of a square with those that the sources in it reach.
+fn wide(i: usize, n: usize) -> std::ops::Range<usize> {
+    (i * TILE).saturating_sub(HALF)..((i + 1) * TILE + HALF).min(n)
 }
 
 /// What is needed to find and read the parts of a file.
@@ -301,6 +364,15 @@ struct Front {
     header: usize,
     tiles: Vec<usize>,
     cutouts: Vec<usize>,
+    /// Files of before have none of these.
+    #[serde(default)]
+    holes: Vec<usize>,
+    #[serde(default)]
+    weights: Vec<f32>,
+    #[serde(default)]
+    core: Vec<f32>,
+    #[serde(default)]
+    references: Vec<Reference>,
 }
 
 /// A [`Pack`] in a file, of which only what is asked for is read.
@@ -358,6 +430,80 @@ impl Packed {
     /// The fluxes of sources on the sky, right ascension and declination in degrees;
     /// `None` where this image has none.
     pub fn fluxes(&self, places: &[[f64; 2]]) -> Result<Vec<Option<Forced>>, Error> {
+        let [_, nx] = self.front.plate.shape;
+        let mut fluxes = vec![None; places.len()];
+        for (tile, places) in self.by_tile(places) {
+            let bytes = self.tile(tile)?;
+            let size = bytes.len() / 3;
+            let width = TILE.min(nx - tile % nx.div_ceil(TILE) * TILE);
+            for (i, at) in places {
+                let p = at.map(|v| v.round().max(0.0) as usize);
+                let k = p[0] % TILE * width + p[1] % TILE;
+                let values = [0, 1, 2].map(|plane| bytes.get(plane * size + k).copied());
+                if let [Some(low), Some(high), Some(error)] = values {
+                    let offset = [at[0] - p[0] as f64, at[1] - p[1] as f64];
+                    fluxes[i] = self.flux(i16::from_le_bytes([low, high]), error, offset);
+                }
+            }
+        }
+        Ok(fluxes)
+    }
+
+    /// The references that it was compared with; none in files of before.
+    pub fn references(&self) -> &[Reference] {
+        &self.front.references
+    }
+
+    /// How much of the light of a source at each place comes from each of the references;
+    /// `None` where that is not known.
+    pub fn shares(&self, places: &[[f64; 2]]) -> Result<Vec<Option<Vec<f64>>>, Error> {
+        let mut shares = vec![None; places.len()];
+        let front = &self.front;
+        if front.holes.is_empty() {
+            return Ok(shares);
+        }
+        let [ny, nx] = front.plate.shape;
+        let across = nx.div_ceil(TILE);
+        for (tile, places) in self.by_tile(places) {
+            let bytes = self.missing(tile)?;
+            let (rows, columns) = (wide(tile / across, ny), wide(tile % across, nx));
+            let size = rows.len() * columns.len();
+            for (i, at) in places {
+                let near = at.map(f64::round);
+                let part = |k: usize| ((at[k] - near[k] + 0.5) * (ACROSS - 1) as f64).round();
+                let first = (part(0) as usize * ACROSS + part(1) as usize) * ACROSS.pow(2);
+                let core = &front.core[first..first + ACROSS.pow(2)];
+                let mut sums = vec![0.0; front.weights.len()];
+                let mut all = 0.0;
+                for (k, light) in core.iter().enumerate() {
+                    let step = |i: usize, k: usize| near[i] as isize + k as isize - HALF as isize;
+                    let on = |v: isize, range: &std::ops::Range<usize>| {
+                        let v = usize::try_from(v).ok().filter(|v| range.contains(v));
+                        v.map(|v| v - range.start)
+                    };
+                    let y = on(step(0, k / ACROSS), &rows);
+                    let Some((y, x)) = y.zip(on(step(1, k % ACROSS), &columns)) else {
+                        continue;
+                    };
+                    let p = y * columns.len() + x;
+                    let there = |r: usize| bytes[r / 8 * size + p] >> (r % 8) & 1 == 0;
+                    let counts = front.weights.iter().enumerate().filter(|(r, _)| there(*r));
+                    let sum: f32 = counts.clone().map(|(_, weight)| weight).sum();
+                    if sum > 0.0 {
+                        all += f64::from(*light);
+                        counts.for_each(|(r, weight)| sums[r] += f64::from(light * weight / sum));
+                    }
+                }
+                if all > 0.0 {
+                    shares[i] = Some(sums.into_iter().map(|sum| sum / all).collect());
+                }
+            }
+        }
+        Ok(shares)
+    }
+
+    /// The numbers and pixels of places on the sky that are on the image, by its squares.
+    fn by_tile(&self, places: &[[f64; 2]]) -> BTreeMap<usize, Vec<(usize, [f64; 2])>> {
         let [ny, nx] = self.front.plate.shape;
         let mut tiles: BTreeMap<usize, Vec<(usize, [f64; 2])>> = BTreeMap::new();
         for (i, sky) in places.iter().enumerate() {
@@ -373,22 +519,7 @@ impl Packed {
                     .push((i, at));
             }
         }
-        let mut fluxes = vec![None; places.len()];
-        for (tile, places) in tiles {
-            let bytes = self.tile(tile)?;
-            let size = bytes.len() / 3;
-            let width = TILE.min(nx - tile % nx.div_ceil(TILE) * TILE);
-            for (i, at) in places {
-                let p = at.map(|v| v.round().max(0.0) as usize);
-                let k = p[0] % TILE * width + p[1] % TILE;
-                let values = [0, 1, 2].map(|plane| bytes.get(plane * size + k).copied());
-                if let [Some(low), Some(high), Some(error)] = values {
-                    let offset = [at[0] - p[0] as f64, at[1] - p[1] as f64];
-                    fluxes[i] = self.flux(i16::from_le_bytes([low, high]), error, offset);
-                }
-            }
-        }
-        Ok(fluxes)
+        tiles
     }
 
     /// The whole image. A source that is not in the middle of a pixel shows
@@ -439,6 +570,15 @@ impl Packed {
             }
         }
         Ok(bytes)
+    }
+
+    /// The holes of a square, as many bytes for each eight references as it has pixels.
+    fn missing(&self, tile: usize) -> Result<Vec<u8>, Error> {
+        let front = &self.front;
+        let before = front.tiles.iter().chain(&front.cutouts);
+        let before: usize = before.chain(&front.holes[..tile]).sum();
+        let start = self.start + front.header + before;
+        inflated(&bytes(&self.file, start, front.holes[tile])?)
     }
 
     /// The flux from its stored steps, for a source this far from the middle of the pixel.
