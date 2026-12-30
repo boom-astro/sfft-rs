@@ -1,8 +1,11 @@
 //! The program: it measures the light curve of a source in images of one filter:
 //!
 //! ```text
-//! forced-phot RIGHT_ASCENSION DECLINATION
+//! forced-phot RIGHT_ASCENSION DECLINATION [known]
 //! ```
+//!
+//! With `known`, the position is the source's own, found in another filter, and a
+//! star next to it is not taken for it.
 //!
 //! It takes one command per line and answers each with a line of JSON. An image
 //! is not needed any more once its command is answered.
@@ -37,8 +40,10 @@ struct Measured<'a> {
     left_out: Vec<Without<'a>>,
     /// Right ascension and declination, in degrees.
     position: [f64; 2],
-    /// Arcseconds from the position asked for, if the source was centred on.
+    /// Arcseconds from the position asked for, if it is another.
     offset: Option<f64>,
+    /// Whether the source itself was centred on.
+    detected: bool,
 }
 
 #[derive(Serialize)]
@@ -80,8 +85,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let program = args.next().unwrap_or_default();
     let args: Vec<String> = args.collect();
     let position: Vec<f64> = args.iter().filter_map(|a| a.parse().ok()).collect();
-    let (&[ra, dec], 2) = (position.as_slice(), args.len()) else {
-        return Err(format!("usage: {program} RIGHT_ASCENSION DECLINATION").into());
+    let known = args.get(2).is_some_and(|a| a == "known");
+    let (&[ra, dec], true) = (position.as_slice(), args.len() == 2 + usize::from(known)) else {
+        return Err(format!("usage: {program} RIGHT_ASCENSION DECLINATION [known]").into());
     };
     let mut out = std::io::stdout().lock();
     let mut exposures = Images::default();
@@ -111,7 +117,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 answer
             }
             "measure" => {
-                let answer = measure(&exposures, &templates, &unread, [ra, dec])?;
+                let answer = measure(&exposures, &templates, &unread, [ra, dec], known)?;
                 templates = Images::default();
                 answer
             }
@@ -144,8 +150,9 @@ fn measure(
     templates: &Images,
     unread: &[(String, String)],
     position: [f64; 2],
+    known: bool,
 ) -> Result<String, serde_json::Error> {
-    let curve = light_curve(&exposures.read, &templates.read, position);
+    let curve = light_curve(&exposures.read, &templates.read, position, known);
     let mut points = Vec::new();
     let mut left_out: Vec<Without> = unread
         .iter()
@@ -182,5 +189,6 @@ fn measure(
         left_out,
         position: curve.position,
         offset: curve.offset,
+        detected: curve.detected,
     })
 }

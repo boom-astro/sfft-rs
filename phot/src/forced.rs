@@ -70,9 +70,11 @@ pub struct LightCurve {
     pub points: Vec<Result<Point, LeftOut>>,
     /// The right ascension and declination that the fluxes were measured at.
     pub position: [f64; 2],
-    /// How far that is from the position asked for, in arcseconds; `None` if no
-    /// difference shows the source well enough to centre on it.
+    /// How far that is from the position asked for, in arcseconds, if it is another.
     pub offset: Option<f64>,
+    /// Whether it is where a difference shows the source, and not where a star of
+    /// the templates is.
+    pub detected: bool,
 }
 
 /// Measures a source at a position, `[right ascension, declination]` in degrees,
@@ -80,11 +82,13 @@ pub struct LightCurve {
 ///
 /// The position is on the coordinates of the first template that shows the same
 /// sky as the exposures; the stars tell where that is on each exposure. A source
-/// that is well detected is measured where it is.
+/// that is well detected is measured where it is, and another at the star of the
+/// templates that is next to it, unless its position is `known`.
 pub fn light_curve(
     exposures: &[Exposure],
     templates: &[Exposure],
     position: [f64; 2],
+    known: bool,
 ) -> LightCurve {
     let ties: Vec<Vec<Option<Tie>>> = exposures
         .iter()
@@ -98,6 +102,7 @@ pub fn light_curve(
             points: vec![Err(LeftOut::NoMatch); exposures.len()],
             position,
             offset: None,
+            detected: false,
         };
     };
     let zero_points = zero_points(ties.iter().map(|t| t[frame]));
@@ -139,9 +144,11 @@ pub fn light_curve(
             let is_there = flux.is_none_or(|(flux, error)| flux >= CENTRED * error);
             is_there.then(|| placed.sky(at))
         });
+    let detected = found.is_some();
     let found = found.or_else(|| {
         let stars = measured.iter().filter_map(|placed| placed.star(position));
-        stars.min_by(|a, b| a.1.total_cmp(&b.1)).map(|star| star.0)
+        let nearest = stars.min_by(|a, b| a.1.total_cmp(&b.1));
+        nearest.filter(|_| !known).map(|star| star.0)
     });
     let offset = found.map(|found| separation(unit_vector(found), unit_vector(position)));
     let position = found.unwrap_or(position);
@@ -153,6 +160,7 @@ pub fn light_curve(
             .collect(),
         position,
         offset,
+        detected,
     }
 }
 

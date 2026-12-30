@@ -128,13 +128,13 @@ fn a_transient_is_measured_where_it_is() {
     let elsewhere = image(&self::stars(8), [1700, 1700], [0.0, 0.0], 16);
     let elsewhere = Exposure::new(elsewhere, asked).unwrap();
 
-    let curve = light_curve(&exposures, &[elsewhere.clone(), template], asked);
+    let curve = light_curve(&exposures, &[elsewhere.clone(), template], asked, false);
     // The template's own coordinates are what positions are on.
     let on_template = wcs([1706, 1698]);
     let place = on_template.pixel(truth).unwrap();
     let expected = on_template.sky([place[0] + 0.4, place[1] + 0.3]);
     let off = separation(unit_vector(curve.position), unit_vector(expected));
-    assert!(off < 0.008, "{off} arcseconds off");
+    assert!(off < 0.008 && curve.detected, "{off} arcseconds off");
     for (point, flux) in curve.points.iter().zip([900.0, 450.0, 0.0]) {
         let point = point.as_ref().unwrap();
         let off = (point.flux - flux) / point.error;
@@ -146,7 +146,7 @@ fn a_transient_is_measured_where_it_is() {
     }
     assert_eq!(curve.points[3], Err(LeftOut::BadPixels));
 
-    let curve = light_curve(&exposures, &[elsewhere], asked);
+    let curve = light_curve(&exposures, &[elsewhere], asked, false);
     assert!(curve.points.iter().all(|p| *p == Err(LeftOut::NoMatch)));
     assert_eq!((curve.position, curve.offset), (asked, None));
 }
@@ -172,7 +172,7 @@ fn a_bright_star_that_stays_the_same_has_no_flux() {
     let template = image(&with(steady), [1706, 1698], [0.4, 0.3], 15);
     let template = Exposure::new(template, asked).unwrap();
 
-    let curve = light_curve(&exposures, &[template], asked);
+    let curve = light_curve(&exposures, &[template], asked, false);
     assert!((curve.offset.unwrap() - 0.05).abs() < 0.1, "{curve:?}");
     for (point, change) in curve.points.iter().zip(changes) {
         let point = point.as_ref().unwrap();
@@ -185,4 +185,38 @@ fn a_bright_star_that_stays_the_same_has_no_flux() {
             "{point:?}"
         );
     }
+}
+
+#[test]
+fn a_faint_transient_next_to_a_star_is_measured_where_it_is_known_to_be() {
+    let stars = stars(7);
+    let on = wcs([1700, 1700]);
+    let (star, truth) = (on.sky([320.3, 319.6]), on.sky([320.9, 320.2]));
+    let with = |flux: f64| [stars.as_slice(), &[(star, 1000.0), (truth, flux)]].concat();
+    let places = [[1712, 1691], [1695, 1704], [1703, 1709], [1698, 1693]];
+    let exposures = |flux: f64| -> Vec<Exposure> {
+        let seen = |(place, seed)| image(&with(flux), place, [0.0; 2], seed);
+        let images = places.into_iter().zip(31..).map(seen);
+        images.map(|i| Exposure::new(i, truth).unwrap()).collect()
+    };
+    let template = image(&with(0.0), [1706, 1698], [0.0; 2], 35);
+    let templates = [Exposure::new(template, truth).unwrap()];
+    let (before, after) = (exposures(0.0), exposures(180.0));
+
+    // The noise is the same in both.
+    let gained = |known: bool| {
+        let flux = |exposures: &[Exposure]| {
+            let curve = light_curve(exposures, &templates, truth, known);
+            assert!(
+                !curve.detected && curve.offset.is_some() != known,
+                "{curve:?}"
+            );
+            let fluxes = curve.points.iter().map(|p| p.as_ref().unwrap().flux);
+            fluxes.sum::<f64>() / places.len() as f64
+        };
+        flux(&after) - flux(&before)
+    };
+    let (known, unknown) = (gained(true), gained(false));
+    assert!((known - 180.0).abs() < 9.0, "{known}");
+    assert!(unknown < 0.8 * 180.0, "{unknown}");
 }
