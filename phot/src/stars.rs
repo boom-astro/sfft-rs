@@ -8,6 +8,8 @@ use crate::sky::median;
 /// units of the sky noise if it is as sharp as `SHARP`.
 const DETECTED: f64 = 5.0;
 const BRIGHT: f64 = 50.0;
+/// The flat top of a saturated star looks wider than this, in pixels.
+const WIDEST: f64 = 20.0;
 /// Where fewer stars than this are bright, their peaks may be this low.
 const ENOUGH: usize = 50;
 const DIM: f64 = 10.0;
@@ -164,6 +166,7 @@ pub fn width(image: ArrayView2<f32>, noise: f64) -> Option<f64> {
                 .sum::<f64>();
             (peak > BRIGHT * noise && bend > 0.0).then(|| (2.0 / bend).sqrt())
         })
+        .filter(|width| *width < WIDEST)
         .collect();
     // Galaxies are wider and cosmic rays narrower, but neither all by the same.
     let near = |width: f64| widths.iter().filter(move |w| (*w / width).ln().abs() < 0.1);
@@ -310,5 +313,13 @@ mod tests {
         let stars = (0..80).map(|i| 0.65 + 0.06 * f64::from(i) / 80.0);
         let share = commonest(galaxies.chain(stars)).unwrap();
         assert!((share - 0.68).abs() < 0.02, "{share}");
+    }
+
+    #[test]
+    fn a_flat_top_has_no_width() {
+        let mut image = Array2::<f32>::zeros((80, 80));
+        image.slice_mut(ndarray::s![37..44, 37..44]).fill(999.999);
+        image[[40, 40]] = 1000.0;
+        assert_eq!(width(image.view(), 1.0), None);
     }
 }
