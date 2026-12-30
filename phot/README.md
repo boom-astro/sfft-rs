@@ -7,6 +7,7 @@ Light curves of supernovae and other transients in public images. It reads calib
 | Roman, Wide Field Instrument | calibrated (L2) images, `*_cal.asdf` | |
 | [ZTF](https://irsa.ipac.caltech.edu/ibe/docs/ztf) | exposures, `*_sciimg.fits`, and references, `*_refimg.fits` | the mask of each exposure, `*_mskimg.fits` |
 | [DECam](https://astroarchive.noirlab.edu) | InstCal images, `*_ooi_*.fits.fz` | the mask of each, `*_ood_*.fits.fz` |
+| [ATLAS](https://catch.astro.umd.edu) | cutouts of the exposures, 0.4° wide around the source | |
 
 ```
 $ forced-phot 264.251933 73.207569
@@ -24,8 +25,8 @@ Each command takes a line and is answered with a line of JSON, so that a program
 
 ## How a flux is measured
 
-1. **Sky.** Each image's sky is measured in cells over the whole detector and subtracted. For ZTF and DECam its scatter is the noise, with the noise of the sources' own light from the gain; Roman's files have the noise of each pixel.
-2. **PSF.** Bright, isolated stars of the detector give its PSF, as a smooth curve on a grid finer than the pixels. ZTF and DECam use the 100 stars nearest to the source, because stars change across their detectors. It takes 12 stars, which give fluxes within 1% of those with 50 or 150; where few are bright, fainter ones count too.
+1. **Sky.** Each image's sky is measured in cells over the whole detector and subtracted. For ZTF, DECam and ATLAS its scatter is the noise, with the noise of the sources' own light from the gain; Roman's files have the noise of each pixel.
+2. **PSF.** Bright, isolated stars of the detector give its PSF, as a smooth curve on a grid finer than the pixels. ZTF, DECam and ATLAS use the 100 stars nearest to the source, because stars change across their detectors. It takes 12 stars, which give fluxes within 1% of those with 50 or 150; where few are bright, fainter ones count too.
 3. **Same sky.** The same stars tell whether another image shows the same place, by how much their coordinates differ, and whether their zero points agree. A template that does not match is not used, and pointing errors are taken out.
 4. **Subtraction.** The part of the image around the source is aligned, matched and subtracted with a small kernel, which for ZTF and DECam varies over the field. It is fitted to sources without saturated stars, and not to the transient itself. Roman's stars are too sharp to be aligned without a trace, so those of the template near the source are measured there and taken out of both images first, each with its own PSF.
 5. **Flux.** The PSF is fitted at the position in the difference. If a source is detected there with a signal-to-noise ratio of 10 or more, all images are measured at its centre. If not, they are measured at the star of the templates within a pixel of the position, if there is one. When another filter shows where the source is, give that position followed by `known`, and the star is not used. Fluxes against several templates are averaged, and so are their errors, because they share the exposure's noise. Where a star was taken out, 2% of its flux is added to the error.
@@ -42,6 +43,8 @@ A zero point holds for a certain part of a star's light, and the PSF is scaled t
 - **ZTF**: the flux of IPAC's PSF fits, which the header compares with the light within 7 pixels.
 - **DECam**: all of it. NOIRLab does not say so, and it is not quite right: in one r-band image, 464 stars on ten detectors came out 0.059 mag brighter than in DES DR2, by the same amount at every brightness and colour and with a scatter of 0.013 mag between detectors. Compare fluxes with a catalogue before you rely on them to better than this. The versions for the Legacy Surveys (`_ls9`, `_ls10`) have no zero point and are refused; take `_v1`, `_v2` or `_vx`.
 
+- **ATLAS**: all of it. The files have no masks, so a cosmic ray on the source is not noticed.
+
 The fluxes have no colour corrections.
 
 ## How well it works
@@ -52,6 +55,8 @@ Real stars were dimmed and added to real images at empty places, and measured ag
 |---|---|
 | ZTF, three nights, 27 stars | 1.005, 1.002 and 0.993 |
 | DECam, one pair, 12 stars | 0.990 |
+
+For ATLAS, the fluxes of 14 transients are 1.01 times those of the [ATLAS forced photometry server](https://fallingstar-data.com/forcedphot), with a scatter of 0.05. Where there is no transient, those of 19 places scatter 10% less than the server's.
 
 A ZTF light curve of five nights takes 9 s on one core and 0.6 GB of memory.
 

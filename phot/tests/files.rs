@@ -1,4 +1,4 @@
-//! What is read from the files of ZTF and DECam.
+//! What is read from the files of ZTF, DECam and ATLAS.
 
 use std::path::PathBuf;
 
@@ -58,6 +58,19 @@ fn the_decam_detector_with_the_position_is_read() {
     }
     let elsewhere = open(name, [316.85, -66.0]).err().unwrap().to_string();
     assert_eq!(elsewhere, "the position is not on the image");
+}
+
+#[test]
+fn an_atlas_zero_point_is_for_units_per_second() {
+    let image = open("02a58995o0131o.fits", [137.0, 14.7]).unwrap();
+    assert_eq!(image.band, "ATLAS_o");
+    assert_eq!(image.data[[7, 0]], 1007.0);
+    assert_eq!(missing(&image), [(2, 4)]);
+    assert!((image.mjd - (58995.25 + 15.0 / 86400.0)).abs() < 1e-9);
+    assert!((image.njy - 10_f64.powf(0.4 * (31.4 - 22.5)) / 30.0).abs() < 1e-9);
+    assert!(gain(&image) == 2.05 && image.light == Light::All);
+    let at = image.wcs.pixel([137.0, 14.7 + 5.17e-4 * 4.0]).unwrap();
+    assert!((at[0] - 9.0).hypot(at[1] - 7.0) < 1e-3, "{at:?}");
 }
 
 #[test]
