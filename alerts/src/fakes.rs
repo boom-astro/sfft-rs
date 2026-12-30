@@ -11,6 +11,10 @@ const LIT: [f64; 2] = [30.0, 300.0];
 /// that a pixel counts for.
 const HOST: [f32; 2] = [5.0, 100.0];
 
+/// How much a pixel of a star differs from its PSF usually and at the most, over its
+/// light. More is of other sources.
+const OWN: [f64; 2] = [0.1, 0.3];
+
 /// A source that is not there, to test what is found.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Fake {
@@ -21,6 +25,10 @@ pub struct Fake {
     /// If given, all images from this date (MJD) on have the source, references too.
     #[serde(default)]
     pub since: Option<f64>,
+    /// If given, it is a change of a star with this flux in nanojanskys, and looks like
+    /// the star does in the image.
+    #[serde(default)]
+    pub star: Option<f64>,
 }
 
 /// Chooses sources for a test with fluxes between two values, evenly in their
@@ -76,17 +84,19 @@ pub fn choose(image: &Exposure, count: usize, flux: [f64; 2], name: &str) -> Vec
             sky: image.wcs.sky(at),
             flux: if gone { -bright } else { bright },
             since: None,
+            star: None,
         });
     }
     fakes
 }
 
-/// Chooses changes of the stars of an image for a test: by 5 to 100% of their light, evenly
-/// in its logarithm, with as many bright stars as faint ones. Half of them get fainter.
+/// Chooses changes of the stars of an image for a test: by 0.05 to 10 times their light,
+/// evenly in its logarithm, with as many bright stars as faint ones. Half of them get
+/// fainter. None gets brighter than the brightest star that is measured.
 pub fn vary(image: &Exposure, count: usize, name: &str) -> Vec<Fake> {
     const CLEAR: f64 = 20.0;
     const APART: f64 = 40.0;
-    const CHANGE: [f64; 2] = [0.05, 1.0];
+    const CHANGE: [f64; 2] = [0.05, 10.0];
     let shape = Shape::new(&image.psf);
     let variance = image.error.mapv(|e| e * e);
     let star = |at: &[f64; 2]| {
@@ -96,6 +106,7 @@ pub fn vary(image: &Exposure, count: usize, name: &str) -> Vec<Fake> {
     };
     let stars: Vec<([f64; 2], f64)> = image.sources.par_iter().filter_map(star).collect();
 
+    let brightest = stars.iter().map(|(_, flux)| *flux).fold(0.0, f64::max);
     let mut random = Random::new(name);
     let mut order: Vec<(f64, usize)> = (0..stars.len()).map(|i| (random.uniform(), i)).collect();
     order.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -119,12 +130,14 @@ pub fn vary(image: &Exposure, count: usize, name: &str) -> Vec<Fake> {
             continue;
         }
         chosen.push(at);
-        let part = CHANGE[0] * (CHANGE[1] / CHANGE[0]).powf(random.uniform());
+        let most = (brightest / light - 1.0).clamp(2.0 * CHANGE[0], CHANGE[1]);
+        let part = CHANGE[0] * (most / CHANGE[0]).powf(random.uniform());
         let fainter = random.uniform() < 0.5;
         fakes.push(Fake {
             sky: image.wcs.sky(at),
             flux: if fainter { -part * light } else { part * light },
             since: None,
+            star: Some(light),
         });
     }
     fakes
@@ -161,7 +174,18 @@ pub fn add_fakes(image: &mut Exposure, fakes: &[Fake], name: &str, new: bool) {
             let Some(p) = on(p[0], ny).zip(on(p[1], nx)) else {
                 continue;
             };
-            let light = fake.flux.abs() * share;
+            let light = match fake.star {
+                Some(star) => {
+                    let known = (star * share).max(0.0);
+                    let [usual, most] = OWN.map(|part| part * known);
+                    let error = f64::from(image.error[p]);
+                    // Noise is not of the star.
+                    let sure = usual.powi(2) / (usual.powi(2) + error.powi(2));
+                    let own = (f64::from(image.image[p]) - known) * sure;
+                    fake.flux.abs() / star * (known + own.clamp(-most, most))
+                }
+                None => fake.flux.abs() * share,
+            };
             let variance = (light * photon).max(0.0);
             image.image[p] += (light + variance.sqrt() * random.normal()) as f32;
             let error = f64::from(image.error[p]);
