@@ -134,7 +134,8 @@ pub fn light_curve(
             let Exposure { psf, camera, .. } = placed.exposure;
             let near = placed.at(position)?;
             let at = pair.around.center(psf, near, camera.farthest)?;
-            Some(placed.sky(at))
+            let (flux, error) = pair.flux(psf, at)?;
+            (flux >= CENTRED * error).then(|| placed.sky(at))
         });
     let found = found.or_else(|| {
         let stars = measured.iter().filter_map(|placed| placed.star(position));
