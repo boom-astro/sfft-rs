@@ -65,6 +65,18 @@ impl Blocks {
         }
     }
 
+    /// Blocks that each give about `step` pixels a side of the result, for filters
+    /// that differ from block to block.
+    pub fn tiles(shape: [usize; 2], reach: usize, step: usize) -> Self {
+        let fft = Fft2::new(shape.map(|n| even_fast_size(n.min(step) + 2 * reach)));
+        Blocks {
+            shape,
+            step: [fft.n0, fft.n1].map(|n| n - 2 * reach),
+            lead: reach,
+            fft,
+        }
+    }
+
     /// For images that wrap around at their edges.
     pub fn periodic(shape: [usize; 2]) -> Self {
         Blocks {
@@ -92,18 +104,7 @@ impl Blocks {
             return self.convolve_at_once(parts);
         }
         let mut out = Array2::from_elem((self.shape[0], self.shape[1]), Q::from_value(0.0));
-        let mut blocks: Vec<([usize; 2], ArrayViewMut2<Q>)> = Vec::new();
-        for (i, mut band) in out.axis_chunks_iter_mut(Axis(0), self.step[0]).enumerate() {
-            let mut start = 0;
-            while !band.is_empty() {
-                let width = self.step[1].min(band.ncols());
-                let (block, rest) = band.split_at(Axis(1), width);
-                blocks.push(([i * self.step[0], start], block));
-                band = rest;
-                start += width;
-            }
-        }
-        blocks.into_par_iter().for_each_init(
+        self.cut(&mut out).into_par_iter().for_each_init(
             || (self.fft.work(), Vec::new(), Vec::new()),
             |(work, sum, part), (start, mut out)| {
                 let mut empty = true;
@@ -121,16 +122,11 @@ impl Blocks {
                 if empty {
                     return;
                 }
-                self.fft.inverse_rows(sum, work, |y, row| {
-                    if let Some(y) = y.checked_sub(self.lead)
-                        && y < out.nrows()
-                    {
-                        let row = &row[self.lead..self.lead + out.ncols()];
-                        out.row_mut(y)
-                            .iter_mut()
-                            .zip(row)
-                            .for_each(|(o, v)| *o = Q::from_value(*v));
-                    }
+                self.rows(sum, work, out.dim(), 0, |y, row| {
+                    out.row_mut(y)
+                        .iter_mut()
+                        .zip(row)
+                        .for_each(|(o, v)| *o = Q::from_value(*v));
                 });
             },
         );
@@ -164,9 +160,61 @@ impl Blocks {
             .mapv(Q::from_value)
     }
 
+    /// An image cut into the parts that the blocks give, each with its first pixel.
+    pub fn cut<'a, Q>(&self, image: &'a mut Array2<Q>) -> Vec<([usize; 2], ArrayViewMut2<'a, Q>)> {
+        let mut parts = Vec::new();
+        for (i, mut band) in image
+            .axis_chunks_iter_mut(Axis(0), self.step[0])
+            .enumerate()
+        {
+            let mut start = 0;
+            while !band.is_empty() {
+                let width = self.step[1].min(band.ncols());
+                let (part, rest) = band.split_at(Axis(1), width);
+                parts.push(([i * self.step[0], start], part));
+                band = rest;
+                start += width;
+            }
+        }
+        parts
+    }
+
+    /// The first pixel and the shape of the part of the image that each block gives.
+    pub fn parts(&self) -> Vec<([usize; 2], (usize, usize))> {
+        let along = |axis: usize| (0..self.shape[axis]).step_by(self.step[axis]);
+        let size = |start: usize, axis: usize| self.step[axis].min(self.shape[axis] - start);
+        along(0)
+            .flat_map(|y| along(1).map(move |x| ([y, x], (size(y, 0), size(x, 1)))))
+            .collect()
+    }
+
+    /// The number, in the order of [`cut`](Self::cut), of the part that holds a
+    /// pixel.
+    pub fn part_of(&self, [y, x]: [usize; 2]) -> usize {
+        y / self.step[0] * self.shape[1].div_ceil(self.step[1]) + x / self.step[1]
+    }
+
+    /// Transforms a block back and hands over the rows of its part of the image,
+    /// which has this shape, with `margin` more pixels on each side.
+    pub fn rows(
+        &self,
+        spectrum: &mut Spectrum,
+        work: &mut Work,
+        (ny, nx): (usize, usize),
+        margin: usize,
+        mut take: impl FnMut(usize, &[f64]),
+    ) {
+        let first = self.lead - margin;
+        self.fft.inverse_rows(spectrum, work, |y, row| {
+            if let Some(y) = y.checked_sub(first).filter(|y| *y < ny + 2 * margin) {
+                take(y, &row[first..first + nx + 2 * margin]);
+            }
+        });
+    }
+
     /// Transforms the block around the pixels from `start` on; false when the
     /// image is zero there.
-    fn block<P: Pixel>(
+    pub fn block<P: Pixel>(
         &self,
         image: ArrayView2<P>,
         start: [usize; 2],

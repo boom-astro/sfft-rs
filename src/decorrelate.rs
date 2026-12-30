@@ -7,7 +7,7 @@ use crate::subtract::{fill, fill_in_place, keep_missing};
 use crate::{Error, Pixel};
 
 /// The grid on which the reach of the decorrelating filter is found.
-const PROBE: usize = 256;
+pub(crate) const PROBE: usize = 256;
 /// A filter that reaches farther than this many pixels is applied to the whole
 /// image at once.
 const MAX_REACH: usize = 96;
@@ -319,7 +319,7 @@ fn filtered(fft: &Fft2, spectrum: &Spectrum, filter: &[f64]) -> Array2<f64> {
 }
 
 /// The pixels around the origin of a periodic grid, `side` along each axis.
-fn stamp(grid: &Array2<f64>, side: usize) -> Array2<f64> {
+pub(crate) fn stamp(grid: &Array2<f64>, side: usize) -> Array2<f64> {
     let ((n0, n1), half) = (grid.dim(), side / 2);
     Array2::from_shape_fn((side, side), |(y, x)| {
         grid[[(y + n0 - half) % n0, (x + n1 - half) % n1]]

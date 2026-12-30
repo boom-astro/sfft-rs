@@ -21,6 +21,22 @@ difference.psf(psf)  # the PSF of a transient in the difference
 
 A GPU is used if there is one. `sfft_rs.set_device("cpu")` or `"gpu"` changes that for every call, and `subtract(..., device="gpu:1")` for one. `subtract` lets other Python threads run, so that a few threads can keep a GPU busy while they read images.
 
+## ZOGY
+
+`subtract_zogy` is the method of Zackay, Ofek & Gal-Yam (2016). It fits no kernel, and needs accurate PSFs: when they are 5% too wide, bright sources keep about 5% of their light.
+
+```python
+d = sfft_rs.subtract_zogy(science, reference)
+d.scale, d.background, d.shift  # fitted, unless given as a sfft_rs.Calibration
+d.corrected_score  # the image in which to look for transients, in units of its noise
+d.flux_at(y, x)  # the flux and its error, in science counts
+d.covered  # the part of a source's light that would be on pixels with a value
+
+sfft_rs.find_transients(d, psf)  # also works with this difference
+```
+
+`psfs` takes PSFs that vary over the images, as a grid of stamps for each.
+
 ## Images with few sources
 
 With a few dozen sources or fewer, as in small fields away from the Milky Way, one that changed can pull the fit even though it is repeated. A transient on a galaxy a few times brighter than itself then loses light. When the position is known, leave it out, and compare with a fit that has it:

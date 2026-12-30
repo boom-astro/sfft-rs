@@ -10,6 +10,7 @@ A reference image is convolved with a kernel that varies over the field, so that
 - Per-pixel weights. Masked and missing pixels stay out of the fit, instead of entering it as zeros.
 - A penalty on rough kernels, and the error of the flux scale for given noise.
 - Alignment through the sky coordinates of the two images (TAN, TAN-SIP and TPV headers, or any function that maps positions), with bilinear or Lanczos interpolation of the images and the PSFs.
+- [ZOGY](https://doi.org/10.3847/0004-637X/830/1/27), the subtraction of Zackay, Ofek & Gal-Yam (2016), as a second method.
 - Matching of the PSFs by convolving each image with the other's, and removal of the noise correlation that this leaves in the difference, with its variance and its PSF.
 - The choice of the pixels to fit: the sources of each image, without saturated stars and without any others that you name.
 - A repeated fit without what changed between the images, so that a supernova on a galaxy does not pull the fit and lose light to it.
@@ -21,7 +22,7 @@ A reference image is convolved with a kernel that varies over the field, so that
 - A check of the difference, whole or part by part: the share of their light that bright sources leave in it.
 - Reading of FITS images, also those compressed in tiles with Rice, PLIO or gzip.
 
-The PSFs and the noise are taken to be the same over the whole image. Still to come: PSFs that vary over the image.
+SFFT takes the PSFs and the noise to be the same over the whole image; ZOGY can take them as they vary.
 
 ## Light curves from Roman, ZTF and DECam images
 
@@ -93,6 +94,24 @@ The two convolutions already match the PSFs, so a `half_width` of 1 or 2 is enou
 
 `examples/subtract.rs` and `examples/pair.rs` do the same for images in `.npy` and `.npz` files.
 
+### ZOGY
+
+`subtract_zogy` does without a fitted kernel. It takes the PSFs of the two images as they are given, and makes the difference and the score that find the faintest transients. It suits images with few or no sources to fit a kernel to, or whose PSFs are known well. It does not suit images whose PSFs are uncertain: with accurate PSFs both methods leave about 1% of the light of bright sources in images of ZTF and DECam, but when the PSFs are 5% too wide ZOGY leaves about 5%, and SFFT hardly changes.
+
+```rust
+use sfft::{Zogy, subtract_zogy};
+
+// Fits the flux scale, the background and a small shift, unless `calibration` gives them.
+let d = subtract_zogy(&Zogy::default(), &science, &reference, Some(&to_reference), Interpolation::Lanczos3)?;
+println!("{:?}", d.calibration);
+// The image in which to look for transients, in units of its noise with that of the sources.
+let score = d.corrected_score.view();
+// In science counts, as from `psf_flux` on the difference of `subtract_pair`.
+let (flux, error) = d.flux_at([y, x]).ok_or("no value there")?;
+// How much of a source's light would be on pixels with a value.
+let covered = d.covered.view();
+```
+
 ### On a GPU
 
 `cuda::Gpu::subtract_pair` does the same on an NVIDIA GPU, with the feature `cuda`. The CUDA code is in [`cuda`](cuda), a library that is looked for when the program runs, so that one build serves machines with and without a GPU. `make -C cuda` builds it with the CUDA toolkit; give its path in `SFFT_CUDA_LIBRARY`. To use it, a machine needs only the NVIDIA driver.
@@ -105,6 +124,7 @@ A pair of 4094 × 2046 pixels (one CCD of DECam) takes 0.15 s on an RTX A5000 an
 
 ```python
 difference = sfft_rs.subtract(science, reference, half_width=1, device="gpu")
+difference = sfft_rs.subtract_zogy(science, reference)
 ```
 
 ### Containers
@@ -119,4 +139,4 @@ difference = sfft_rs.subtract(science, reference, half_width=1, device="gpu")
 
 ## Citation and license
 
-Please cite Hu et al. 2022, ApJ, 936, 157, for the algorithm. MIT license; SFFT is copyright its author under the same license.
+Please cite Hu et al. 2022, ApJ, 936, 157, for the algorithm, and Zackay, Ofek & Gal-Yam 2016, ApJ, 830, 27, for ZOGY. MIT license; SFFT is copyright its author under the same license.

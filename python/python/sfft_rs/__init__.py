@@ -15,7 +15,7 @@ import os
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 
@@ -23,15 +23,17 @@ _library = Path(__file__).with_name("libsfft_cuda.so")
 if _library.exists():
     os.environ.setdefault("SFFT_CUDA_LIBRARY", str(_library))
 
-from ._native import Difference, Gpu, device_count
+from ._native import Difference, Gpu, ZogyDifference, device_count
 from ._native import Stack as _Stack
 from ._native import check_transients as _check_transients
 from ._native import find_cosmic_rays as _find_cosmic_rays
 from ._native import find_sources as _find_sources
 from ._native import subtract as _subtract
+from ._native import subtract_zogy as _subtract_zogy
 from .errors import FitError, GpuError, InputError, SfftError
 
 __all__ = [
+    "Calibration",
     "Difference",
     "Exposure",
     "FitError",
@@ -40,6 +42,7 @@ __all__ = [
     "Layer",
     "SfftError",
     "Stack",
+    "ZogyDifference",
     "check_transients",
     "device_count",
     "find_cosmic_rays",
@@ -48,6 +51,7 @@ __all__ = [
     "get_device",
     "set_device",
     "subtract",
+    "subtract_zogy",
 ]
 
 _device = None
@@ -151,6 +155,12 @@ def find_cosmic_rays(image, variance, psf):
     )
 
 
+def _is_lanczos(interpolation):
+    if interpolation not in ("bilinear", "lanczos"):
+        raise ValueError(f"unknown interpolation {interpolation!r}: choose 'bilinear' or 'lanczos'")
+    return interpolation == "lanczos"
+
+
 def subtract(
     science,
     reference,
@@ -177,8 +187,7 @@ def subtract(
     than ``change_sigma`` times the noise and ``change_share`` of the light there.
     With ``change_sigma=None`` there is one fit, to all pixels.
     """
-    if interpolation not in ("bilinear", "lanczos"):
-        raise ValueError(f"unknown interpolation {interpolation!r}: choose 'bilinear' or 'lanczos'")
+    lanczos = _is_lanczos(interpolation)
     number = _parse(device or get_device())
     return _subtract(
         science._native(),
@@ -187,9 +196,59 @@ def subtract(
         kernel_degree,
         scale_degree,
         background_degree,
-        interpolation == "lanczos",
+        lanczos,
         None if change_sigma is None else (change_sigma, change_share),
         None if number is None else _gpu(number),
+    )
+
+
+class Calibration(NamedTuple):
+    """How a reference compares with a science image on the same pixels."""
+
+    #: Science counts per reference count.
+    scale: float
+    #: The sky of the science image above that of the scaled reference.
+    background: float = 0.0
+    #: ``(y, x)`` in the aligned reference of a source, from where the science image has it.
+    shift: tuple = (0.0, 0.0)
+
+
+def subtract_zogy(
+    science,
+    reference,
+    *,
+    calibration=None,
+    position_error=0.03,
+    part=512,
+    psfs=(None, None),
+    interpolation="lanczos",
+):
+    """Subtract a reference from a science image with ZOGY, on the CPU.
+
+    This is the method of Zackay, Ofek & Gal-Yam (2016). It takes the PSFs as they
+    are given instead of fitting a kernel: when they are 5% too wide, bright sources
+    keep about 5% of their light.
+
+    The flux scale, the background and the shift between the images are fitted to
+    the sources that both have, unless a ``Calibration`` gives them. The noise is
+    that of the variances, not ``sky_sigma``. ``position_error`` is that of a star in
+    each image, in pixels along each axis; it keeps the flanks of bright stars from
+    being taken for transients in ``corrected_score``.
+
+    Parts of the image about ``part`` pixels a side each get filters for their own
+    noise and PSFs. For PSFs that vary, ``psfs`` holds an array for the science image
+    and one for the reference, or None for the PSF of the ``Exposure``. An array has
+    the shape ``(rows, columns, side, side)``, with a PSF for the centre of each of
+    ``rows`` by ``columns`` equal parts of the image.
+    """
+    return _subtract_zogy(
+        science._native(),
+        reference._native(),
+        calibration,
+        position_error,
+        part,
+        [None if v is None else np.asarray(v, np.float64) for v in psfs],
+        _is_lanczos(interpolation),
     )
 
 
@@ -197,7 +256,7 @@ def subtract(
 class Layer:
     """A difference in a ``Stack``."""
 
-    difference: Difference
+    difference: Difference | ZogyDifference
     #: The PSF of its science image.
     psf: np.ndarray
     #: The header of its science image. Not needed when all layers have the same pixels.
