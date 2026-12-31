@@ -403,6 +403,10 @@ pub fn stack(
         return Ok(None);
     }
     let sum = Sum::new(layers, plate);
+    // The corner of an image may reach into the cell without a pixel that has a value.
+    let Some(noise) = middle(sum.error.iter().copied()) else {
+        return Ok(None);
+    };
     let peaks = sum.peaks(threshold as f32);
     let found = peaks.par_iter().filter_map(|&at| sum.measure(at, least));
     let mut candidates: Vec<Candidate> = found
@@ -434,7 +438,7 @@ pub fn stack(
         exposure_time: None,
         plate: sum.plate.clone(),
         depth: 0.0,
-        noise: f64::from(middle(sum.error.iter().copied()).unwrap_or(1.0)),
+        noise: f64::from(noise),
         references: Vec::new(),
         covered: sum.flux.iter().filter(|v| v.is_finite()).count() as f64 / sum.flux.len() as f64,
         rays_marked: true,

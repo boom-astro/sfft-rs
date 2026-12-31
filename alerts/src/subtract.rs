@@ -7,6 +7,7 @@ use skydiff::Mapping;
 use crate::blend::Blend;
 use crate::points::{self, Change, Frame};
 use crate::polish::Missed;
+use crate::sample::chosen;
 use crate::scene::{Earlier, Likeness, Scene};
 use crate::{Error, Shape};
 
@@ -420,16 +421,20 @@ fn inexact(
     change: &Array2<f32>,
     sources: ArrayView2<bool>,
 ) -> f32 {
-    let mut left: Vec<(f32, f32, f32)> = sources
+    const MOST: usize = 1_000_000;
+    let steep: Vec<(usize, usize)> = sources
         .indexed_iter()
         .filter(|(p, source)| **source && image[*p].is_finite())
-        .map(|(p, _)| (image[p].powi(2), variance[p], change[p].powi(2)))
-        .filter(|(_, variance, change)| *change > 100.0 * variance)
+        .map(|(p, _)| p)
+        .filter(|&p| change[p].powi(2) > 100.0 * variance[p])
         .collect();
-    if left.len() < 100 {
+    if steep.len() < 100 {
         return 0.1;
     }
-    left.truncate(1_000_000);
+    let some = steep.iter().filter(|&&p| chosen(p, MOST, steep.len()));
+    let left: Vec<(f32, f32, f32)> = some
+        .map(|&p| (image[p].powi(2), variance[p], change[p].powi(2)))
+        .collect();
     let (mut low, mut high) = (0.0_f32, 1.0);
     for _ in 0..20 {
         let share = (low + high) / 2.0;
@@ -510,18 +515,18 @@ impl Alike {
         const USUAL: f32 = 4.0;
         // A few hundred sources still show a tenth of the variance.
         const LEAST: f32 = 0.1;
+        let pixel = |at: [f64; 2]| (at[0].round() as usize, at[1].round() as usize);
         let bright: Vec<([f64; 2], f32)> = science
             .sources
             .iter()
             .filter_map(|&at| {
-                let p = at.map(|v| v.round() as usize);
-                let (own, variance) = (*doubt.get(p)?, *variance.get(p)?);
+                let (own, variance) = (*doubt.get(pixel(at))?, *variance.get(pixel(at))?);
                 (own > LEAST * variance).then_some((at, own))
             })
             .collect();
         let mut left: Vec<Remainder> = bright
             .par_iter()
-            .step_by(bright.len().div_ceil(MOST).max(1))
+            .filter(|(at, _)| chosen(pixel(*at), MOST, bright.len()))
             .filter_map(|&(at, own)| {
                 let (flux, known, more) =
                     shape.fit_pair_errors(image.view(), variance.view(), doubt.view(), at)?;

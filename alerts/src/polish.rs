@@ -3,6 +3,8 @@
 use ndarray::{Array2, ArrayView2, Axis, Zip};
 use rayon::prelude::*;
 
+use crate::sample::chosen;
+
 /// Each pixel of a source changes those up to this far from it, by parts that change across
 /// the image as a polynomial of the second degree.
 const HALF: usize = 2;
@@ -11,7 +13,7 @@ const TAPS: usize = ACROSS * ACROSS;
 const SHAPES: usize = 6;
 const UNKNOWNS: usize = TAPS * SHAPES;
 const N: usize = UNKNOWNS + 1;
-/// The most pixels that are fitted.
+/// About the most pixels that are fitted.
 const MOST: usize = 150_000;
 /// They are fitted with this error of their light on top of their noise, and left out
 /// beyond this many times both.
@@ -57,10 +59,7 @@ impl Missed {
         for r in row_pixels {
             pixels.extend(r);
         }
-        let step = pixels.len().div_ceil(MOST).max(1);
-        if step > 1 {
-            pixels = pixels.into_iter().step_by(step).collect();
-        }
+        pixels.retain(|&p| chosen(p, MOST, total_px));
         let mut parts = vec![0.0; UNKNOWNS];
         for _ in 0..ROUNDS {
             let used: Vec<(usize, usize)> = pixels

@@ -379,6 +379,13 @@ fn a_source_too_faint_for_an_image_becomes_an_alert_of_a_stack() {
     let best = (1.0_f64 / 8.0 + 1.0 / 4.0).sqrt() / (1.0_f64 + 1.0 / 4.0).sqrt();
     let share = found.error / images[0].depth / best;
     assert!((0.9..1.3).contains(&share), "{share}");
+    for i in 0..9 {
+        let [dy, dx] = [i / 3, i % 3].map(|k| 0.1 * f64::from(k - 1));
+        let near = Cell::of([sky[0] + dx, sky[1] + dy]);
+        let beside = stack([&images, &[]], near, [61_374.0, 8.0], (3, 5.0)).unwrap();
+        let depth = beside.map(|pack| pack.header.depth);
+        assert!(depth.is_none_or(f64::is_finite), "{near:?}: {depth:?}");
+    }
     let span = found.span.as_ref().unwrap();
     assert_eq!((span.images, span.places), (8, 8));
     assert!(

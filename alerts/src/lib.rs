@@ -29,6 +29,7 @@ mod plan;
 mod plate;
 mod points;
 mod polish;
+mod sample;
 mod scene;
 mod score;
 mod shape;

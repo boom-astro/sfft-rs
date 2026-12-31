@@ -1,4 +1,5 @@
-use ndarray::Array2;
+use std::sync::OnceLock;
+
 use serde::{Deserialize, Serialize};
 
 /// The FWHM in pixels that RAPID gives to DAOFIND, and the diameter of its aperture.
@@ -30,23 +31,33 @@ impl Look {
         scale: f64,
     ) -> Option<Look> {
         let light = |step| value(step).map_or(0.0, |(v, _)| v);
-        let kernel = Kernel::new();
+        // Cache the 11x11 patch read by DAOFIND (center in -1..=1, shape in -2..=2, kernel in -2..=2).
+        const PAD: isize = 5;
+        const PATCH: usize = 2 * PAD as usize + 1;
+        let patch: [[f64; PATCH]; PATCH] = std::array::from_fn(|y| {
+            std::array::from_fn(|x| light([y as isize - PAD, x as isize - PAD]))
+        });
+        let cached = |[y, x]: [isize; 2]| patch[(y + PAD) as usize][(x + PAD) as usize];
+        let kernel = Kernel::cached();
         let steps = (-1..=1).flat_map(|y| (-1..=1).map(move |x| [y, x]));
-        let top = steps.fold(([0; 2], kernel.convolve(&light, [0; 2])), |best, step| {
-            let v = kernel.convolve(&light, step);
+        let top = steps.fold(([0; 2], kernel.convolve(&cached, [0; 2])), |best, step| {
+            let v = kernel.convolve(&cached, step);
             if v > best.1 { (step, v) } else { best }
         });
-        let (sharpness, roundness) = kernel.shape(&light, top.0);
-        let [flux, error] = aperture(value, offset)?;
-        let [share, _] = aperture(&|step| Some((star(step), 0.0)), offset)?;
+        let (sharpness, roundness) = kernel.shape(&cached, top.0);
+        let shares = aperture_shares(offset);
+        let [flux, error] = apply_aperture(&shares, value)?;
+        let [share, _] = apply_aperture(&shares, &|step| Some((star(step), 0.0)))?;
         let look = Look {
             sharpness,
             roundness,
             moments: moments(&light, offset, scale),
             aperture: [flux / share, error / share],
         };
-        let shape = [&look.roundness[..], &look.moments, &look.aperture].concat();
-        let known = shape.iter().chain([&look.sharpness]).all(|v| v.is_finite());
+        let known = look.sharpness.is_finite()
+            && look.roundness.iter().all(|v| v.is_finite())
+            && look.moments.iter().all(|v| v.is_finite())
+            && look.aperture.iter().all(|v| v.is_finite());
         known.then_some(look)
     }
 }
@@ -67,6 +78,11 @@ fn sum(values: &Box5) -> f64 {
 }
 
 impl Kernel {
+    fn cached() -> &'static Kernel {
+        static KERNEL: OnceLock<Kernel> = OnceLock::new();
+        KERNEL.get_or_init(Kernel::new)
+    }
+
     fn new() -> Kernel {
         let sigma = FWHM / (8.0 * 2_f64.ln()).sqrt();
         let gauss = boxed(|y, x| (-0.5 * (y * y + x * x) as f64 / (sigma * sigma)).exp());
@@ -158,40 +174,78 @@ pub fn parts(half: isize, offset: [f64; 2]) -> impl Iterator<Item = ([isize; 2],
 }
 
 fn moments(light: &dyn Fn([isize; 2]) -> f64, offset: [f64; 2], scale: f64) -> [f64; 3] {
-    let (mut all, mut first, mut second) = (0.0, [0.0; 2], [0.0; 3]);
     let half = (4.0 * scale).ceil() as isize + 1;
-    for (step, [y, x]) in parts(half, offset) {
-        let v = light(step) * (-0.5 * (y * y + x * x) / (scale * scale)).exp();
-        all += v;
-        first = [first[0] + v * x, first[1] + v * y];
-        second = [
-            second[0] + v * x * x,
-            second[1] + v * y * y,
-            second[2] + v * x * y,
-        ];
+    let side = (2 * half + 1) as usize;
+    let inv_2s2 = -0.5 / (scale * scale);
+    // The Gaussian window separates along y and x, so sum the 5 subpixel weights once per 1D index.
+    let weights_1d = |off: f64| -> Vec<[f64; 3]> {
+        (0..side)
+            .map(|idx| {
+                let d = idx as isize - half;
+                let (mut w0, mut w1, mut w2) = (0.0, 0.0, 0.0);
+                for i in 0..PARTS {
+                    let inner = (i as f64 + 0.5) / PARTS as f64 - 0.5;
+                    let c = d as f64 + inner - off;
+                    let w = (inv_2s2 * c * c).exp();
+                    w0 += w;
+                    w1 += w * c;
+                    w2 += w * c * c;
+                }
+                [w0, w1, w2]
+            })
+            .collect()
+    };
+    let wy = weights_1d(offset[0]);
+    let wx = weights_1d(offset[1]);
+    let (mut all, mut first, mut second) = (0.0, [0.0; 2], [0.0; 3]);
+    for (iy, &[wy0, wy1, wy2]) in wy.iter().enumerate() {
+        let sy = iy as isize - half;
+        for (ix, &[wx0, wx1, wx2]) in wx.iter().enumerate() {
+            let v = light([sy, ix as isize - half]);
+            let v_wy0 = v * wy0;
+            let v_wy1 = v * wy1;
+            all += v_wy0 * wx0;
+            first[0] += v_wy0 * wx1;
+            first[1] += v_wy1 * wx0;
+            second[0] += v_wy0 * wx2;
+            second[1] += v * wy2 * wx0;
+            second[2] += v_wy1 * wx1;
+        }
     }
     let [x, y] = first.map(|v| v / all);
     let [xx, yy, xy] = second.map(|v| v / all);
     [xx - x * x, yy - y * y, xy - x * y]
 }
 
-fn aperture(
-    value: &dyn Fn([isize; 2]) -> Option<(f64, f64)>,
-    offset: [f64; 2],
-) -> Option<[f64; 2]> {
-    let half = (DIAMETER / 2.0).ceil() as isize + 1;
-    let side = (2 * half + 1) as usize;
-    let mut shares = Array2::<f64>::zeros((side, side));
-    for (step, [y, x]) in parts(half, offset) {
-        if y.hypot(x) <= DIAMETER / 2.0 {
-            shares[step.map(|v| (v + half) as usize)] += 1.0 / (PARTS * PARTS) as f64;
+const APERTURE_HALF: isize = 3; // (DIAMETER / 2.0).ceil() as isize + 1
+const APERTURE_SIDE: usize = 2 * APERTURE_HALF as usize + 1;
+
+fn aperture_shares(offset: [f64; 2]) -> [[f64; APERTURE_SIDE]; APERTURE_SIDE] {
+    let mut shares = [[0.0; APERTURE_SIDE]; APERTURE_SIDE];
+    let r2 = (DIAMETER / 2.0) * (DIAMETER / 2.0);
+    let part_step = 1.0 / (PARTS * PARTS) as f64;
+    for (step, [y, x]) in parts(APERTURE_HALF, offset) {
+        if y * y + x * x <= r2 {
+            shares[(step[0] + APERTURE_HALF) as usize][(step[1] + APERTURE_HALF) as usize] +=
+                part_step;
         }
     }
+    shares
+}
+
+fn apply_aperture(
+    shares: &[[f64; APERTURE_SIDE]; APERTURE_SIDE],
+    value: &dyn Fn([isize; 2]) -> Option<(f64, f64)>,
+) -> Option<[f64; 2]> {
     let (mut flux, mut variance) = (0.0, 0.0);
-    for ((y, x), share) in shares.indexed_iter().filter(|(_, share)| **share > 0.0) {
-        let (v, var) = value([y as isize - half, x as isize - half])?;
-        flux += share * v;
-        variance += share * share * var;
+    for (y, row) in shares.iter().enumerate() {
+        for (x, &share) in row.iter().enumerate() {
+            if share > 0.0 {
+                let (v, var) = value([y as isize - APERTURE_HALF, x as isize - APERTURE_HALF])?;
+                flux += share * v;
+                variance += share * share * var;
+            }
+        }
     }
     Some([flux, variance.sqrt()])
 }
@@ -246,4 +300,33 @@ mod tests {
     }
     const SHARPNESS: f64 = 0.609_237_82;
     const ROUNDNESS: [f64; 2] = [-0.877_836_96, -0.369_846_96];
+
+    #[test]
+    fn separable_moments_match_pointwise() {
+        let offset = [0.27, -0.34];
+        let scale = 1.45;
+        let light = |[y, x]: [isize; 2]| {
+            let (dy, dx) = (y as f64 - offset[0], x as f64 - offset[1]);
+            100.0 * (-0.5 * (dy * dy / 1.1 + dx * dx / 2.3 + 0.3 * dy * dx)).exp()
+        };
+        let fast = moments(&light, offset, scale);
+        let half = (4.0 * scale).ceil() as isize + 1;
+        let (mut all, mut first, mut second) = (0.0, [0.0; 2], [0.0; 3]);
+        for (step, [y, x]) in parts(half, offset) {
+            let v = light(step) * (-0.5 * (y * y + x * x) / (scale * scale)).exp();
+            all += v;
+            first = [first[0] + v * x, first[1] + v * y];
+            second = [
+                second[0] + v * x * x,
+                second[1] + v * y * y,
+                second[2] + v * x * y,
+            ];
+        }
+        let [x, y] = first.map(|v| v / all);
+        let [xx, yy, xy] = second.map(|v| v / all);
+        let exact = [xx - x * x, yy - y * y, xy - x * y];
+        for (a, b) in fast.into_iter().zip(exact) {
+            assert!((a - b).abs() < 1e-12, "{a} vs {b}");
+        }
+    }
 }
