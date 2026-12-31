@@ -202,30 +202,186 @@ static __device__ double bilinear(const T* image, Shape shape, double y, double 
 }
 
 static __device__ void lanczos_weights(double t, double (&weights)[6]) {
-  double sum = 0;
+  double nearest = t < 0.5 ? 0.0 : 1.0;
+  double near = t - nearest;
+  if (fabs(near) < 1e-16) near = 1e-16;
+  double s, c;
+  sincos(near * (M_PI / 3.0), &s, &c);
+  constexpr double HALF_SQRT_3 = 0.86602540378443864676;
+  double half_s = -0.5 * s, side_c = HALF_SQRT_3 * c;
+  double sines[3];
+  if (nearest == 0.0) {
+    sines[0] = half_s + side_c;
+    sines[1] = half_s - side_c;
+    sines[2] = s;
+  } else {
+    sines[0] = s;
+    sines[1] = half_s + side_c;
+    sines[2] = half_s - side_c;
+  }
+  double sum = 0.0;
+#pragma unroll
   for (int i = 0; i < 6; i++) {
-    double d = t + 2 - i;
-    auto sinc = [](double v) { return v == 0 ? 1.0 : sinpi(v) / (M_PI * v); };
-    weights[i] = fabs(d) < 3 ? sinc(d) * sinc(d / 3) : 0.0;
+    double d = near + (nearest + 2.0 - i);
+    weights[i] = sines[i % 3] / (d * d);
     sum += weights[i];
   }
-  for (double& weight : weights) weight /= sum;
+  double inv_sum = 1.0 / sum;
+#pragma unroll
+  for (int i = 0; i < 6; i++) weights[i] *= inv_sum;
 }
 
 // For an image without missing pixels, whose edges go on beyond it.
 static __device__ double lanczos(const float* image, Shape shape, double y, double x) {
+  double fy = floor(y), fx = floor(x);
   double wy[6], wx[6];
-  lanczos_weights(y - floor(y), wy);
-  lanczos_weights(x - floor(x), wx);
-  double sum = 0;
-  for (int i = 0; i < 6; i++) {
-    int row = min(max(int(floor(y)) + i - 2, 0), shape.ny - 1);
-    for (int j = 0; j < 6; j++) {
-      int column = min(max(int(floor(x)) + j - 2, 0), shape.nx - 1);
-      sum += wy[i] * wx[j] * image[size_t(row) * shape.nx + column];
+  lanczos_weights(y - fy, wy);
+  lanczos_weights(x - fx, wx);
+  int y0 = int(fy) - 2, x0 = int(fx) - 2;
+  double sum = 0.0;
+  if (y0 >= 0 && y0 + 5 < shape.ny && x0 >= 0 && x0 + 5 < shape.nx) {
+#pragma unroll
+    for (int i = 0; i < 6; i++) {
+      const float* row = image + size_t(y0 + i) * shape.nx + x0;
+      double r = 0.0;
+#pragma unroll
+      for (int j = 0; j < 6; j++) r += wx[j] * double(row[j]);
+      sum += wy[i] * r;
+    }
+  } else {
+#pragma unroll
+    for (int i = 0; i < 6; i++) {
+      int row = min(max(y0 + i, 0), shape.ny - 1);
+      double r = 0.0;
+#pragma unroll
+      for (int j = 0; j < 6; j++) {
+        int col = min(max(x0 + j, 0), shape.nx - 1);
+        r += wx[j] * double(image[size_t(row) * shape.nx + col]);
+      }
+      sum += wy[i] * r;
     }
   }
   return sum;
+}
+
+// 2D-tiled reference alignment kernel for L1/L2 cache locality.
+static __global__ void align_2d(Shape from, Shape to, const float* image, const float* filled,
+                                const float* variance, const uint8_t* sources, const double* nodes,
+                                int nodes_y, int nodes_x, double share, float* to_image,
+                                float* to_variance, uint8_t* to_sources) {
+  int y_out = int(blockIdx.y) * 16 + int(threadIdx.y);
+  int x_out = int(blockIdx.x) * 16 + int(threadIdx.x);
+  if (y_out >= to.ny || x_out >= to.nx) return;
+  Cubic rows = cubic(y_out, nodes_y), columns = cubic(x_out, nodes_x);
+  double y = 0.0, x = 0.0;
+#pragma unroll
+  for (int a = 0; a < 4; a++) {
+#pragma unroll
+    for (int b = 0; b < 4; b++) {
+      const double* node = nodes + 2 * ((rows.first + a) * nodes_x + columns.first + b);
+      double weight = rows.weights[a] * columns.weights[b];
+      y += weight * node[0];
+      x += weight * node[1];
+    }
+  }
+  size_t i = size_t(y_out) * to.nx + x_out;
+  double value = bilinear(image, from, y, x);
+  to_image[i] = filled && isfinite(value) ? lanczos(filled, from, y, x) : value;
+  to_variance[i] = bilinear(variance, from, y, x);
+  to_sources[i] = bilinear(sources, from, y, x) >= share;
+}
+
+// Stage 1 of separable 2D DFT for a small centered kernel (`ky <= 64, kx <= 64`):
+// computes horizontal DFT `row_dft[v * ky + a]` for each column frequency `v in 0..nc`.
+static __global__ void kernel_dft_x(const double* k, int ky, int kx, int n1, int nc,
+                                    Complex* row_dft) {
+  int v = int(blockIdx.x) * blockDim.x + int(threadIdx.x);
+  int a = int(blockIdx.y);
+  if (v >= nc || a >= ky) return;
+  int hx = kx / 2;
+  double s, c;
+  sincos(-2.0 * M_PI * double(v) / double(n1), &s, &c);
+  const double* row = k + size_t(a) * kx;
+  double re = row[hx], im = 0.0;
+  double pr = 1.0, pi = 0.0;
+  for (int d = 1; d <= hx; d++) {
+    double nr = pr * c - pi * s;
+    double ni = pr * s + pi * c;
+    pr = nr;
+    pi = ni;
+    double v_pos = (hx + d < kx) ? row[hx + d] : 0.0;
+    double v_neg = (d <= hx) ? row[hx - d] : 0.0;
+    re += pr * (v_pos + v_neg);
+    im += pi * (v_pos - v_neg);
+  }
+  row_dft[size_t(v) * ky + a] = make_cuDoubleComplex(re, im);
+}
+
+// Stage 2 of separable 2D DFT (`ky <= 64`): evaluates vertical DFT into `out[u * nc + v]`
+// using shared-memory cached row spectra and vertical phases.
+static __global__ void kernel_dft_y(const Complex* row_dft, int ky, int n0, int nc, Complex* out) {
+  constexpr int MAX_K = 64;
+  __shared__ double s_re[16][MAX_K];
+  __shared__ double s_im[16][MAX_K];
+  __shared__ double ph_re[16][MAX_K];
+  __shared__ double ph_im[16][MAX_K];
+  int tx = int(threadIdx.x), ty = int(threadIdx.y);
+  int v = int(blockIdx.x) * 16 + tx;
+  int u = int(blockIdx.y) * 16 + ty;
+  int hy = ky / 2;
+  // Cooperatively load `row_dft[v, 0..ky]` for the 16 columns in this block.
+  if (v < nc) {
+    for (int a = ty; a < ky; a += 16) {
+      Complex z = row_dft[size_t(v) * ky + a];
+      s_re[tx][a] = z.x;
+      s_im[tx][a] = z.y;
+    }
+  }
+  // One thread per row computes the `ky` vertical phases for row `u`.
+  if (tx == 0 && u < n0) {
+    double s, c;
+    sincos(-2.0 * M_PI * double(u) / double(n0), &s, &c);
+    ph_re[ty][hy] = 1.0;
+    ph_im[ty][hy] = 0.0;
+    double pr = 1.0, pi = 0.0;
+    for (int d = 1; d <= hy; d++) {
+      double nr = pr * c - pi * s;
+      double ni = pr * s + pi * c;
+      pr = nr;
+      pi = ni;
+      if (hy + d < ky) {
+        ph_re[ty][hy + d] = pr;
+        ph_im[ty][hy + d] = pi;
+      }
+      if (d <= hy) {
+        ph_re[ty][hy - d] = pr;
+        ph_im[ty][hy - d] = -pi;
+      }
+    }
+  }
+  __syncthreads();
+  if (u >= n0 || v >= nc) return;
+  double re = 0.0, im = 0.0;
+  for (int a = 0; a < ky; a++) {
+    double zr = s_re[tx][a], zi = s_im[tx][a];
+    double wr = ph_re[ty][a], wi = ph_im[ty][a];
+    re += zr * wr - zi * wi;
+    im += zr * wi + zi * wr;
+  }
+  out[size_t(u) * nc + v] = make_cuDoubleComplex(re, im);
+}
+
+// Extracts squared kernel reach on a small periodic probe grid (`side x side`).
+static __global__ void probe_kernel_reach(const double* sq, int side, unsigned int* max_reach) {
+  size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  size_t n = size_t(side) * side;
+  if (i >= n) return;
+  double least = 1e-10 * fabs(sq[0]);
+  if (sq[i] > least) {
+    int y = int(i / side), x = int(i % side);
+    unsigned int r = unsigned(max(min(y, side - y), min(x, side - x)));
+    atomicMax(max_reach, r);
+  }
 }
 
 // Computes `BTILE x BTILE` lower-triangle normal-equation products for slice
@@ -584,8 +740,10 @@ struct SfftGpu {
   cudaStream_t stream = nullptr;
   cudaStream_t copy_stream = nullptr;
   cudaEvent_t ev_image = nullptr, ev_science = nullptr, ev_variance = nullptr;
+  cudaEvent_t ev_var_h2d = nullptr;
   cudaEvent_t ev_h2d[2] = {nullptr, nullptr};
   cudaEvent_t ev_d2h[2] = {nullptr, nullptr};
+  bool var_h2d_pending = false;
   std::map<std::pair<int, int>, Grid> grids;
   Buffer<char> work;
 
@@ -613,7 +771,8 @@ struct SfftGpu {
   Buffer<unsigned int> count_buf;
   Buffer<unsigned long long> refit_counts;
   Buffer<double> pair_totals;
-  Buffer<Complex> spectrum, total, kernel_spectra[2];
+  Buffer<Complex> spectrum, total, kernel_spectra[2], probe_spec[2], row_dft;
+  Buffer<double> probe_filter;
   Buffer<float> out, out_science, out_variance, smooth_light, smooth_difference;
   AllocatorState thrust_alloc;
 
@@ -630,6 +789,7 @@ struct SfftGpu {
     check(cudaEventCreateWithFlags(&ev_image, cudaEventDisableTiming));
     check(cudaEventCreateWithFlags(&ev_science, cudaEventDisableTiming));
     check(cudaEventCreateWithFlags(&ev_variance, cudaEventDisableTiming));
+    check(cudaEventCreateWithFlags(&ev_var_h2d, cudaEventDisableTiming));
     for (int k = 0; k < 2; k++) {
       check(cudaEventCreateWithFlags(&ev_h2d[k], cudaEventDisableTiming));
       check(cudaEventCreateWithFlags(&ev_d2h[k], cudaEventDisableTiming));
@@ -648,6 +808,7 @@ struct SfftGpu {
     if (ev_image) cudaEventDestroy(ev_image);
     if (ev_science) cudaEventDestroy(ev_science);
     if (ev_variance) cudaEventDestroy(ev_variance);
+    if (ev_var_h2d) cudaEventDestroy(ev_var_h2d);
     for (int k = 0; k < 2; k++) {
       if (ev_h2d[k]) cudaEventDestroy(ev_h2d[k]);
       if (ev_d2h[k]) cudaEventDestroy(ev_d2h[k]);
@@ -681,7 +842,7 @@ struct SfftGpu {
   }
 
   template <class T>
-  T* upload_chunked(Buffer<T>& to, const T* from, size_t n) {
+  T* upload_chunked_on(Buffer<T>& to, const T* from, size_t n, cudaStream_t s) {
     T* data = to.of(n);
     size_t total = n * sizeof(T);
     const char* src = reinterpret_cast<const char*>(from);
@@ -691,12 +852,23 @@ struct SfftGpu {
       int slot = h2d_slot;
       check(cudaEventSynchronize(ev_h2d[slot]));
       std::memcpy(h2d_pin[slot].data(), src + off, bytes);
-      check(cudaMemcpyAsync(dst + off, h2d_pin[slot].data(), bytes, cudaMemcpyHostToDevice,
-                            stream));
-      check(cudaEventRecord(ev_h2d[slot], stream));
+      check(cudaMemcpyAsync(dst + off, h2d_pin[slot].data(), bytes, cudaMemcpyHostToDevice, s));
+      check(cudaEventRecord(ev_h2d[slot], s));
       h2d_slot ^= 1;
     }
     return data;
+  }
+
+  template <class T>
+  T* upload_chunked(Buffer<T>& to, const T* from, size_t n) {
+    return upload_chunked_on(to, from, n, stream);
+  }
+
+  void wait_var_h2d() {
+    if (var_h2d_pending) {
+      check(cudaStreamWaitEvent(stream, ev_var_h2d, 0));
+      var_h2d_pending = false;
+    }
   }
 
   template <class T>
@@ -781,18 +953,37 @@ struct SfftGpu {
   }
 
   // The transform of a kernel whose centre is at the origin of the grid.
-  Complex* transform_kernel(const Grid& g, const SfftKernel& k, Buffer<Complex>& to) {
+  Complex* transform_kernel_dev(const Grid& g, const double* values, int ny, int nx,
+                                Buffer<Complex>& to) {
+    Complex* out = to.of(g.frequencies());
+    int nc = g.n1 / 2 + 1;
+    // Separable 2-stage GPU DFT beats cuFFT for tiny kernels (`<= 15x15`) even on
+    // low-FP64-rate GPUs (e.g. A40); larger kernels have lower FP64 flop count via cuFFT.
+    if (ny <= 15 && nx <= 15 && ny > 0 && nx > 0) {
+      Complex* rd = row_dft.of(size_t(nc) * ny);
+      dim3 gx(unsigned((nc + 255) / 256), unsigned(ny));
+      kernel_dft_x<<<gx, 256, 0, stream>>>(values, ny, nx, g.n1, nc, rd);
+      dim3 gy(unsigned((nc + 15) / 16), unsigned((g.n0 + 15) / 16));
+      kernel_dft_y<<<gy, dim3(16, 16), 0, stream>>>(rd, ny, g.n0, nc, out);
+      check(cudaGetLastError());
+      return out;
+    }
     double* pixels = grid.of(g.pixels());
     check(cudaMemsetAsync(pixels, 0, g.pixels() * sizeof(double), stream));
-    size_t n = k.ny * k.nx;
-    const double* values = upload(kernel, k.values, n);
-    int ny = k.ny, nx = k.nx, n0 = g.n0, n1 = g.n1;
+    size_t n = size_t(ny) * nx;
+    int n0 = g.n0, n1 = g.n1;
     run(n, [=] __device__(size_t i) {
       int y = (int(i) / nx - ny / 2 + n0) % n0, x = (int(i) % nx - nx / 2 + n1) % n1;
       pixels[size_t(y) * n1 + x] = values[i];
     });
-    transform(g, pixels, to.of(g.frequencies()));
-    return to.data();
+    transform(g, pixels, out);
+    return out;
+  }
+
+  Complex* transform_kernel(const Grid& g, const SfftKernel& k, Buffer<Complex>& to) {
+    size_t n = size_t(k.ny) * k.nx;
+    const double* values = upload(kernel, k.values, n);
+    return transform_kernel_dev(g, values, int(k.ny), int(k.nx), to);
   }
 
   // Shared neighbor-averaging passes for `fill` and `fill_async`.
@@ -868,21 +1059,13 @@ struct SfftGpu {
     uint8_t* to_sources = reference_sources.of(to.size());
     int nodes_y = m.lattice_ny, nodes_x = m.lattice_nx;
     double share = m.source_share;
-    run(to.size(), [=] __device__(size_t i) {
-      Cubic rows = cubic(i / to.nx, nodes_y), columns = cubic(i % to.nx, nodes_x);
-      double y = 0, x = 0;
-      for (int a = 0; a < 4; a++)
-        for (int b = 0; b < 4; b++) {
-          const double* node = nodes + 2 * ((rows.first + a) * nodes_x + columns.first + b);
-          double weight = rows.weights[a] * columns.weights[b];
-          y += weight * node[0];
-          x += weight * node[1];
-        }
-      double value = bilinear(image, from, y, x);
-      to_image[i] = filled && isfinite(value) ? lanczos(filled, from, y, x) : value;
-      to_variance[i] = bilinear(variance, from, y, x);
-      to_sources[i] = bilinear(sources, from, y, x) >= share;
-    });
+    if (to.ny > 0 && to.nx > 0) {
+      dim3 grid_dim(unsigned((to.nx + 15) / 16), unsigned((to.ny + 15) / 16));
+      align_2d<<<grid_dim, dim3(16, 16), 0, stream>>>(from, to, image, filled, variance, sources,
+                                                      nodes, nodes_y, nodes_x, share, to_image,
+                                                      to_variance, to_sources);
+      check(cudaGetLastError());
+    }
   }
 
   // Sets the pixels closer than `border` to an edge.
@@ -956,7 +1139,6 @@ struct SfftGpu {
     init_diag.clear();
 
     float* science = upload_chunked(this->science, m.science.image, n);
-    upload_chunked(science_variance, m.science.variance, n);
     uint8_t* sources = upload_chunked(science_sources, m.science.sources, n);
     auto half = [](const SfftKernel& k) { return int(std::max(k.ny, k.nx) / 2); };
     uint8_t* missing = science_missing.of(n);
@@ -965,7 +1147,6 @@ struct SfftGpu {
       align(m);
     } else {
       upload_chunked(reference, m.reference.image, n);
-      upload_chunked(reference_variance, m.reference.variance, n);
       upload_chunked(reference_sources, m.reference.sources, n);
     }
     float* reference = this->reference.data();
@@ -992,6 +1173,13 @@ struct SfftGpu {
              transform_kernel(g, m.science_psf, kernel_spectra[0]), m.reference.sky_sigma,
              to_reference);
     check(cudaMemcpyAsync(usable.of(n), fitted, n, cudaMemcpyDeviceToDevice, stream));
+    // Overlap variance H2D uploads on `copy_stream` while `stream` runs convolutions.
+    upload_chunked_on(science_variance, m.science.variance, n, copy_stream);
+    if (!m.lattice) {
+      upload_chunked_on(reference_variance, m.reference.variance, n, copy_stream);
+    }
+    check(cudaEventRecord(ev_var_h2d, copy_stream));
+    var_h2d_pending = true;
     *n_fitted = add_up(m, to_sums);
     int side = 2 * half_width + 1;
     int n_unknowns = int(m.n_kernel) * (side * side - 1) + int(m.n_scaling) + backgrounds;
@@ -1060,6 +1248,7 @@ struct SfftGpu {
   }
 
   void refit(const SfftMatch& m, const SfftChanges& c, double* to_sums, int64_t* n_fitted) {
+    wait_var_h2d();
     subtract_reference(c.kernels, c.background);
     Shape s = shape;
     size_t n = s.size();
@@ -1216,39 +1405,57 @@ struct SfftGpu {
     double* row = rows.of(size_t(CHUNK) * columns);
     double* sum = sums.data();
     size_t cols2 = size_t(columns) * columns;
+    int free_px = side * side - 1;
+    int center_a = hw * side + hw;
     for (size_t first = 0; first < n_pixels; first += CHUNK) {
       int n = std::min(n_pixels - first, size_t(CHUNK));
       run(n, [=] __device__(size_t i) {
         int p = at[first + i], y = p / s.nx, x = p % s.nx;
         double here = reference[p];
-        double* out = row + i;
-        auto put = [&](double v) {
-          *out = v;
-          out += CHUNK;
-        };
-        for (int k = 0; k < n_kernel; k++) {
-          const double *ty = plane_y + size_t(k) * s.ny, *tx = plane_x + size_t(k) * s.nx;
-          double center = here * ty[y] * tx[x];
-          for (int ay = 0; ay < side; ay++) {
-            int from_y = y + hw - ay;
-            bool y_ok = from_y >= 0 && from_y < s.ny;
-            double ty_v = y_ok ? ty[from_y] : 0.0;
-            size_t row_off = y_ok ? size_t(from_y) * s.nx : 0;
-            for (int ax = 0; ax < side; ax++) {
-              if (ay == hw && ax == hw) continue;
-              int from_x = x + hw - ax;
-              bool inside = y_ok && from_x >= 0 && from_x < s.nx;
-              double there = inside ? reference[row_off + from_x] * ty_v * tx[from_x] : 0.0;
-              put(there - center);
+        double* base_out = row + i;
+        // Invert loops (shift outer, plane inner) so each shifted reference pixel is loaded once.
+        constexpr int MAX_CACHE_K = 16;
+        double centers[MAX_CACHE_K];
+        int cached_k = min(n_kernel, MAX_CACHE_K);
+        for (int k = 0; k < cached_k; k++) {
+          centers[k] = here * plane_y[size_t(k) * s.ny + y] * plane_x[size_t(k) * s.nx + x];
+        }
+        for (int ay = 0; ay < side; ay++) {
+          int from_y = y + hw - ay;
+          bool y_ok = from_y >= 0 && from_y < s.ny;
+          size_t row_off = y_ok ? size_t(from_y) * s.nx : 0;
+          for (int ax = 0; ax < side; ax++) {
+            int a = ay * side + ax;
+            if (a == center_a) continue;
+            int px_idx = a < center_a ? a : a - 1;
+            int from_x = x + hw - ax;
+            bool inside = y_ok && from_x >= 0 && from_x < s.nx;
+            double ref_v = inside ? reference[row_off + from_x] : 0.0;
+            for (int k = 0; k < n_kernel; k++) {
+              double center = k < cached_k
+                                  ? centers[k]
+                                  : here * plane_y[size_t(k) * s.ny + y] *
+                                        plane_x[size_t(k) * s.nx + x];
+              double there = inside ? ref_v * plane_y[size_t(k) * s.ny + from_y] *
+                                          plane_x[size_t(k) * s.nx + from_x]
+                                    : 0.0;
+              base_out[size_t(k * free_px + px_idx) * CHUNK] = there - center;
             }
           }
         }
-        for (int k = 0; k < n_scaling; k++)
-          put(here * plane_y[size_t(scale_plane[k]) * s.ny + y] *
-              plane_x[size_t(scale_plane[k]) * s.nx + x]);
-        for (int k = 0; k < n_background; k++)
-          put(background_y[size_t(k) * s.ny + y] * background_x[size_t(k) * s.nx + x]);
-        put(science[p]);
+        size_t col = size_t(n_kernel) * free_px;
+        for (int k = 0; k < n_scaling; k++) {
+          int sp = scale_plane[k];
+          base_out[col * CHUNK] =
+              here * plane_y[size_t(sp) * s.ny + y] * plane_x[size_t(sp) * s.nx + x];
+          col++;
+        }
+        for (int k = 0; k < n_background; k++) {
+          base_out[col * CHUNK] =
+              background_y[size_t(k) * s.ny + y] * background_x[size_t(k) * s.nx + x];
+          col++;
+        }
+        base_out[col * CHUNK] = science[p];
       });
       int slice = columns > 256 ? SLICE_LARGE : SLICE_SMALL;
       int n_slices = (n + slice - 1) / slice;
@@ -1315,6 +1522,11 @@ struct SfftGpu {
     float* dev_science = out_science.of(n);
     float* dev_variance = out_variance.of(n);
 
+    // Pre-square compact variance kernels before the async decorrelation trio so
+    // `download_chunked` overlaps GPU compute with zero mid-pipeline host syncs.
+    bool sq_ready[2] = {false, false};
+    prepare_compact_variance_kernels(g, d, sq_ready);
+
     // Queue all three output kernels asynchronously on `stream` first, recording
     // an event after each so `copy_stream` + CPU chunked D2H overlap GPU compute.
     // `fill_async` mutates `difference` in place, so clear `difference_ready`.
@@ -1332,7 +1544,7 @@ struct SfftGpu {
     });
     check(cudaEventRecord(ev_science, stream));
 
-    propagate_variance(g, filter, dev_variance);
+    propagate_variance(g, filter, sq_ready, dev_variance);
     check(cudaEventRecord(ev_variance, stream));
 
     // Pipeline L3-resident 4 MB D2H DMA + host copy while GPU computes the rest.
@@ -1426,7 +1638,75 @@ struct SfftGpu {
     inverse(g, s, shape, store);
   }
 
-  void propagate_variance(const Grid& g, const double* filter, float* to) {
+  // Computes squared decorrelated noise kernel spectra on a 256x256 probe grid
+  // when compact (`4 * reach <= 256`), eliminating two full-grid Z2D cuFFTs.
+  void prepare_compact_variance_kernels(const Grid& g, const SfftSubtract& d, bool (&ready)[2]) {
+    ready[0] = ready[1] = false;
+    constexpr int PROBE = 256;
+    int max_k = int(std::max({d.noise[0].ny, d.noise[0].nx, d.noise[1].ny, d.noise[1].nx}));
+    if (2 * max_k > PROBE || g.n0 <= PROBE || g.n1 <= PROBE) return;
+    int64_t psize[2] = {PROBE, PROBE};
+    Grid pg = grid_of(psize);
+    const Complex* pa = transform_kernel(pg, d.noise[0], probe_spec[0]);
+    const Complex* pb = transform_kernel(pg, d.noise[1], probe_spec[1]);
+    double wa = d.sigma[0] * d.sigma[0], wb = d.sigma[1] * d.sigma[1];
+    double fl = FLOOR * (d.sigma[0] + d.sigma[1]);
+    fl *= fl;
+    double zero = fl;
+    for (int k = 0; k < 2; k++) {
+      double sum = 0.0;
+      for (int64_t i = 0; i < d.noise[k].ny * d.noise[k].nx; i++) sum += d.noise[k].values[i];
+      zero += (k == 0 ? wa : wb) * sum * sum;
+    }
+    zero = std::sqrt(zero);
+    double* pf = probe_filter.of(pg.frequencies());
+    run(pg.frequencies(), [=] __device__(size_t i) {
+      double p =
+          wa * (pa[i].x * pa[i].x + pa[i].y * pa[i].y) + wb * (pb[i].x * pb[i].x + pb[i].y * pb[i].y);
+      pf[i] = zero / sqrt(p + fl);
+    });
+    // Compute both squared probe kernels into `means` (2 * 64k doubles = 1 MB) and check
+    // both reaches with a single host sync.
+    double* sq_both = means.of(2 * pg.pixels());
+    unsigned int* d_reach = count_buf.of(2);
+    check(cudaMemsetAsync(d_reach, 0, 2 * sizeof(unsigned int), stream));
+    constexpr int threads = 256;
+    unsigned int reach_blocks = unsigned((pg.pixels() + threads - 1) / threads);
+    Shape pshape{PROBE, PROBE};
+    for (int part = 0; part < 2; part++) {
+      Complex* pk = probe_spec[part].data();
+      run(pg.frequencies(), [=] __device__(size_t i) {
+        pk[i].x *= pf[i];
+        pk[i].y *= pf[i];
+      });
+      double* sq = sq_both + size_t(part) * pg.pixels();
+      inverse(pg, pk, pshape, [=] __device__(size_t i, double v) { sq[i] = v * v; });
+      probe_kernel_reach<<<reach_blocks, threads, 0, stream>>>(sq, PROBE, d_reach + part);
+    }
+    check(cudaGetLastError());
+    unsigned int* h_reach = reinterpret_cast<unsigned int*>(scalar_pin.data() + 4);
+    check(cudaMemcpyAsync(h_reach, d_reach, 2 * sizeof(unsigned int), cudaMemcpyDeviceToHost,
+                          stream));
+    check(cudaStreamSynchronize(stream));
+    for (int part = 0; part < 2; part++) {
+      int reach = int(h_reach[part]);
+      if (4 * reach > PROBE) continue;
+      int side = 2 * reach + 1;
+      const double* sq = sq_both + size_t(part) * pg.pixels();
+      double* stamp = kernel.of(size_t(side) * side);
+      run(size_t(side) * side, [=] __device__(size_t i) {
+        int y = (int(i) / side + PROBE - reach) % PROBE;
+        int x = (int(i) % side + PROBE - reach) % PROBE;
+        stamp[i] = sq[size_t(y) * PROBE + x];
+      });
+      transform_kernel_dev(g, stamp, side, side, kernel_spectra[part]);
+      ready[part] = true;
+    }
+  }
+
+  void propagate_variance(const Grid& g, const double* filter, const bool (&sq_ready)[2],
+                          float* to) {
+    wait_var_h2d();
     size_t n = shape.size();
     uint8_t* missing = given_missing.of(n);
     uint8_t* any = fit.data();
@@ -1439,14 +1719,16 @@ struct SfftGpu {
       fill_async(variance, shape, FILL_DEPTH, missing);
       run(n, [=] __device__(size_t i) { any[i] |= missing[i]; });
       Complex* k = kernel_spectra[part].data();
-      run(g.frequencies(), [=] __device__(size_t i) {
-        k[i].x *= filter[i];
-        k[i].y *= filter[i];
-      });
-      double* pixels = grid.of(g.pixels());
-      Shape whole{g.n0, g.n1};
-      inverse(g, k, whole, [=] __device__(size_t i, double v) { pixels[i] = v * v; });
-      transform(g, pixels, k);
+      if (!sq_ready[part]) {
+        run(g.frequencies(), [=] __device__(size_t i) {
+          k[i].x *= filter[i];
+          k[i].y *= filter[i];
+        });
+        double* pixels = grid.of(g.pixels());
+        Shape whole{g.n0, g.n1};
+        inverse(g, k, whole, [=] __device__(size_t i, double v) { pixels[i] = v * v; });
+        transform(g, pixels, k);
+      }
       forward(g, shape, [=] __device__(size_t i) { return double(variance[i]); }, s);
       run(g.frequencies(), [=] __device__(size_t i) {
         Complex v = cuCmul(s[i], k[i]);
