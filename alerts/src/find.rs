@@ -9,7 +9,7 @@ use skydiff::{Detection, Stack, find_cosmic_rays};
 use crate::beside::Beside;
 use crate::look::Look;
 use crate::subtract::Subtracted;
-use crate::{Error, Neighbor, Shape};
+use crate::{Error, Neighbor, Shape, Span};
 
 /// Detections closer than this many pixels are one.
 const SAME: f64 = 1.0;
@@ -79,6 +79,9 @@ pub struct Candidate {
     /// The nearest stars and galaxies in the references, if they were looked for.
     #[serde(default)]
     pub near: Option<Vec<Neighbor>>,
+    /// The images that it is measured in, if it is from many together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span: Option<Span>,
 }
 
 impl Candidate {
@@ -420,6 +423,7 @@ impl Scene<'_> {
             score: None,
             look,
             near: None,
+            span: None,
         })
     }
 
