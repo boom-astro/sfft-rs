@@ -64,23 +64,76 @@ impl Tie {
         } else {
             stars.iter().map(|star| star.0).collect()
         };
-        // Every source near a predicted place votes for a shift.
-        let votes: Vec<[f64; 2]> = placed
-            .iter()
-            .flat_map(|at| {
-                let shifts = second.sources.iter().map(|s| difference(*s, *at));
-                shifts.filter(|shift| distance(*shift, [0.0; 2]) < FARTHEST)
-            })
-            .collect();
-        let near = |shift: [f64; 2]| votes.iter().filter(move |v| distance(**v, shift) < SAME);
-        let mut shift = *votes.iter().max_by_key(|v| near(**v).count())?;
-        let middle = |votes: &[[f64; 2]]| {
-            [0, 1].map(|i| median(&mut votes.iter().map(|v| v[i]).collect::<Vec<_>>()))
+        // Sort second.sources by row so each placed star only inspects sources within +-FARTHEST.
+        let mut sorted_sources = second.sources.clone();
+        sorted_sources.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]));
+        let farthest2 = FARTHEST * FARTHEST;
+        let same2 = SAME * SAME;
+        let mut votes: Vec<[f64; 2]> = Vec::new();
+        for &at in &placed {
+            let lo = sorted_sources.partition_point(|s| s[0] < at[0] - FARTHEST);
+            for s in &sorted_sources[lo..] {
+                let dy = s[0] - at[0];
+                if dy >= FARTHEST {
+                    break;
+                }
+                let dx = s[1] - at[1];
+                if dy * dy + dx * dx < farthest2 {
+                    votes.push([dy, dx]);
+                }
+            }
+        }
+        if votes.is_empty() {
+            return None;
+        }
+        votes.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]));
+        let mut best_count = 0usize;
+        let mut shift = votes[0];
+        let mut lo = 0usize;
+        for (i, &v) in votes.iter().enumerate() {
+            while votes[lo][0] <= v[0] - SAME {
+                lo += 1;
+            }
+            let mut count = 0usize;
+            for &u in &votes[lo..] {
+                let dy = u[0] - v[0];
+                if dy >= SAME {
+                    break;
+                }
+                let dx = u[1] - v[1];
+                if dy * dy + dx * dx < same2 {
+                    count += 1;
+                }
+            }
+            if count >= best_count {
+                best_count = count;
+                shift = v;
+            }
+            let _ = i;
+        }
+        let middle = |pts: &[[f64; 2]]| {
+            [0, 1].map(|i| median(&mut pts.iter().map(|v| v[i]).collect::<Vec<_>>()))
+        };
+        let near_votes = |sh: [f64; 2]| -> Vec<[f64; 2]> {
+            let start = votes.partition_point(|v| v[0] <= sh[0] - SAME);
+            let mut out = Vec::new();
+            for &v in &votes[start..] {
+                let dy = v[0] - sh[0];
+                if dy >= SAME {
+                    break;
+                }
+                let dx = v[1] - sh[1];
+                if dy * dy + dx * dx < same2 {
+                    out.push(v);
+                }
+            }
+            out
         };
         for _ in 0..3 {
-            shift = middle(&near(shift).copied().collect::<Vec<_>>());
+            let pts = near_votes(shift);
+            shift = middle(&pts);
         }
-        let found = near(shift).count();
+        let found = near_votes(shift).len();
 
         let (shifts, mut ratios): (Vec<[f64; 2]>, Vec<f64>) = stars
             .iter()

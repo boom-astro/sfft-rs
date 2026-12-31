@@ -61,9 +61,11 @@ impl Gwcs {
 
     /// Right ascension and declination, in degrees, of a position `[y, x]`.
     pub fn sky(&self, [y, x]: [f64; 2]) -> [f64; 2] {
-        let start = vec![x + self.origin[1], y + self.origin[0]];
-        let end = self.steps.iter().fold(start, |v, step| step.apply(&v));
-        [end[0].rem_euclid(360.0), end[1]]
+        let mut cur = Small::from_slice(&[x + self.origin[1], y + self.origin[0]]);
+        for step in &self.steps {
+            cur = step.apply(cur.as_slice());
+        }
+        [cur.data[0].rem_euclid(360.0), cur.data[1]]
     }
 
     /// The position a unit vector points to.
@@ -115,8 +117,12 @@ enum Transform {
     Scale(f64),
     Constant(f64),
     Identity(usize),
-    /// The coefficient of `x^i y^j` in row `i` and column `j`.
-    Polynomial(Vec<Vec<f64>>),
+    /// The coefficient of `x^i y^j` in row `i` and column `j`, stored flat.
+    Polynomial {
+        coeffs: Vec<f64>,
+        rows: usize,
+        cols: usize,
+    },
     Affine([[f64; 2]; 2], [f64; 2]),
     Rotate([[f64; 3]; 3]),
     ToCartesian,
@@ -163,7 +169,14 @@ impl Transform {
                 if !same_domain(node)? {
                     return Err(Error::Wcs("a polynomial rescales its inputs".into()));
                 }
-                Transform::Polynomial(matrix(node.at("coefficients")?)?)
+                let mat = matrix(node.at("coefficients")?)?;
+                let rows = mat.len();
+                let cols = mat.first().map_or(0, Vec::len);
+                if !mat.iter().all(|r| r.len() == cols) {
+                    return Err(Error::Wcs("a polynomial matrix is ragged".into()));
+                }
+                let coeffs: Vec<f64> = mat.into_iter().flatten().collect();
+                Transform::Polynomial { coeffs, rows, cols }
             }
             "affine" => {
                 let m = matrix(node.at("matrix")?)?;
@@ -197,7 +210,7 @@ impl Transform {
             Transform::Remap(mapping) => mapping.iter().max().map_or(0, |m| m + 1),
             Transform::Shift(_) | Transform::Scale(_) | Transform::Constant(_) => 1,
             Transform::Identity(n) => *n,
-            Transform::Polynomial(_) | Transform::Affine(..) | Transform::ToCartesian => 2,
+            Transform::Polynomial { .. } | Transform::Affine(..) | Transform::ToCartesian => 2,
             Transform::Rotate(_) | Transform::ToSpherical => 3,
         }
     }
@@ -211,48 +224,142 @@ impl Transform {
             Transform::Shift(_)
             | Transform::Scale(_)
             | Transform::Constant(_)
-            | Transform::Polynomial(_) => 1,
+            | Transform::Polynomial { .. } => 1,
             Transform::Identity(n) => *n,
             Transform::Affine(..) | Transform::ToSpherical => 2,
             Transform::Rotate(_) | Transform::ToCartesian => 3,
         }
     }
 
-    fn apply(&self, v: &[f64]) -> Vec<f64> {
+    #[inline]
+    fn apply(&self, v: &[f64]) -> Small {
         match self {
-            Transform::Compose(a, b) => b.apply(&a.apply(v)),
+            Transform::Compose(a, b) => {
+                let mid = a.apply(v);
+                b.apply(mid.as_slice())
+            }
             Transform::Concatenate(a, b) => {
                 let (left, right) = v.split_at(a.inputs());
                 let mut out = a.apply(left);
-                out.extend(b.apply(right));
+                let rhs = b.apply(right);
+                out.extend_slice(rhs.as_slice());
                 out
             }
             Transform::Divide(a, b) => {
-                let (a, b) = (a.apply(v), b.apply(v));
-                a.iter().zip(b).map(|(a, b)| a / b).collect()
+                let mut out = a.apply(v);
+                let den = b.apply(v);
+                for i in 0..out.len {
+                    out.data[i] /= den.data[i];
+                }
+                out
             }
-            Transform::Remap(mapping) => mapping.iter().map(|&i| v[i]).collect(),
-            Transform::Shift(offset) => vec![v[0] + offset],
-            Transform::Scale(factor) => vec![v[0] * factor],
-            Transform::Constant(value) => vec![*value],
-            Transform::Identity(_) => v.to_vec(),
-            Transform::Polynomial(rows) => {
-                let horner = |a: f64, c: f64, x: f64| a * x + c;
-                vec![rows.iter().rev().fold(0.0, |sum, row| {
-                    let in_y = row.iter().rev().fold(0.0, |s, c| horner(s, *c, v[1]));
-                    horner(sum, in_y, v[0])
-                })]
+            Transform::Remap(mapping) => {
+                let mut out = Small::new();
+                for &i in mapping {
+                    out.push(v[i]);
+                }
+                out
             }
-            Transform::Affine(m, t) => (0..2)
-                .map(|i| m[i][0] * v[0] + m[i][1] * v[1] + t[i])
-                .collect(),
-            Transform::Rotate(m) => m.iter().map(|row| dot(*row, [v[0], v[1], v[2]])).collect(),
-            Transform::ToCartesian => unit_vector([v[0], v[1]]).to_vec(),
-            Transform::ToSpherical => vec![
+            Transform::Shift(offset) => Small::from_1(v[0] + offset),
+            Transform::Scale(factor) => Small::from_1(v[0] * factor),
+            Transform::Constant(value) => Small::from_1(*value),
+            Transform::Identity(_) => Small::from_slice(v),
+            Transform::Polynomial { coeffs, rows, cols } => {
+                let (x, y) = (v[0], v[1]);
+                let mut sum = 0.0;
+                for r in (0..*rows).rev() {
+                    let row = &coeffs[r * cols..(r + 1) * cols];
+                    let mut in_y = 0.0;
+                    for &c in row.iter().rev() {
+                        in_y = in_y * y + c;
+                    }
+                    sum = sum * x + in_y;
+                }
+                Small::from_1(sum)
+            }
+            Transform::Affine(m, t) => Small::from_2(
+                m[0][0] * v[0] + m[0][1] * v[1] + t[0],
+                m[1][0] * v[0] + m[1][1] * v[1] + t[1],
+            ),
+            Transform::Rotate(m) => {
+                let p = [v[0], v[1], v[2]];
+                Small::from_3(dot(m[0], p), dot(m[1], p), dot(m[2], p))
+            }
+            Transform::ToCartesian => {
+                let u = unit_vector([v[0], v[1]]);
+                Small::from_3(u[0], u[1], u[2])
+            }
+            Transform::ToSpherical => Small::from_2(
                 v[1].atan2(v[0]).to_degrees(),
                 v[2].atan2(v[0].hypot(v[1])).to_degrees(),
-            ],
+            ),
         }
+    }
+}
+
+/// Stack-allocated small coordinate vector (up to 8 channels) to eliminate
+/// per-node heap allocations inside `Gwcs::sky` and `Gwcs::locate`.
+#[derive(Clone, Copy)]
+struct Small {
+    data: [f64; 8],
+    len: usize,
+}
+
+impl Small {
+    #[inline(always)]
+    fn new() -> Self {
+        Small {
+            data: [0.0; 8],
+            len: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn from_1(a: f64) -> Self {
+        let mut data = [0.0; 8];
+        data[0] = a;
+        Small { data, len: 1 }
+    }
+
+    #[inline(always)]
+    fn from_2(a: f64, b: f64) -> Self {
+        let mut data = [0.0; 8];
+        data[0] = a;
+        data[1] = b;
+        Small { data, len: 2 }
+    }
+
+    #[inline(always)]
+    fn from_3(a: f64, b: f64, c: f64) -> Self {
+        let mut data = [0.0; 8];
+        data[0] = a;
+        data[1] = b;
+        data[2] = c;
+        Small { data, len: 3 }
+    }
+
+    #[inline(always)]
+    fn from_slice(s: &[f64]) -> Self {
+        let mut out = Small::new();
+        out.extend_slice(s);
+        out
+    }
+
+    #[inline(always)]
+    fn push(&mut self, v: f64) {
+        self.data[self.len] = v;
+        self.len += 1;
+    }
+
+    #[inline(always)]
+    fn extend_slice(&mut self, s: &[f64]) {
+        self.data[self.len..self.len + s.len()].copy_from_slice(s);
+        self.len += s.len();
+    }
+
+    #[inline(always)]
+    fn as_slice(&self) -> &[f64] {
+        &self.data[..self.len]
     }
 }
 
