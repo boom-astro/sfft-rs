@@ -79,11 +79,15 @@ impl Exposure {
             camera,
             ..
         } = image;
-        let sky = Sky::measure(data.view(), camera.sky_cell);
+        let mut sky = Sky::measure(data.view(), camera.sky_cell);
         sky.subtract(&mut data);
         let error = match noise {
             Noise::Error(error) => error,
             Noise::Gain(gain) => sky.error(&data, gain),
+            Noise::Counts { gain, read } => {
+                sky.limit_noise(gain, read);
+                sky.error(&data, gain)
+            }
         };
 
         let whole = sky.noise([0, 0], shape);

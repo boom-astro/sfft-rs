@@ -207,6 +207,7 @@ pub fn examine(
         rays_marked: science.rays_marked,
         response: Vec::new(),
         candidates,
+        stacked: None,
     };
     Ok(Pack::new(
         header, &shape, &stack, science, cutouts, subtracted,

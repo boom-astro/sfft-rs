@@ -1,8 +1,10 @@
-use ndarray::{Array2, ArrayView2, Zip};
+use ndarray::{Array2, ArrayView2, Axis, Zip};
 use rayon::prelude::*;
 
 const CLIP: f64 = 3.0;
 const CLIPS: usize = 10;
+/// The most that the sky's noise is above that of its electrons.
+const ABOVE: f64 = 1.1;
 
 /// The brightness of the sky and its noise, measured in cells of the image.
 pub struct Sky {
@@ -20,29 +22,30 @@ impl Sky {
         let cells = (ny.div_ceil(side), nx.div_ceil(side));
         let measured: Vec<(f64, f64)> = (0..cells.0 * cells.1)
             .into_par_iter()
-            .map(|i| {
-                let (y, x) = (i / cells.1 * side, i % cells.1 * side);
-                let cell = image.slice(ndarray::s![y..(y + side).min(ny), x..(x + side).min(nx)]);
-                let values: Vec<f64> = cell
-                    .iter()
-                    .filter(|v| !v.is_nan())
-                    .map(|&v| f64::from(v))
-                    .collect();
-                if values.len() * 2 < cell.len() {
-                    return (f64::NAN, f64::NAN);
-                }
-                let Clipped { mean, median, std } = clipped(values);
-                // The mode of a skewed distribution, as SExtractor estimates it.
-                let skewed = (mean - median).abs() >= 0.3 * std;
-                (
-                    if skewed {
-                        median
-                    } else {
-                        2.5 * median - 1.5 * mean
-                    },
-                    std,
-                )
-            })
+            .map_init(
+                || Vec::with_capacity(side * side),
+                |values, i| {
+                    let (y, x) = (i / cells.1 * side, i % cells.1 * side);
+                    let cell =
+                        image.slice(ndarray::s![y..(y + side).min(ny), x..(x + side).min(nx)]);
+                    values.clear();
+                    values.extend(cell.iter().filter(|v| !v.is_nan()).map(|&v| f64::from(v)));
+                    if values.len() * 2 < cell.len() {
+                        return (f64::NAN, f64::NAN);
+                    }
+                    let Clipped { mean, median, std } = clipped(values);
+                    // The mode of a skewed distribution, as SExtractor estimates it.
+                    let skewed = (mean - median).abs() >= 0.3 * std;
+                    (
+                        if skewed {
+                            median
+                        } else {
+                            2.5 * median - 1.5 * mean
+                        },
+                        std,
+                    )
+                },
+            )
             .collect();
         let grid = |f: fn(&(f64, f64)) -> f64| {
             Array2::from_shape_vec(cells, measured.iter().map(f).collect()).unwrap()
@@ -57,19 +60,46 @@ impl Sky {
     /// Subtracts the sky from the image it was measured in.
     pub fn subtract(&self, image: &mut Array2<f32>) {
         let along: Vec<_> = (0..image.ncols()).map(|x| cubic(x, self.cell)).collect();
-        Zip::indexed(image.rows_mut()).par_for_each(|y, mut row| {
-            let wy = cubic(y, self.cell);
-            let line: Vec<f64> = self
-                .level
-                .columns()
-                .into_iter()
-                .map(|column| wy.iter().map(|&(i, w)| w * column[i]).sum())
-                .collect();
-            for (v, wx) in row.iter_mut().zip(&along) {
-                let sky: f64 = wx.iter().map(|&(j, w)| w * line[j]).sum();
-                *v = (f64::from(*v) - sky) as f32;
+        let cols = self.level.ncols();
+        image
+            .axis_iter_mut(Axis(0))
+            .into_par_iter()
+            .enumerate()
+            .for_each_init(
+                || vec![0.0; cols],
+                |line, (y, mut row)| {
+                    let wy = cubic(y, self.cell);
+                    let r0 = self.level.row(wy[0].0);
+                    let r1 = self.level.row(wy[1].0);
+                    let r2 = self.level.row(wy[2].0);
+                    let r3 = self.level.row(wy[3].0);
+                    let (w0, w1, w2, w3) = (wy[0].1, wy[1].1, wy[2].1, wy[3].1);
+                    for j in 0..cols {
+                        line[j] = w0 * r0[j] + w1 * r1[j] + w2 * r2[j] + w3 * r3[j];
+                    }
+                    for (v, wx) in row.iter_mut().zip(&along) {
+                        let sky = wx[0].1 * line[wx[0].0]
+                            + wx[1].1 * line[wx[1].0]
+                            + wx[2].1 * line[wx[2].0]
+                            + wx[3].1 * line[wx[3].0];
+                        *v = (f64::from(*v) - sky) as f32;
+                    }
+                },
+            );
+    }
+
+    /// Limits the noise to what the electrons of the sky explain, at `gain` of them per
+    /// unit and with `read` more from reading a pixel. Faint stars that nobody sees
+    /// scatter a crowded sky more, but a subtraction takes them away. A sky below its
+    /// scatter was subtracted before, and its electrons are not known.
+    pub fn limit_noise(&mut self, gain: f64, read: f64) {
+        for ((y, x), noise) in self.noise.indexed_iter_mut() {
+            // The level has two more cells on every side.
+            let level = self.level[[y + 2, x + 2]];
+            if level > *noise {
+                *noise = noise.min(ABOVE * (gain * level + read * read).sqrt() / gain);
             }
-        });
+        }
     }
 
     /// The error of every pixel of an image without its sky: that of the sky, and of
@@ -99,7 +129,7 @@ struct Clipped {
 }
 
 /// The mean, median and scatter of values within three times their scatter.
-fn clipped(mut values: Vec<f64>) -> Clipped {
+fn clipped(values: &mut Vec<f64>) -> Clipped {
     let mut out = Clipped {
         mean: f64::NAN,
         median: f64::NAN,
@@ -109,7 +139,7 @@ fn clipped(mut values: Vec<f64>) -> Clipped {
         let n = values.len() as f64;
         out.mean = values.iter().sum::<f64>() / n;
         out.std = (values.iter().map(|v| (v - out.mean).powi(2)).sum::<f64>() / n).sqrt();
-        out.median = median(&mut values);
+        out.median = median(values);
         let before = values.len();
         values.retain(|v| (v - out.median).abs() <= CLIP * out.std);
         if values.len() == before {
@@ -232,6 +262,37 @@ mod tests {
             let mean = left.iter().sum::<f64>() / left.len() as f64;
             assert!(mean.abs() < 0.015, "{mean} left at {y}, {x}");
         }
+    }
+
+    #[test]
+    fn unseen_stars_do_not_count_as_noise() {
+        // Four electrons per unit, so that the noise of the sky is 10.
+        let (gain, sky) = (4.0, 400.0);
+        let mut image = Array2::from_shape_fn((256, 256), |(y, x)| {
+            let noise = ((y * 7919 + x * 104_729) % 1000) as f32 / 1000.0 - 0.5;
+            sky + 10.0 * 12_f32.sqrt() * noise
+        });
+        let mut quiet = Sky::measure(image.view(), 128);
+        let before = quiet.noise([0, 0], (256, 256));
+        quiet.limit_noise(gain, 0.0);
+        assert_eq!(quiet.noise([0, 0], (256, 256)), before);
+        let mut without_sky = Sky::measure(image.mapv(|v| v - sky).view(), 128);
+        without_sky.limit_noise(gain, 0.0);
+        let after = without_sky.noise([0, 0], (256, 256));
+        assert!((after / before - 1.0).abs() < 1e-3, "{after}, {before}");
+        for i in 0..6000 {
+            let (y, x) = (i * 7919 % 255, i * 104_729 % 253);
+            let mut star = image.slice_mut(ndarray::s![y..y + 2, x..x + 2]);
+            star += (i % 7) as f32 * 8.0;
+        }
+        let mut crowded = Sky::measure(image.view(), 128);
+        let before = crowded.noise([0, 0], (256, 256));
+        crowded.limit_noise(gain, 0.0);
+        let after = crowded.noise([0, 0], (256, 256));
+        assert!(
+            before > 15.0 && (10.0..12.0).contains(&after),
+            "{before}, {after}"
+        );
     }
 
     #[test]

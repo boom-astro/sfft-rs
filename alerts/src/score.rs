@@ -192,6 +192,7 @@ mod tests {
                 score: None,
                 look: None,
                 near: None,
+                span: None,
             };
             model.score(&candidate, &Cutouts::default(), 1.0, marked)
         };
