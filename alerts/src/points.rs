@@ -1,7 +1,7 @@
 //! Stars as points of light. Pixels wider than the PSF do not tell what is between them,
 //! but they do tell where a star is and how bright, and so what any other image shows.
 
-use ndarray::{Array2, ArrayView2};
+use ndarray::{Array2, ArrayView2, Axis};
 use rayon::prelude::*;
 use skydiff::Mapping;
 
@@ -47,7 +47,7 @@ impl Frame<'_> {
     /// Where a position is, and how that changes with it.
     fn place(&self, at: [f64; 2]) -> Option<([f64; 2], [[f64; 2]; 2])> {
         let (q, turn) = match self.back {
-            Some(back) => (back.at(at), back.jacobian(at)),
+            Some(back) => back.at_and_jacobian(at),
             None => (at, [[1.0, 0.0], [0.0, 1.0]]),
         };
         let size = self.image.dim();
@@ -55,6 +55,8 @@ impl Frame<'_> {
         (on(q[0], size.0) && on(q[1], size.1)).then_some((q, turn))
     }
 }
+
+type Placement = Option<([f64; 2], [[f64; 2]; 2])>;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Point {
@@ -68,6 +70,8 @@ pub struct Point {
 /// The points at these places that together look most like the images, along with
 /// their rendered models in each frame.
 pub fn fit_and_render(places: &[[f64; 2]], frames: &[Frame]) -> (Vec<Point>, Vec<Array2<f32>>) {
+    let n_points = places.len();
+    let n_frames = frames.len();
     let mut points: Vec<Point> = places
         .iter()
         .map(|&at| Point {
@@ -80,17 +84,32 @@ pub fn fit_and_render(places: &[[f64; 2]], frames: &[Frame]) -> (Vec<Point>, Vec
         .iter()
         .map(|f| Array2::zeros(f.image.dim()))
         .collect();
+    // Cache `(q, turn)` per `(point, frame)` across passes and reuse `q` in `draw`.
+    let mut placements: Vec<Placement> = (0..n_points)
+        .into_par_iter()
+        .flat_map_iter(|p| {
+            let at = places[p];
+            frames.iter().map(move |f| f.place(at))
+        })
+        .collect();
+    let mut prev_at: Vec<[f64; 2]> = places.to_vec();
     for pass in 0..PASSES {
+        let has_model = pass > 0;
+        let clip = pass > 1;
         points = points
             .par_iter()
             .zip(places)
-            .map(|(point, place)| {
+            .enumerate()
+            .map_init(Vec::new, |core_buf, (p_idx, (point, place))| {
                 let gone = Point {
                     at: *place,
                     flux: 0.0,
                     error: 0.0,
                 };
-                let Some(best) = better(point, *place, frames, &models, pass > 1) else {
+                let placed = &placements[p_idx * n_frames..(p_idx + 1) * n_frames];
+                let Some(best) = better_placed(
+                    point, *place, frames, &models, placed, has_model, clip, core_buf,
+                ) else {
                     return gone;
                 };
                 let flux = point.flux + STEP * (best.flux - point.flux);
@@ -100,7 +119,22 @@ pub fn fit_and_render(places: &[[f64; 2]], frames: &[Frame]) -> (Vec<Point>, Vec
                 Point { flux, ..best }
             })
             .collect();
-        draw(&points, frames, &mut models);
+        // Refresh cached placements only for points that moved.
+        if n_frames > 0 {
+            placements
+                .par_chunks_mut(n_frames)
+                .zip(points.par_iter())
+                .zip(prev_at.par_iter_mut())
+                .for_each(|((row, pt), last_at)| {
+                    if pt.at != *last_at {
+                        for (slot, frame) in row.iter_mut().zip(frames) {
+                            *slot = frame.place(pt.at);
+                        }
+                        *last_at = pt.at;
+                    }
+                });
+        }
+        draw_placed(&points, frames, &placements, &mut models);
     }
     (points, models)
 }
@@ -113,14 +147,108 @@ pub fn render(points: &[Point], frames: &[Frame]) -> Vec<Array2<f32>> {
     out
 }
 
+/// Horizontal band height for L2-resident parallel stamp rendering.
+const DRAW_BAND: usize = 128;
+
 fn draw(points: &[Point], frames: &[Frame], images: &mut [Array2<f32>]) {
-    let both = images.par_iter_mut().zip(frames);
-    both.for_each(|(image, frame)| {
-        image.fill(0.0);
-        for point in points.iter().filter(|p| p.flux > 0.0) {
-            if let Some(q) = frame.place_only(point.at) {
-                frame.shape.add(image, q, point.flux);
+    let per_frame: Vec<Vec<([f64; 2], f64)>> = frames
+        .par_iter()
+        .map(|frame| {
+            points
+                .iter()
+                .filter(|p| p.flux > 0.0)
+                .filter_map(|p| frame.place_only(p.at).map(|q| (q, p.flux)))
+                .collect()
+        })
+        .collect();
+    draw_active(&per_frame, frames, images);
+}
+
+fn draw_placed(
+    points: &[Point],
+    frames: &[Frame],
+    placements: &[Placement],
+    images: &mut [Array2<f32>],
+) {
+    let n_frames = frames.len();
+    let per_frame: Vec<Vec<([f64; 2], f64)>> = (0..n_frames)
+        .into_par_iter()
+        .map(|f| {
+            let mut active = Vec::new();
+            for (p_idx, p) in points.iter().enumerate() {
+                if p.flux > 0.0
+                    && let Some((q, _)) = placements[p_idx * n_frames + f]
+                {
+                    active.push((q, p.flux));
+                }
             }
+            active
+        })
+        .collect();
+    draw_active(&per_frame, frames, images);
+}
+
+/// Renders active `(q, flux)` stamps into each frame in parallel across `(frame, band)`
+/// while preserving exact point index order on every pixel.
+fn draw_active(per_frame: &[Vec<([f64; 2], f64)>], frames: &[Frame], images: &mut [Array2<f32>]) {
+    struct BandTask<'a> {
+        y0: usize,
+        band_h: usize,
+        shape: &'a Shape,
+        nx: usize,
+        slice: &'a mut [f32],
+        list: Vec<([f64; 2], f64)>,
+    }
+
+    let mut tasks: Vec<BandTask<'_>> = Vec::new();
+    for ((image, frame), active) in images.iter_mut().zip(frames).zip(per_frame) {
+        let (ny, nx) = image.dim();
+        let reach = frame.shape.reach() as isize;
+        let n_bands = ny.div_ceil(DRAW_BAND);
+        let mut buckets: Vec<Vec<([f64; 2], f64)>> = vec![Vec::new(); n_bands];
+        for &(q, flux) in active {
+            let near_y = q[0].round() as isize;
+            let r_lo = (near_y - reach).clamp(0, ny as isize) as usize;
+            let r_hi = (near_y + reach + 1).clamp(0, ny as isize) as usize;
+            if r_lo >= r_hi {
+                continue;
+            }
+            let b_lo = r_lo / DRAW_BAND;
+            let b_hi = (r_hi - 1) / DRAW_BAND;
+            for bucket in &mut buckets[b_lo..=b_hi] {
+                bucket.push((q, flux));
+            }
+        }
+        if image.as_slice_mut().is_some() {
+            for (b, (band, list)) in image
+                .axis_chunks_iter_mut(Axis(0), DRAW_BAND)
+                .zip(buckets)
+                .enumerate()
+            {
+                let y0 = b * DRAW_BAND;
+                let band_h = band.nrows();
+                let slice = band.into_slice().expect("band is contiguous");
+                tasks.push(BandTask {
+                    y0,
+                    band_h,
+                    shape: frame.shape,
+                    nx,
+                    slice,
+                    list,
+                });
+            }
+        } else {
+            image.fill(0.0);
+            for &(q, flux) in active {
+                frame.shape.add(image, q, flux);
+            }
+        }
+    }
+    tasks.into_par_iter().for_each(|task| {
+        task.slice.fill(0.0);
+        for (q, flux) in task.list {
+            task.shape
+                .add_band(task.slice, task.y0, task.band_h, task.nx, q, flux);
         }
     });
 }
@@ -133,37 +261,139 @@ fn better(
     models: &[Array2<f32>],
     clip: bool,
 ) -> Option<Point> {
+    let mut core_buf = Vec::new();
+    let placed: Vec<Placement> = frames.iter().map(|f| f.place(point.at)).collect();
+    better_placed(
+        point,
+        place,
+        frames,
+        models,
+        &placed,
+        true,
+        clip,
+        &mut core_buf,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn better_placed(
+    point: &Point,
+    place: [f64; 2],
+    frames: &[Frame],
+    models: &[Array2<f32>],
+    placed: &[Placement],
+    has_model: bool,
+    clip: bool,
+    core_buf: &mut Vec<(f64, [f64; 2])>,
+) -> Option<Point> {
     let (mut a, mut b) = ([[0.0; 4]; 4], [0.0; 4]);
     let (mut covered, mut all) = (0.0, 0.0);
-    for (frame, model) in frames.iter().zip(models) {
-        let Some((q, turn)) = frame.place(point.at) else {
+    for ((frame, model), &placement) in frames.iter().zip(models).zip(placed) {
+        let Some((q, turn)) = placement else {
             continue;
         };
         let near = q.map(f64::round);
         let offset = [q[0] - near[0], q[1] - near[1]];
-        for (step, light, slope) in frame.shape.core(offset) {
-            all += light * light;
-            let p = [0, 1].map(|i| usize::try_from(near[i] as isize + step[i]).ok());
-            let value = |of: &ArrayView2<f32>| of.get(p[0].zip(p[1])?).map(|v| f64::from(*v));
-            let Some((v, variance)) = value(&frame.image).zip(value(&frame.variance)) else {
-                continue;
-            };
-            let Some(model) = value(&model.view()).filter(|_| v.is_finite() && variance > 0.0)
-            else {
-                continue;
-            };
+        frame.shape.eval_core(offset, core_buf);
+        let half = frame.shape.core_half() as isize;
+        let (ny, nx) = frame.image.dim();
+        let ny_i = near[0] as isize;
+        let nx_i = near[1] as isize;
+        let interior =
+            ny_i >= half && ny_i + half < ny as isize && nx_i >= half && nx_i + half < nx as isize;
+
+        let mut accumulate = |light: f64, slope: [f64; 2], v: f64, variance: f64, m: f64| {
             covered += light * light;
-            let error2 = variance + (INEXACT * model).powi(2);
-            let left = v - model;
+            let error2 = if has_model {
+                variance + (INEXACT * m).powi(2)
+            } else {
+                variance
+            };
+            let left = v - m;
             let far = left * left / (CLIP * CLIP * error2);
             let weight = if clip && far > 1.0 { 1.0 / far } else { 1.0 } / error2;
-            let along = |k: usize| slope[0] * turn[0][k] + slope[1] * turn[1][k];
-            let terms = [light, along(0), along(1), 1.0];
-            let v = left + point.flux * light;
+            let along0 = slope[0] * turn[0][0] + slope[1] * turn[1][0];
+            let along1 = slope[0] * turn[0][1] + slope[1] * turn[1][1];
+            let terms = [light, along0, along1, 1.0];
+            let rhs = left + point.flux * light;
             for i in 0..4 {
-                b[i] += weight * terms[i] * v;
-                (0..4).for_each(|j| a[i][j] += weight * terms[i] * terms[j]);
+                let wt = weight * terms[i];
+                b[i] += wt * rhs;
+                for j in i..4 {
+                    a[i][j] += wt * terms[j];
+                }
             }
+        };
+
+        if interior
+            && let (Some(img_s), Some(var_s), Some(mod_s)) = (
+                frame.image.as_slice(),
+                frame.variance.as_slice(),
+                model.as_slice(),
+            )
+        {
+            let y0 = (ny_i - half) as usize;
+            let x0 = (nx_i - half) as usize;
+            let side = 2 * frame.shape.core_half() + 1;
+            let mut k = 0usize;
+            for dy in 0..side {
+                let row = (y0 + dy) * nx + x0;
+                for dx in 0..side {
+                    let (light, slope) = core_buf[k];
+                    k += 1;
+                    all += light * light;
+                    let idx = row + dx;
+                    let v = f64::from(img_s[idx]);
+                    let variance = f64::from(var_s[idx]);
+                    if !(v.is_finite() && variance > 0.0) {
+                        continue;
+                    }
+                    let m = if has_model {
+                        f64::from(mod_s[idx])
+                    } else {
+                        0.0
+                    };
+                    accumulate(light, slope, v, variance, m);
+                }
+            }
+        } else {
+            let mut k = 0usize;
+            for sy in -half..=half {
+                let py = usize::try_from(ny_i + sy).ok();
+                for sx in -half..=half {
+                    let (light, slope) = core_buf[k];
+                    k += 1;
+                    all += light * light;
+                    let Some(p) = py.zip(usize::try_from(nx_i + sx).ok()) else {
+                        continue;
+                    };
+                    let Some(&v_f) = frame.image.get(p) else {
+                        continue;
+                    };
+                    let Some(&var_f) = frame.variance.get(p) else {
+                        continue;
+                    };
+                    let v = f64::from(v_f);
+                    let variance = f64::from(var_f);
+                    if !(v.is_finite() && variance > 0.0) {
+                        continue;
+                    }
+                    let m = if has_model {
+                        let Some(&mf) = model.get(p) else { continue };
+                        f64::from(mf)
+                    } else {
+                        0.0
+                    };
+                    accumulate(light, slope, v, variance, m);
+                }
+            }
+        }
+    }
+    for i in 0..4 {
+        let (before, after) = a.split_at_mut(i + 1);
+        let row = &before[i];
+        for (offset, dst) in after.iter_mut().enumerate() {
+            dst[i] = row[i + 1 + offset];
         }
     }
     if covered < COVERED * all || a[0][0] <= 0.0 {
@@ -341,5 +571,77 @@ mod tests {
         });
         let smooth = Smooth::through(values.collect(), (100, 100));
         assert!((smooth.value([30.0, 70.0]) - truth([30.0, 70.0])).abs() < 1e-3);
+    }
+
+    #[test]
+    fn band_render_matches_sequential_and_fit_is_thread_deterministic() {
+        let dim = (280, 280); // Spans 3 DRAW_BAND=128 bands.
+        let mut cal = Array2::<f32>::zeros(dim);
+        let mut cal_stars = Vec::new();
+        for iy in 0..4 {
+            for ix in 0..4 {
+                let cy = 35.2 + iy as f64 * 60.0;
+                let cx = 35.7 + ix as f64 * 60.0;
+                cal_stars.push(phot::Star {
+                    at: [cy, cx],
+                    flux: 2000.0,
+                });
+                for y in (cy as usize - 8)..=(cy as usize + 8) {
+                    for x in (cx as usize - 8)..=(cx as usize + 8) {
+                        let dy = y as f64 - cy;
+                        let dx = x as f64 - cx;
+                        cal[[y, x]] += (2000.0 * (-(dy * dy + dx * dx) / 2.0).exp()
+                            / std::f64::consts::TAU) as f32;
+                    }
+                }
+            }
+        }
+        let err = Array2::from_elem(dim, 1.0f32);
+        let (psf, _) =
+            phot::Psf::from_stars(cal.view(), err.view(), &cal_stars, 1.0, phot::Light::All)
+                .unwrap();
+        let shape = Shape::new(&psf);
+        let mut truth = Array2::<f32>::zeros(dim);
+        let places: Vec<[f64; 2]> = (0..36)
+            .map(|i| {
+                let y = 20.3 + (i / 6) as f64 * 42.1;
+                let x = 22.7 + (i % 6) as f64 * 41.9;
+                [y, x]
+            })
+            .collect();
+        for (i, &at) in places.iter().enumerate() {
+            shape.add(&mut truth, at, 1000.0 + 50.0 * i as f64);
+        }
+        let variance = Array2::from_elem(dim, 16.0f32);
+        let frame = Frame {
+            image: truth.view(),
+            variance: variance.view(),
+            shape: &shape,
+            back: None,
+        };
+        let run = |threads: usize| {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            pool.install(|| fit_and_render(&places, std::slice::from_ref(&frame)))
+        };
+        let (pts_a, mod_a) = run(2);
+        let (pts_b, mod_b) = run(6);
+        assert_eq!(pts_a, pts_b);
+        assert_eq!(
+            mod_a[0].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            mod_b[0].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        );
+
+        // Band-parallel render must be bit-identical to sequential `Shape::add`.
+        let mut seq = Array2::<f32>::zeros(dim);
+        for p in pts_a.iter().filter(|p| p.flux > 0.0) {
+            shape.add(&mut seq, p.at, p.flux);
+        }
+        assert_eq!(
+            mod_a[0].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            seq.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        );
     }
 }

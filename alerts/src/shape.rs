@@ -20,6 +20,10 @@ pub struct Shape {
     /// The same stamps pre-multiplied by the radial smoothstep taper, in `f32`,
     /// for fast rendering in [`add`](Self::add).
     tapered: Array2<Array2<f32>>,
+    /// Compact L1-resident central `(2*core_half+1)^2` crop of each phase stamp,
+    /// indexed `[(i * side + j) * core_len .. +core_len]`.
+    core_stamps: Vec<f64>,
+    core_half: usize,
     /// How many pixels a stamp reaches from its middle.
     reach: usize,
     pub scale: f64,
@@ -64,6 +68,10 @@ impl Shape {
         let side = 2 * PHASES + 1;
         let phase = |i: usize| (i as f64 - PHASES as f64) * PHASE;
         let reach = psf.reach();
+        let scale = psf.scale();
+        let core_half = (FIT * scale).round() as usize;
+        let core_side = 2 * core_half + 1;
+        let core_len = core_side * core_side;
         let end = reach as f64;
         let (stamps, tapered): (Vec<Array2<f64>>, Vec<Array2<f32>>) = (0..side * side)
             .into_par_iter()
@@ -80,12 +88,29 @@ impl Shape {
                 (stamp, tap)
             })
             .unzip();
+        let mut core_stamps = vec![0.0f64; side * side * core_len];
+        for (p_idx, stamp) in stamps.iter().enumerate() {
+            let dst = &mut core_stamps[p_idx * core_len..(p_idx + 1) * core_len];
+            let mut k = 0;
+            for sy in -(core_half as isize)..=(core_half as isize) {
+                let uy = reach.checked_add_signed(sy);
+                for sx in -(core_half as isize)..=(core_half as isize) {
+                    dst[k] = uy
+                        .zip(reach.checked_add_signed(sx))
+                        .and_then(|p| stamp.get(p).copied())
+                        .unwrap_or(0.0);
+                    k += 1;
+                }
+            }
+        }
         Shape {
             stamps: Array2::from_shape_vec((side, side), stamps).expect("one stamp for each phase"),
             tapered: Array2::from_shape_vec((side, side), tapered)
                 .expect("one tapered stamp for each phase"),
+            core_stamps,
+            core_half,
             reach,
-            scale: psf.scale(),
+            scale,
         }
     }
 
@@ -130,35 +155,179 @@ impl Shape {
         self.light(pixel.map(|v| v as isize), offset)
     }
 
+    pub(crate) fn core_half(&self) -> usize {
+        self.core_half
+    }
+
+    #[inline(always)]
+    fn phase_quad(&self, offset: [f64; 2]) -> [(usize, f64); 4] {
+        let side = 2 * PHASES + 1;
+        let part = |v: f64| {
+            let v = (v / PHASE + PHASES as f64).clamp(0.0, 2.0 * PHASES as f64);
+            let first = (v as usize).min(2 * PHASES - 1);
+            (first, v - first as f64)
+        };
+        let ((i, v), (j, u)) = (part(offset[0]), part(offset[1]));
+        let row0 = i * side + j;
+        let row1 = row0 + side;
+        [
+            (row0, (1.0 - v) * (1.0 - u)),
+            (row0 + 1, (1.0 - v) * u),
+            (row1, v * (1.0 - u)),
+            (row1 + 1, v * u),
+        ]
+    }
+
+    /// Evaluates `(light, [dy_slope, dx_slope])` for the compact `(2*core_half+1)^2` patch
+    /// around `offset`, writing results in row-major order into `out`.
+    pub(crate) fn eval_core(&self, offset: [f64; 2], out: &mut Vec<(f64, [f64; 2])>) {
+        const SMALL: f64 = 0.05;
+        const INV_2SMALL: f64 = 0.5 / SMALL;
+        let core_side = 2 * self.core_half + 1;
+        let core_len = core_side * core_side;
+        out.clear();
+        out.resize(core_len, (0.0, [0.0; 2]));
+
+        let [oy, ox] = offset;
+        let q_h = self.phase_quad(offset);
+        let q_ym = self.phase_quad([oy - SMALL, ox]);
+        let q_yp = self.phase_quad([oy + SMALL, ox]);
+        let q_xm = self.phase_quad([oy, ox - SMALL]);
+        let q_xp = self.phase_quad([oy, ox + SMALL]);
+
+        let slice = |idx: usize| &self.core_stamps[idx * core_len..(idx + 1) * core_len];
+        let h = [
+            (slice(q_h[0].0), q_h[0].1),
+            (slice(q_h[1].0), q_h[1].1),
+            (slice(q_h[2].0), q_h[2].1),
+            (slice(q_h[3].0), q_h[3].1),
+        ];
+        let ym = [
+            (slice(q_ym[0].0), q_ym[0].1),
+            (slice(q_ym[1].0), q_ym[1].1),
+            (slice(q_ym[2].0), q_ym[2].1),
+            (slice(q_ym[3].0), q_ym[3].1),
+        ];
+        let yp = [
+            (slice(q_yp[0].0), q_yp[0].1),
+            (slice(q_yp[1].0), q_yp[1].1),
+            (slice(q_yp[2].0), q_yp[2].1),
+            (slice(q_yp[3].0), q_yp[3].1),
+        ];
+        let xm = [
+            (slice(q_xm[0].0), q_xm[0].1),
+            (slice(q_xm[1].0), q_xm[1].1),
+            (slice(q_xm[2].0), q_xm[2].1),
+            (slice(q_xm[3].0), q_xm[3].1),
+        ];
+        let xp = [
+            (slice(q_xp[0].0), q_xp[0].1),
+            (slice(q_xp[1].0), q_xp[1].1),
+            (slice(q_xp[2].0), q_xp[2].1),
+            (slice(q_xp[3].0), q_xp[3].1),
+        ];
+
+        for (k, dst) in out.iter_mut().enumerate() {
+            let eval = |q: &[(&[f64], f64); 4]| {
+                q[0].0[k] * q[0].1 + q[1].0[k] * q[1].1 + q[2].0[k] * q[2].1 + q[3].0[k] * q[3].1
+            };
+            let light = eval(&h);
+            let sy = (eval(&yp) - eval(&ym)) * INV_2SMALL;
+            let sx = (eval(&xp) - eval(&xm)) * INV_2SMALL;
+            *dst = (light, [sy, sx]);
+        }
+    }
+
     /// The pixels around the one that a source is in, with their light and how it changes
     /// as the source moves along both axes.
     pub fn core(&self, offset: [f64; 2]) -> impl Iterator<Item = ([isize; 2], f64, [f64; 2])> {
-        const SMALL: f64 = 0.05;
-        let half = (FIT * self.scale).round() as isize;
+        let half = self.core_half as isize;
+        let mut buf = Vec::with_capacity((2 * self.core_half + 1).pow(2));
+        self.eval_core(offset, &mut buf);
         let steps = (-half..=half).flat_map(move |y| (-half..=half).map(move |x| [y, x]));
-        let [y, x] = offset;
-        let ends = [
-            [y - SMALL, x],
-            [y + SMALL, x],
-            [y, x - SMALL],
-            [y, x + SMALL],
+        steps
+            .zip(buf)
+            .map(|(step, (light, slope))| (step, light, slope))
+    }
+
+    /// Adds a source to a contiguous horizontal band `[y_start .. y_start + band_h]` of an image.
+    pub(crate) fn add_band(
+        &self,
+        band: &mut [f32],
+        y_start: usize,
+        band_h: usize,
+        nx: usize,
+        at: [f64; 2],
+        flux: f64,
+    ) {
+        let near = at.map(|v| v.round() as isize);
+        let offset = [at[0] - near[0] as f64, at[1] - near[1] as f64];
+        let reach = self.reach as isize;
+        let col_start = (near[1] - reach).clamp(0, nx as isize) as usize;
+        let col_end = (near[1] + reach + 1).clamp(0, nx as isize) as usize;
+        if col_start >= col_end {
+            return;
+        }
+        let y_end = y_start + band_h;
+        let row_start = (near[0] - reach).clamp(y_start as isize, y_end as isize) as usize;
+        let row_end = (near[0] + reach + 1).clamp(y_start as isize, y_end as isize) as usize;
+        if row_start >= row_end {
+            return;
+        }
+        let first_x = (col_start as isize - near[1] + reach) as usize;
+        let first_y = (row_start as isize - near[0] + reach) as usize;
+        let part = |v: f64| {
+            let v = (v / PHASE + PHASES as f64).clamp(0.0, 2.0 * PHASES as f64);
+            let first = (v as usize).min(2 * PHASES - 1);
+            (first, v - first as f64)
+        };
+        let ((i, v), (j, u)) = (part(offset[0]), part(offset[1]));
+        let weights = [
+            (flux * (1.0 - v) * (1.0 - u)) as f32,
+            (flux * (1.0 - v) * u) as f32,
+            (flux * v * (1.0 - u)) as f32,
+            (flux * v * u) as f32,
         ];
-        let (here, ends) = (self.around(offset), ends.map(|end| self.around(end)));
-        steps.map(move |step| {
-            let p = step.map(|v| self.reach.wrapping_add_signed(v));
-            let [a, b, c, d] = ends.each_ref().map(|end| end.light(p.into()));
-            let slope = [b - a, d - c].map(|v| v / (2.0 * SMALL));
-            (step, here.light(p.into()), slope)
-        })
+        let s00 = &self.tapered[[i, j]];
+        let s01 = &self.tapered[[i, j + 1]];
+        let s10 = &self.tapered[[i + 1, j]];
+        let s11 = &self.tapered[[i + 1, j + 1]];
+        let stamp_stride = s00.ncols();
+        let stamps = [
+            s00.as_slice().expect("a stamp is contiguous"),
+            s01.as_slice().expect("a stamp is contiguous"),
+            s10.as_slice().expect("a stamp is contiguous"),
+            s11.as_slice().expect("a stamp is contiguous"),
+        ];
+        let len = col_end - col_start;
+        let n_rows = row_end - row_start;
+        let band_row0 = row_start - y_start;
+        add_tapered_rows(
+            band,
+            nx,
+            band_row0,
+            col_start,
+            n_rows,
+            len,
+            stamps,
+            stamp_stride,
+            first_y,
+            first_x,
+            weights,
+        );
     }
 
     /// Adds a source to an image. Its light fades out before the end of the stamp, so
     /// that it is the same whichever way the image is turned.
     pub fn add(&self, image: &mut Array2<f32>, at: [f64; 2], flux: f64) {
+        let (ny, nx) = image.dim();
+        if let Some(img_all) = image.as_slice_mut() {
+            self.add_band(img_all, 0, ny, nx, at, flux);
+            return;
+        }
         let near = at.map(|v| v.round() as isize);
         let offset = [at[0] - near[0] as f64, at[1] - near[1] as f64];
         let reach = self.reach as isize;
-        let (ny, nx) = image.dim();
         let on = |middle: isize, n: usize| {
             let clamp = |v: isize| v.clamp(0, n as isize) as usize;
             clamp(middle - reach)..clamp(middle + reach + 1)
@@ -188,36 +357,20 @@ impl Shape {
         let s10 = &self.tapered[[i + 1, j]];
         let s11 = &self.tapered[[i + 1, j + 1]];
         let stamp_stride = s00.ncols();
-        let img_stride = nx;
         let len = columns.len();
         let a_all = s00.as_slice().expect("a stamp is contiguous");
         let b_all = s01.as_slice().expect("a stamp is contiguous");
         let c_all = s10.as_slice().expect("a stamp is contiguous");
         let d_all = s11.as_slice().expect("a stamp is contiguous");
-        if let Some(img_all) = image.as_slice_mut() {
-            for y in rows {
-                let s_off = on_stamp(y, near[0]) * stamp_stride + first;
-                let i_off = y * img_stride + columns.start;
-                let a = &a_all[s_off..s_off + len];
-                let b = &b_all[s_off..s_off + len];
-                let c = &c_all[s_off..s_off + len];
-                let d = &d_all[s_off..s_off + len];
-                let out = &mut img_all[i_off..i_off + len];
-                for k in 0..len {
-                    out[k] += w00 * a[k] + w01 * b[k] + w10 * c[k] + w11 * d[k];
-                }
-            }
-        } else {
-            for y in rows {
-                let s_off = on_stamp(y, near[0]) * stamp_stride + first;
-                let a = &a_all[s_off..s_off + len];
-                let b = &b_all[s_off..s_off + len];
-                let c = &c_all[s_off..s_off + len];
-                let d = &d_all[s_off..s_off + len];
-                let mut out = image.slice_mut(s![y, columns.clone()]);
-                for (k, out) in out.iter_mut().enumerate() {
-                    *out += w00 * a[k] + w01 * b[k] + w10 * c[k] + w11 * d[k];
-                }
+        for y in rows {
+            let s_off = on_stamp(y, near[0]) * stamp_stride + first;
+            let a = &a_all[s_off..s_off + len];
+            let b = &b_all[s_off..s_off + len];
+            let c = &c_all[s_off..s_off + len];
+            let d = &d_all[s_off..s_off + len];
+            let mut out = image.slice_mut(s![y, columns.clone()]);
+            for (k, out) in out.iter_mut().enumerate() {
+                *out += w00 * a[k] + w01 * b[k] + w10 * c[k] + w11 * d[k];
             }
         }
     }
@@ -244,36 +397,29 @@ impl Shape {
         at: [f64; 2],
         moves: bool,
     ) -> Option<Fitted> {
-        const SMALL: f64 = 0.05;
         let sky = self.sky(image, at);
-        let half = (FIT * self.scale).round() as isize;
-        let side = (2 * half + 1) as usize;
+        let half = self.core_half as isize;
+        let side = 2 * self.core_half + 1;
         let start = at;
         let mut at = at;
         let mut last = None;
         let mut values = Vec::with_capacity(side * side);
+        let mut core_buf = Vec::with_capacity(side * side);
         for _ in 0..12 {
             let pixel = at.map(f64::round);
             let offset = [at[0] - pixel[0], at[1] - pixel[1]];
-            let here = self.around(offset);
-            let [oy, ox] = offset;
-            let ends = [
-                self.around([oy - SMALL, ox]),
-                self.around([oy + SMALL, ox]),
-                self.around([oy, ox - SMALL]),
-                self.around([oy, ox + SMALL]),
-            ];
+            self.eval_core(offset, &mut core_buf);
             let (mut a, mut b) = ([[0.0; 3]; 3], [0.0; 3]);
             let (mut covered, mut all, mut noise, mut chi2, mut pixels) = (0.0, 0.0, 0.0, 0.0, 0);
             values.clear();
             let py0 = pixel[0] as isize;
             let px0 = pixel[1] as isize;
+            let mut k = 0usize;
             for sy in -half..=half {
                 let py = usize::try_from(py0 + sy).ok();
-                let stamp_y = self.reach.checked_add_signed(sy);
                 for sx in -half..=half {
-                    let sp = stamp_y.zip(self.reach.checked_add_signed(sx));
-                    let light = sp.map_or(0.0, |sp| here.light(sp));
+                    let (light, slope) = core_buf[k];
+                    k += 1;
                     all += light * light;
                     let p = py.zip(usize::try_from(px0 + sx).ok());
                     let Some((v, var)) = p.and_then(|p| Some((*image.get(p)?, *variance.get(p)?)))
@@ -283,13 +429,6 @@ impl Shape {
                     if !(v.is_finite() && var > 0.0) {
                         continue;
                     }
-                    let slope = match sp {
-                        Some(sp) => [
-                            (ends[1].light(sp) - ends[0].light(sp)) / (2.0 * SMALL),
-                            (ends[3].light(sp) - ends[2].light(sp)) / (2.0 * SMALL),
-                        ],
-                        None => [0.0, 0.0],
-                    };
                     let terms = [light, slope[0], slope[1]];
                     let v = f64::from(v) - sky;
                     for i in 0..3 {
@@ -395,25 +534,55 @@ impl Shape {
     fn sky(&self, image: ArrayView2<f32>, at: [f64; 2]) -> f64 {
         let [inner, outer] = SKY.map(|r| r * self.scale);
         let (inner2, outer2) = (inner * inner, outer * outer);
+        let (ny, nx) = image.dim();
         let ends = |i: usize, n: usize| {
             let on = |v: f64| v.clamp(0.0, n as f64) as usize;
             on(at[i] - outer)..on(at[i] + outer + 1.0)
         };
         let mut values = Vec::with_capacity(((outer2 - inner2) * std::f64::consts::PI) as usize);
-        let cols = ends(1, image.ncols());
-        for y in ends(0, image.nrows()) {
+        let cols = ends(1, nx);
+        let img_slice = image.as_slice();
+        for y in ends(0, ny) {
             let dy = y as f64 - at[0];
             let dy2 = dy * dy;
-            let row = image.row(y);
-            for x in cols.clone() {
-                let dx = x as f64 - at[1];
-                let r2 = dy2 + dx * dx;
-                if r2 >= inner2 && r2 < outer2 {
-                    let v = row[x];
-                    if v.is_finite() {
-                        values.push(v);
+            if dy2 >= outer2 {
+                continue;
+            }
+            let max_dx = (outer2 - dy2).sqrt();
+            let x_start = ((at[1] - max_dx - 1.0).max(cols.start as f64) as usize).min(cols.end);
+            let x_end = ((at[1] + max_dx + 2.0).max(x_start as f64) as usize).min(cols.end);
+            let row_slice = img_slice.map(|s| &s[y * nx..(y + 1) * nx]);
+            let mut scan = |range: std::ops::Range<usize>| {
+                if let Some(row) = row_slice {
+                    for (x, &v) in row[range.clone()].iter().enumerate() {
+                        let dx = (range.start + x) as f64 - at[1];
+                        let r2 = dy2 + dx * dx;
+                        if r2 >= inner2 && r2 < outer2 && v.is_finite() {
+                            values.push(v);
+                        }
+                    }
+                } else {
+                    let row = image.row(y);
+                    for x in range {
+                        let dx = x as f64 - at[1];
+                        let r2 = dy2 + dx * dx;
+                        if r2 >= inner2 && r2 < outer2 {
+                            let v = row[x];
+                            if v.is_finite() {
+                                values.push(v);
+                            }
+                        }
                     }
                 }
+            };
+            if dy2 < inner2 {
+                let min_dx = (inner2 - dy2).sqrt();
+                let hole_start = ((at[1] - min_dx + 1.0).max(x_start as f64) as usize).min(x_end);
+                let hole_end = ((at[1] + min_dx - 1.0).max(hole_start as f64) as usize).min(x_end);
+                scan(x_start..hole_start);
+                scan(hole_end..x_end);
+            } else {
+                scan(x_start..x_end);
             }
         }
         if values.is_empty() {
@@ -421,5 +590,111 @@ impl Shape {
         }
         let middle = values.len() / 2;
         f64::from(*values.select_nth_unstable_by(middle, f32::total_cmp).1)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_tapered_rows(
+    band: &mut [f32],
+    nx: usize,
+    band_row0: usize,
+    col_start: usize,
+    n_rows: usize,
+    len: usize,
+    stamps: [&[f32]; 4],
+    stamp_stride: usize,
+    first_y: usize,
+    first_x: usize,
+    weights: [f32; 4],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        #[target_feature(enable = "avx2,fma")]
+        #[allow(clippy::too_many_arguments)]
+        fn wide(
+            band: &mut [f32],
+            nx: usize,
+            band_row0: usize,
+            col_start: usize,
+            n_rows: usize,
+            len: usize,
+            stamps: [&[f32]; 4],
+            stamp_stride: usize,
+            first_y: usize,
+            first_x: usize,
+            weights: [f32; 4],
+        ) {
+            add_tapered_rows_inner(
+                band,
+                nx,
+                band_row0,
+                col_start,
+                n_rows,
+                len,
+                stamps,
+                stamp_stride,
+                first_y,
+                first_x,
+                weights,
+            );
+        }
+        // SAFETY: the processor has these instructions.
+        return unsafe {
+            wide(
+                band,
+                nx,
+                band_row0,
+                col_start,
+                n_rows,
+                len,
+                stamps,
+                stamp_stride,
+                first_y,
+                first_x,
+                weights,
+            )
+        };
+    }
+    add_tapered_rows_inner(
+        band,
+        nx,
+        band_row0,
+        col_start,
+        n_rows,
+        len,
+        stamps,
+        stamp_stride,
+        first_y,
+        first_x,
+        weights,
+    );
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn add_tapered_rows_inner(
+    band: &mut [f32],
+    nx: usize,
+    band_row0: usize,
+    col_start: usize,
+    n_rows: usize,
+    len: usize,
+    [a_all, b_all, c_all, d_all]: [&[f32]; 4],
+    stamp_stride: usize,
+    first_y: usize,
+    first_x: usize,
+    [w00, w01, w10, w11]: [f32; 4],
+) {
+    for r in 0..n_rows {
+        let s_off = (first_y + r) * stamp_stride + first_x;
+        let i_off = (band_row0 + r) * nx + col_start;
+        let a = &a_all[s_off..s_off + len];
+        let b = &b_all[s_off..s_off + len];
+        let c = &c_all[s_off..s_off + len];
+        let d = &d_all[s_off..s_off + len];
+        let out = &mut band[i_off..i_off + len];
+        for k in 0..len {
+            out[k] += w00 * a[k] + w01 * b[k] + w10 * c[k] + w11 * d[k];
+        }
     }
 }

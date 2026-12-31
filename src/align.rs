@@ -136,26 +136,79 @@ impl Mapping {
         let (first_y, wy) = cubic(position[0], self.lattice.nrows());
         let (first_x, wx) = cubic(position[1], self.lattice.ncols());
         let mut out = [0.0; 2];
-        for (i, wy) in wy.iter().enumerate() {
-            for (j, wx) in wx.iter().enumerate() {
-                let node = self.lattice[[first_y + i, first_x + j]];
-                out[0] += wy * wx * node[0];
-                out[1] += wy * wx * node[1];
+        if let Some(slice) = self.lattice.as_slice() {
+            let nx = self.lattice.ncols();
+            for (i, &wyi) in wy.iter().enumerate() {
+                let row = &slice[(first_y + i) * nx + first_x..][..4];
+                let ry0 =
+                    wx[0] * row[0][0] + wx[1] * row[1][0] + wx[2] * row[2][0] + wx[3] * row[3][0];
+                let ry1 =
+                    wx[0] * row[0][1] + wx[1] * row[1][1] + wx[2] * row[2][1] + wx[3] * row[3][1];
+                out[0] += wyi * ry0;
+                out[1] += wyi * ry1;
+            }
+        } else {
+            for (i, wy) in wy.iter().enumerate() {
+                for (j, wx) in wx.iter().enumerate() {
+                    let node = self.lattice[[first_y + i, first_x + j]];
+                    out[0] += wy * wx * node[0];
+                    out[1] += wy * wx * node[1];
+                }
             }
         }
         out
     }
 
+    /// Both [`at`](Self::at) and the analytical [`jacobian`](Self::jacobian) from a single
+    /// 4x4 lattice lookup.
+    pub fn at_and_jacobian(&self, position: [f64; 2]) -> ([f64; 2], [[f64; 2]; 2]) {
+        let (first_y, wy, dwy) = cubic_with_deriv(position[0], self.lattice.nrows());
+        let (first_x, wx, dwx) = cubic_with_deriv(position[1], self.lattice.ncols());
+        let (mut val, mut dy, mut dx) = ([0.0; 2], [0.0; 2], [0.0; 2]);
+        if let Some(slice) = self.lattice.as_slice() {
+            let nx = self.lattice.ncols();
+            for i in 0..4 {
+                let row = &slice[(first_y + i) * nx + first_x..][..4];
+                let (mut r0, mut r1, mut dr0, mut dr1) = (0.0, 0.0, 0.0, 0.0);
+                for j in 0..4 {
+                    let n = row[j];
+                    r0 += wx[j] * n[0];
+                    r1 += wx[j] * n[1];
+                    dr0 += dwx[j] * n[0];
+                    dr1 += dwx[j] * n[1];
+                }
+                val[0] += wy[i] * r0;
+                val[1] += wy[i] * r1;
+                dy[0] += dwy[i] * r0;
+                dy[1] += dwy[i] * r1;
+                dx[0] += wy[i] * dr0;
+                dx[1] += wy[i] * dr1;
+            }
+        } else {
+            for i in 0..4 {
+                let (mut r0, mut r1, mut dr0, mut dr1) = (0.0, 0.0, 0.0, 0.0);
+                for j in 0..4 {
+                    let n = self.lattice[[first_y + i, first_x + j]];
+                    r0 += wx[j] * n[0];
+                    r1 += wx[j] * n[1];
+                    dr0 += dwx[j] * n[0];
+                    dr1 += dwx[j] * n[1];
+                }
+                val[0] += wy[i] * r0;
+                val[1] += wy[i] * r1;
+                dy[0] += dwy[i] * r0;
+                dy[1] += dwy[i] * r1;
+                dx[0] += wy[i] * dr0;
+                dx[1] += wy[i] * dr1;
+            }
+        }
+        (val, [[dy[0], dx[0]], [dy[1], dx[1]]])
+    }
+
     /// The change in the other image's `[y, x]` per pixel along this one's y and
     /// x: element `[i][j]` is the derivative of coordinate `i` along axis `j`.
-    pub fn jacobian(&self, [y, x]: [f64; 2]) -> [[f64; 2]; 2] {
-        let along = |a: [f64; 2], b: [f64; 2]| {
-            let (a, b) = (self.at(a), self.at(b));
-            [b[0] - a[0], b[1] - a[1]]
-        };
-        let dy = along([y - 0.5, x], [y + 0.5, x]);
-        let dx = along([y, x - 0.5], [y, x + 0.5]);
-        [[dy[0], dx[0]], [dy[1], dx[1]]]
+    pub fn jacobian(&self, position: [f64; 2]) -> [[f64; 2]; 2] {
+        self.at_and_jacobian(position).1
     }
 
     /// The other image on this one's pixels.
@@ -346,6 +399,28 @@ fn cubic(position: f64, nodes: usize) -> (usize, [f64; 4]) {
     (first, weights)
 }
 
+/// [`cubic`] together with the derivative of its weights with respect to `position`.
+fn cubic_with_deriv(position: f64, nodes: usize) -> (usize, [f64; 4], [f64; 4]) {
+    let inv_step = 1.0 / STEP as f64;
+    let cells = position * inv_step;
+    let first = (cells.floor().max(0.0) as usize).min(nodes - 4);
+    let t = cells - first as f64;
+    let t2 = t * t;
+    let weights = [
+        -t * (t - 1.0) * (t - 2.0) / 6.0,
+        (t + 1.0) * (t - 1.0) * (t - 2.0) / 2.0,
+        -(t + 1.0) * t * (t - 2.0) / 2.0,
+        (t + 1.0) * t * (t - 1.0) / 6.0,
+    ];
+    let derivs = [
+        (-3.0 * t2 + 6.0 * t - 2.0) * (inv_step / 6.0),
+        (3.0 * t2 - 4.0 * t - 1.0) * (inv_step / 2.0),
+        (-3.0 * t2 + 2.0 * t + 2.0) * (inv_step / 2.0),
+        (3.0 * t2 - 1.0) * (inv_step / 6.0),
+    ];
+    (first, weights, derivs)
+}
+
 /// Reads an image between its pixels.
 enum Sampler<'a, P> {
     Bilinear(ArrayView2<'a, P>),
@@ -406,14 +481,18 @@ fn find_places(line: &[[f64; 2]], columns: &[(usize, [f64; 4])], out: &mut [Plac
 }
 
 fn find_sources(sources: ArrayView2<bool>, share: f64, places: &[Place], out: &mut [bool]) {
+    let pixels = sources.as_slice();
+    let nx = sources.ncols();
     for (out, place) in out.iter_mut().zip(places) {
-        *out = place.bilinear(&sources, |s| f64::from(u8::from(s))) >= share;
+        *out = place.bilinear_slice(&sources, pixels, nx, |s| f64::from(u8::from(s))) >= share;
     }
 }
 
 fn bilinear_row[P: Pixel](image: ArrayView2<P>, places: &[Place], out: &mut [P]) {
+    let pixels = image.as_slice();
+    let nx = image.ncols();
     for (out, place) in out.iter_mut().zip(places) {
-        *out = P::from_value(place.bilinear(&image, P::value));
+        *out = P::from_value(place.bilinear_slice(&image, pixels, nx, P::value));
     }
 }
 
@@ -499,9 +578,15 @@ impl Place {
     }
 
     /// The value between four pixels; NaN if one that matters is missing or
-    /// outside.
+    /// outside. Uses contiguous slice indexing when available.
     #[inline(always)]
-    fn bilinear<T: Copy>(&self, image: &ArrayView2<T>, value: impl Fn(T) -> f64) -> f64 {
+    fn bilinear_slice<T: Copy>(
+        &self,
+        image: &ArrayView2<T>,
+        pixels: Option<&[T]>,
+        nx: usize,
+        value: impl Fn(T) -> f64,
+    ) -> f64 {
         let [ty, tx] = self.past;
         let weights = [
             (1.0 - ty) * (1.0 - tx),
@@ -510,15 +595,29 @@ impl Place {
             ty * tx,
         ];
         if let Some([y, x]) = self.first(image.dim(), 2, 0) {
-            let sum = weights[0] * value(image[[y, x]])
-                + weights[1] * value(image[[y, x + 1]])
-                + weights[2] * value(image[[y + 1, x]])
-                + weights[3] * value(image[[y + 1, x + 1]]);
+            let sum = if let Some(pixels) = pixels {
+                let r0 = y * nx + x;
+                let r1 = r0 + nx;
+                weights[0] * value(pixels[r0])
+                    + weights[1] * value(pixels[r0 + 1])
+                    + weights[2] * value(pixels[r1])
+                    + weights[3] * value(pixels[r1 + 1])
+            } else {
+                weights[0] * value(image[[y, x]])
+                    + weights[1] * value(image[[y, x + 1]])
+                    + weights[2] * value(image[[y + 1, x]])
+                    + weights[3] * value(image[[y + 1, x + 1]])
+            };
             if sum.is_finite() {
                 return sum;
             }
         }
         self.bilinear_of_some(image, weights, value)
+    }
+
+    #[inline(always)]
+    fn bilinear<T: Copy>(&self, image: &ArrayView2<T>, value: impl Fn(T) -> f64) -> f64 {
+        self.bilinear_slice(image, image.as_slice(), image.ncols(), value)
     }
 
     #[cold]
@@ -732,5 +831,44 @@ mod tests {
         let none = Mapping::new((20, 20), |_| None);
         let out = none.resample(ramp((20, 20)).view(), Interpolation::Bilinear);
         assert!(out.iter().all(|v| v.is_nan()));
+    }
+
+    #[test]
+    fn at_and_jacobian_matches_finite_differences() {
+        // Smooth nonlinear distortion spanning multiple STEP=16 cells.
+        let warp = Mapping::new((128, 128), |[y, x]| {
+            Some([
+                1.05 * y - 0.12 * x + 1e-4 * y * x + 5.0,
+                0.11 * y + 0.96 * x - 8e-5 * x * x + 3.0,
+            ])
+        });
+        for pos in [[10.3, 14.7], [47.9, 64.0], [80.2, 95.6], [112.5, 31.1]] {
+            let (at, jac) = warp.at_and_jacobian(pos);
+            assert_eq!(at, warp.at(pos));
+            let eps = 1e-4;
+            let dy = [
+                (warp.at([pos[0] + eps, pos[1]])[0] - warp.at([pos[0] - eps, pos[1]])[0])
+                    / (2.0 * eps),
+                (warp.at([pos[0] + eps, pos[1]])[1] - warp.at([pos[0] - eps, pos[1]])[1])
+                    / (2.0 * eps),
+            ];
+            let dx = [
+                (warp.at([pos[0], pos[1] + eps])[0] - warp.at([pos[0], pos[1] - eps])[0])
+                    / (2.0 * eps),
+                (warp.at([pos[0], pos[1] + eps])[1] - warp.at([pos[0], pos[1] - eps])[1])
+                    / (2.0 * eps),
+            ];
+            let expected = [[dy[0], dx[0]], [dy[1], dx[1]]];
+            for i in 0..2 {
+                for j in 0..2 {
+                    assert!(
+                        (jac[i][j] - expected[i][j]).abs() < 1e-6,
+                        "pos={pos:?} [{i}][{j}]: got={} expected={}",
+                        jac[i][j],
+                        expected[i][j]
+                    );
+                }
+            }
+        }
     }
 }
