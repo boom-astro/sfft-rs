@@ -737,7 +737,7 @@ mod tests {
             })
             .into();
         let new = sky(SHAPE, [0.0; 2], &new);
-        let judge = Some(new.view()).filter(|_| is_judged);
+        let judge = is_judged.then_some(new.view());
         let scene = Scene::new(SHAPE, &mut images, &likeness(), judge);
         scene.light[[90, 90]] / new[[45, 45]]
     }
