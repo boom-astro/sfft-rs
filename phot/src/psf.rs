@@ -262,11 +262,14 @@ impl Psf {
         let mut cleaned = (self, stars.to_vec());
         for _ in 0..CLEANINGS {
             let (psf, stars) = &cleaned;
-            let stamps = stars.par_iter().filter_map(|star| {
-                let mut stamp = Stamp::cut(image, error, star, psf.reach())?;
-                stamp.remove_neighbours(psf, sources);
-                Some(stamp)
-            });
+            let stamps = stars
+                .par_iter()
+                .map_init(RemoveScratch::default, |scratch, star| {
+                    let mut stamp = Stamp::cut(image, error, star, psf.reach())?;
+                    stamp.remove_neighbours(psf, sources, scratch);
+                    Some(stamp)
+                })
+                .flatten();
             let Ok(better) = psf.clone().settle(stamps.collect(), light, true) else {
                 break;
             };
@@ -398,6 +401,127 @@ impl Psf {
         total
     }
 
+    /// Evaluates the PSF over `[rows, cols]` relative to `on`, using separable 1D spline passes.
+    fn eval_box(
+        &self,
+        on: [f64; 2],
+        rows: std::ops::Range<usize>,
+        cols: std::ops::Range<usize>,
+        scratch: &mut EvalScratch,
+        mut visit: impl FnMut(usize, usize, f64),
+    ) {
+        if rows.is_empty() || cols.is_empty() {
+            return;
+        }
+        let fine = self.grid.fine;
+        let (fine_f, center, stride) = (fine as f64, self.grid.center() as f64, self.grid.side());
+        let last = stride as f64 - 2.001;
+        let nodes = self.nodes.as_slice().expect("psf nodes are contiguous");
+        let (my, mx) = (self.middle[0] - on[0], self.middle[1] - on[1]);
+
+        let ny0 = (rows.start as f64 + my) * fine_f + center;
+        let ny1 = ((rows.end - 1) as f64 + my) * fine_f + center;
+        let nx0 = (cols.start as f64 + mx) * fine_f + center;
+        let nx1 = ((cols.end - 1) as f64 + mx) * fine_f + center;
+        let interior = ny0 >= 1.0 && ny1 <= last && nx0 >= 1.0 && nx1 <= last;
+
+        if interior {
+            let (ry0, rx0) = (ny0 as usize - 1, nx0 as usize - 1);
+            let (wy, wx) = (spline(ny0 - ny0.floor()), spline(nx0 - nx0.floor()));
+            let ncols = (cols.end - 1 - cols.start) * fine + 4;
+            scratch.vy.resize(ncols, 0.0);
+            let vy = &mut scratch.vy[..ncols];
+            for y in rows.clone() {
+                let ry = ry0 + (y - rows.start) * fine;
+                let r0 = &nodes[ry * stride + rx0..][..ncols];
+                let r1 = &nodes[(ry + 1) * stride + rx0..][..ncols];
+                let r2 = &nodes[(ry + 2) * stride + rx0..][..ncols];
+                let r3 = &nodes[(ry + 3) * stride + rx0..][..ncols];
+                for c in 0..ncols {
+                    vy[c] = wy[0] * r0[c] + wy[1] * r1[c] + wy[2] * r2[c] + wy[3] * r3[c];
+                }
+                for (k, x) in cols.clone().enumerate() {
+                    let p = &vy[k * fine..][..4];
+                    visit(
+                        y,
+                        x,
+                        wx[0] * p[0] + wx[1] * p[1] + wx[2] * p[2] + wx[3] * p[3],
+                    );
+                }
+            }
+            return;
+        }
+
+        for y in rows {
+            for x in cols.clone() {
+                visit(y, x, self.value([y as f64 - on[0], x as f64 - on[1]]));
+            }
+        }
+    }
+
+    /// Evaluates the PSF and its `[dy, dx]` slopes over `[rows, cols]` relative to `on`.
+    fn eval_box_and_slope(
+        &self,
+        on: [f64; 2],
+        rows: std::ops::Range<usize>,
+        cols: std::ops::Range<usize>,
+        scratch: &mut EvalScratch,
+        mut visit: impl FnMut(usize, usize, f64, [f64; 2]),
+    ) {
+        if rows.is_empty() || cols.is_empty() {
+            return;
+        }
+        let fine = self.grid.fine;
+        let (fine_f, center, stride) = (fine as f64, self.grid.center() as f64, self.grid.side());
+        let last = stride as f64 - 2.001;
+        let nodes = self.nodes.as_slice().expect("psf nodes are contiguous");
+        let (my, mx) = (self.middle[0] - on[0], self.middle[1] - on[1]);
+
+        let ny0 = (rows.start as f64 + my) * fine_f + center;
+        let ny1 = ((rows.end - 1) as f64 + my) * fine_f + center;
+        let nx0 = (cols.start as f64 + mx) * fine_f + center;
+        let nx1 = ((cols.end - 1) as f64 + mx) * fine_f + center;
+        let interior = ny0 >= 1.0 && ny1 <= last && nx0 >= 1.0 && nx1 <= last;
+
+        if interior {
+            let (ry0, rx0) = (ny0 as usize - 1, nx0 as usize - 1);
+            let (ty, tx) = (ny0 - ny0.floor(), nx0 - nx0.floor());
+            let (wy, sy) = (spline(ty), spline_slope(ty));
+            let (wx, sx) = (spline(tx), spline_slope(tx));
+            let ncols = (cols.end - 1 - cols.start) * fine + 4;
+            scratch.vy.resize(ncols, 0.0);
+            scratch.dsy.resize(ncols, 0.0);
+            let (vy, dsy) = (&mut scratch.vy[..ncols], &mut scratch.dsy[..ncols]);
+            for y in rows.clone() {
+                let ry = ry0 + (y - rows.start) * fine;
+                let r0 = &nodes[ry * stride + rx0..][..ncols];
+                let r1 = &nodes[(ry + 1) * stride + rx0..][..ncols];
+                let r2 = &nodes[(ry + 2) * stride + rx0..][..ncols];
+                let r3 = &nodes[(ry + 3) * stride + rx0..][..ncols];
+                for c in 0..ncols {
+                    let (a0, a1, a2, a3) = (r0[c], r1[c], r2[c], r3[c]);
+                    vy[c] = wy[0] * a0 + wy[1] * a1 + wy[2] * a2 + wy[3] * a3;
+                    dsy[c] = sy[0] * a0 + sy[1] * a1 + sy[2] * a2 + sy[3] * a3;
+                }
+                for (k, x) in cols.clone().enumerate() {
+                    let (p, q) = (&vy[k * fine..][..4], &dsy[k * fine..][..4]);
+                    let val = wx[0] * p[0] + wx[1] * p[1] + wx[2] * p[2] + wx[3] * p[3];
+                    let dy = (wx[0] * q[0] + wx[1] * q[1] + wx[2] * q[2] + wx[3] * q[3]) * fine_f;
+                    let dx = (sx[0] * p[0] + sx[1] * p[1] + sx[2] * p[2] + sx[3] * p[3]) * fine_f;
+                    visit(y, x, val, [dy, dx]);
+                }
+            }
+            return;
+        }
+
+        for y in rows {
+            for x in cols.clone() {
+                let (val, slope) = self.value_and_slope([y as f64 - on[0], x as f64 - on[1]]);
+                visit(y, x, val, slope);
+            }
+        }
+    }
+
     fn light_within(&self, radius: f64) -> f64 {
         let light: f64 = self
             .grid
@@ -421,13 +545,13 @@ impl Psf {
     }
 
     fn typical_misfit(&self, stamps: &[Stamp]) -> f64 {
-        let mut misfits: Vec<f64> = stamps.iter().map(|s| s.misfit(self)).collect();
+        let mut misfits: Vec<f64> = stamps.par_iter().map(|s| s.misfit(self)).collect();
         crate::sky::median(&mut misfits)
     }
 
     /// Leaves out stamps whose cores differ from the PSF much more than others'.
     fn drop_misfits(&self, stamps: &mut Vec<Stamp>) {
-        let misfits: Vec<f64> = stamps.iter().map(|s| s.misfit(self)).collect();
+        let misfits: Vec<f64> = stamps.par_iter().map(|s| s.misfit(self)).collect();
         let middle = crate::sky::median(&mut misfits.clone());
         let mut distances: Vec<f64> = misfits.iter().map(|m| (m - middle).abs()).collect();
         let limit = middle + 6.0 * crate::sky::median(&mut distances);
@@ -440,23 +564,7 @@ impl Psf {
     fn refined(&self, stamps: &[Stamp], clip: bool, pool: &mut SystemPool) -> Psf {
         let reach_lim = self.reach() as f64 + 0.5;
         let system = pool.build(stamps, |local, stamp| {
-            let inv_flux = 1.0 / stamp.flux;
-            let inv_flux2 = inv_flux * inv_flux;
-            for (p, &data) in stamp.data.indexed_iter() {
-                let offset = stamp.offset(p);
-                if data.is_nan() || offset[0].abs() > reach_lim || offset[1].abs() > reach_lim {
-                    continue;
-                }
-                let (value, model) = (data * inv_flux, self.value(offset));
-                let error2 = stamp.variance[p] * inv_flux2 + (VARIATION * model).powi(2);
-                if clip
-                    && (value - model).powi(2)
-                        > OUTLIER * OUTLIER * (error2 + (0.1 * model).powi(2))
-                {
-                    continue;
-                }
-                local.add_pixel(offset, value, 1.0 / error2);
-            }
+            local.add_stamp_refined(self, stamp, clip, reach_lim);
         });
         system.add_smoothness(&self.brightness());
         let mut psf = Psf {
@@ -562,96 +670,157 @@ impl Stamp {
 
     /// Fits the star and its neighbours together, and takes the neighbours' light and the
     /// sky out, which is lower between sources than where the image has most of them.
-    fn remove_neighbours(&mut self, psf: &Psf, sources: &[Source]) {
+    fn remove_neighbours(&mut self, psf: &Psf, sources: &[Source], scratch: &mut RemoveScratch) {
         let reach = psf.reach() as f64;
+        let (side, _) = self.data.dim();
+        let npix = side * side;
         let row = self.first[0] as f64 + reach;
         let first = sources.partition_point(|s| s.at[0] < row - 1.5 * reach);
         let near = sources[first..].iter();
         let near = near.take_while(|s| s.at[0] < row + 1.5 * reach);
         // Where each one is on the stamp, the star itself first.
-        let mut at = vec![self.center];
-        at.extend(near.filter_map(|source| {
+        scratch.at.clear();
+        scratch.at.push(self.center);
+        scratch.at.extend(near.filter_map(|source| {
             let on = [0, 1].map(|i| source.at[i] - self.first[i] as f64);
             let far = |c: f64| (c - reach).abs() > reach + 2.0 * psf.scale();
             let own = (on[0] - self.center[0]).hypot(on[1] - self.center[1]) < 1.5 * psf.scale();
             (!own && !on.iter().any(|c| far(*c))).then_some(on)
         }));
-        let start = at.clone();
+        scratch.start.clear();
+        scratch.start.extend_from_slice(&scratch.at);
+        let m = scratch.at.len();
         let most = MOVED * psf.scale();
-        let mut flux = vec![0.0; at.len()];
+        scratch.flux.clear();
+        scratch.flux.resize(m, 0.0);
         let mut sky = 0.0;
-        let pixels: Vec<((usize, usize), f64)> =
-            self.data.indexed_iter().map(|(p, v)| (p, *v)).collect();
-        let pixels = pixels.into_iter().filter(|(_, v)| v.is_finite());
-        let pixels: Vec<((usize, usize), f64)> = pixels.collect();
+
+        // Pixel weights stay fixed across all four rounds.
+        scratch.sw.resize(npix, 0.0);
+        scratch.sw_v.resize(npix, 0.0);
+        let data_slice = self.data.as_slice().expect("contiguous stamp data");
+        let var_slice = self.variance.as_slice().expect("contiguous stamp variance");
+        for idx in 0..npix {
+            let v = data_slice[idx];
+            if v.is_finite() {
+                let sw = (1.0 / (var_slice[idx] + (VARIATION * v).powi(2))).sqrt();
+                scratch.sw[idx] = sw;
+                scratch.sw_v[idx] = sw * v;
+            } else {
+                scratch.sw[idx] = 0.0;
+                scratch.sw_v[idx] = 0.0;
+            }
+        }
+
         for round in 0..4 {
             // The sky, the fluxes, and from the second round on the shifts times them.
-            let m = at.len();
-            let n = 1 + m * if round == 0 { 1 } else { 3 };
-            let (mut a, mut b) = (vec![0.0; n * n], vec![0.0; n]);
-            let mut terms = Vec::with_capacity(n);
-            let mut shifts: Vec<(usize, f64)> = Vec::with_capacity(2 * m);
-            for &(p, v) in &pixels {
-                terms.clear();
-                terms.push((0, 1.0));
-                shifts.clear();
-                for (i, on) in at.iter().enumerate() {
-                    let offset = [p.0 as f64 - on[0], p.1 as f64 - on[1]];
-                    if offset[0].abs() > reach || offset[1].abs() > reach {
-                        continue;
-                    }
-                    if round > 0 {
-                        let (val, [sy, sx]) = psf.value_and_slope(offset);
-                        terms.push((1 + i, val));
-                        shifts.push((1 + m + 2 * i, -sy * flux[i]));
-                        shifts.push((2 + m + 2 * i, -sx * flux[i]));
-                    } else {
-                        terms.push((1 + i, psf.value(offset)));
-                    }
+            let with_shifts = round > 0;
+            let n = 1 + m * if with_shifts { 3 } else { 1 };
+            let planes = m * if with_shifts { 3 } else { 1 };
+            scratch.basis.resize(planes * npix, 0.0);
+            scratch.boxes.clear();
+            scratch.boxes.resize(m, [0, 0, 0, 0]);
+
+            let sw = &scratch.sw[..npix];
+            for i in 0..m {
+                let on = scratch.at[i];
+                let rows = active_span(on[0], reach, side);
+                let cols = active_span(on[1], reach, side);
+                if rows.is_empty() || cols.is_empty() {
+                    continue;
                 }
-                terms.extend_from_slice(&shifts);
-                let weight = 1.0 / (self.variance[p] + (VARIATION * v).powi(2));
-                // `terms` is strictly increasing by column index, so every `(i, j)` with `j < i`
-                // lands directly in the lower triangle.
-                for (idx_a, &(i, s)) in terms.iter().enumerate() {
-                    let ws = weight * s;
-                    b[i] += ws * v;
-                    let row = &mut a[i * n..i * n + n];
-                    for &(j, t) in &terms[..idx_a] {
-                        row[j] += ws * t;
-                    }
-                    row[i] += ws * s;
+                scratch.boxes[i] = [rows.start, rows.end, cols.start, cols.end];
+                if !with_shifts {
+                    let dst = &mut scratch.basis[i * npix..(i + 1) * npix];
+                    psf.eval_box(on, rows, cols, &mut scratch.eval, |y, x, val| {
+                        let idx = y * side + x;
+                        dst[idx] = val * sw[idx];
+                    });
+                } else {
+                    let f = scratch.flux[i];
+                    let base = 3 * i * npix;
+                    let basis = &mut scratch.basis;
+                    psf.eval_box_and_slope(
+                        on,
+                        rows,
+                        cols,
+                        &mut scratch.eval,
+                        |y, x, val, [sy, sx]| {
+                            let idx = y * side + x;
+                            let w = sw[idx];
+                            basis[base + idx] = val * w;
+                            if f != 0.0 {
+                                let wf = -f * w;
+                                basis[base + npix + idx] = sy * wf;
+                                basis[base + 2 * npix + idx] = sx * wf;
+                            }
+                        },
+                    );
                 }
             }
+
+            scratch.a.resize(n * n, 0.0);
+            scratch.a[..n * n].fill(0.0);
+            scratch.b.resize(n, 0.0);
+            scratch.b[..n].fill(0.0);
+            build_normal_equations(
+                &scratch.basis[..planes * npix],
+                &scratch.sw[..npix],
+                &scratch.sw_v[..npix],
+                &scratch.boxes,
+                &scratch.flux,
+                with_shifts,
+                side,
+                &mut scratch.a[..n * n],
+                &mut scratch.b[..n],
+            );
             for i in 0..n {
                 // Shifts are only as large as positions are uncertain.
-                a[i * n + i] *= 1.0 + 1e-6;
-                a[i * n + i] += if i > at.len() { most.powi(-2) } else { 1e-12 };
+                scratch.a[i * n + i] *= 1.0 + 1e-6;
+                scratch.a[i * n + i] += if i > m { most.powi(-2) } else { 1e-12 };
             }
-            let Some(solved) = solve_symmetric(a, b) else {
+            if !solve_symmetric_in_place(&mut scratch.a[..n * n], &mut scratch.b[..n]) {
                 return;
-            };
-            sky = solved[0];
-            for i in 0..at.len() {
-                flux[i] = solved[1 + i].max(0.0);
-                if round > 0 {
+            }
+            sky = scratch.b[0];
+            for i in 0..m {
+                scratch.flux[i] = scratch.b[1 + i].max(0.0);
+                if with_shifts {
                     for k in 0..2 {
-                        let step = solved[1 + at.len() + 2 * i + k].clamp(-most, most);
-                        at[i][k] = (at[i][k] + step)
-                            .clamp(start[i][k] - 2.0 * most, start[i][k] + 2.0 * most);
+                        let step = scratch.b[1 + m + 2 * i + k].clamp(-most, most);
+                        scratch.at[i][k] = (scratch.at[i][k] + step).clamp(
+                            scratch.start[i][k] - 2.0 * most,
+                            scratch.start[i][k] + 2.0 * most,
+                        );
                     }
                 }
             }
         }
-        for (p, v) in self.data.indexed_iter_mut() {
-            let light = at.iter().zip(&flux).skip(1).map(|(on, flux)| {
-                let offset = [p.0 as f64 - on[0], p.1 as f64 - on[1]];
-                let on_it = offset.iter().all(|o| o.abs() <= reach);
-                if on_it { flux * psf.value(offset) } else { 0.0 }
+
+        scratch.light.resize(npix, 0.0);
+        scratch.light[..npix].fill(0.0);
+        let light = &mut scratch.light[..npix];
+        for i in 1..m {
+            let f = scratch.flux[i];
+            if f == 0.0 {
+                continue;
+            }
+            let on = scratch.at[i];
+            let rows = active_span(on[0], reach, side);
+            let cols = active_span(on[1], reach, side);
+            psf.eval_box(on, rows, cols, &mut scratch.eval, |y, x, val| {
+                light[y * side + x] += f * val;
             });
-            let light: f64 = light.sum();
-            *v -= light + sky;
-            self.variance[p] += (REMAINS * light).powi(2);
+        }
+        let data_slice = self.data.as_slice_mut().expect("contiguous stamp data");
+        let var_slice = self
+            .variance
+            .as_slice_mut()
+            .expect("contiguous stamp variance");
+        for idx in 0..npix {
+            let l = light[idx];
+            data_slice[idx] -= l + sky;
+            var_slice[idx] += (REMAINS * l).powi(2);
         }
     }
 
@@ -727,6 +896,313 @@ impl Stamp {
     }
 }
 
+#[derive(Default)]
+struct EvalScratch {
+    vy: Vec<f64>,
+    dsy: Vec<f64>,
+}
+
+#[derive(Default)]
+struct RemoveScratch {
+    at: Vec<[f64; 2]>,
+    start: Vec<[f64; 2]>,
+    flux: Vec<f64>,
+    sw: Vec<f64>,
+    sw_v: Vec<f64>,
+    basis: Vec<f64>,
+    boxes: Vec<[usize; 4]>,
+    a: Vec<f64>,
+    b: Vec<f64>,
+    light: Vec<f64>,
+    eval: EvalScratch,
+}
+
+/// Integer pixel range `[start..end)` where `|p as f64 - center| <= reach`.
+#[inline]
+fn active_span(center: f64, reach: f64, side: usize) -> std::ops::Range<usize> {
+    let mut lo = (center - reach).ceil().max(0.0) as usize;
+    let mut hi = ((center + reach).floor() + 1.0).clamp(0.0, side as f64) as usize;
+    while lo < hi && (lo as f64 - center).abs() > reach {
+        lo += 1;
+    }
+    while hi > lo && ((hi - 1) as f64 - center).abs() > reach {
+        hi -= 1;
+    }
+    lo..hi
+}
+
+/// 4-lane dot product so SIMD FMA units stay full while keeping fixed reduction order.
+#[inline(always)]
+fn dot4(a: &[f64], b: &[f64]) -> f64 {
+    let mut acc = [0.0; 4];
+    let (ac, ar) = a.as_chunks::<4>();
+    let (bc, br) = b.as_chunks::<4>();
+    for (x, y) in ac.iter().zip(bc) {
+        acc[0] += x[0] * y[0];
+        acc[1] += x[1] * y[1];
+        acc[2] += x[2] * y[2];
+        acc[3] += x[3] * y[3];
+    }
+    let mut sum = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+    for (&x, &y) in ar.iter().zip(br) {
+        sum += x * y;
+    }
+    sum
+}
+
+/// Builds the lower triangle of the normal equations over exact 2D source overlap boxes.
+#[allow(clippy::too_many_arguments)]
+fn build_normal_equations(
+    basis: &[f64],
+    sw: &[f64],
+    sw_v: &[f64],
+    boxes: &[[usize; 4]],
+    flux: &[f64],
+    with_shifts: bool,
+    side: usize,
+    a: &mut [f64],
+    b: &mut [f64],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        #[target_feature(enable = "avx2,fma")]
+        #[allow(clippy::too_many_arguments)]
+        fn wide(
+            basis: &[f64],
+            sw: &[f64],
+            sw_v: &[f64],
+            boxes: &[[usize; 4]],
+            flux: &[f64],
+            with_shifts: bool,
+            side: usize,
+            a: &mut [f64],
+            b: &mut [f64],
+        ) {
+            build_normal_equations_inner(basis, sw, sw_v, boxes, flux, with_shifts, side, a, b);
+        }
+        // SAFETY: the processor supports AVX2 and FMA.
+        unsafe { wide(basis, sw, sw_v, boxes, flux, with_shifts, side, a, b) };
+        return;
+    }
+    build_normal_equations_inner(basis, sw, sw_v, boxes, flux, with_shifts, side, a, b);
+}
+
+#[inline(always)]
+fn rect_dot(a: &[f64], b: &[f64], y0: usize, y1: usize, x0: usize, x1: usize, side: usize) -> f64 {
+    let mut sum = 0.0;
+    for y in y0..y1 {
+        let off = y * side;
+        sum += dot4(&a[off + x0..off + x1], &b[off + x0..off + x1]);
+    }
+    sum
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn build_normal_equations_inner(
+    basis: &[f64],
+    sw: &[f64],
+    sw_v: &[f64],
+    boxes: &[[usize; 4]],
+    flux: &[f64],
+    with_shifts: bool,
+    side: usize,
+    a: &mut [f64],
+    b: &mut [f64],
+) {
+    let m = boxes.len();
+    let n = b.len();
+    let npix = side * side;
+    a[0] = dot4(sw, sw);
+    b[0] = dot4(sw, sw_v);
+
+    if !with_shifts {
+        for i in 0..m {
+            let [iy0, iy1, ix0, ix1] = boxes[i];
+            if iy0 >= iy1 || ix0 >= ix1 {
+                continue;
+            }
+            let fi = &basis[i * npix..(i + 1) * npix];
+            a[(1 + i) * n] = rect_dot(fi, sw, iy0, iy1, ix0, ix1, side);
+            b[1 + i] = rect_dot(fi, sw_v, iy0, iy1, ix0, ix1, side);
+            for j in 0..=i {
+                let [jy0, jy1, jx0, jx1] = boxes[j];
+                let (y0, y1) = (iy0.max(jy0), iy1.min(jy1));
+                let (x0, x1) = (ix0.max(jx0), ix1.min(jx1));
+                if y0 < y1 && x0 < x1 {
+                    let fj = &basis[j * npix..(j + 1) * npix];
+                    a[(1 + i) * n + (1 + j)] = rect_dot(fi, fj, y0, y1, x0, x1, side);
+                }
+            }
+        }
+        return;
+    }
+
+    for i in 0..m {
+        let [iy0, iy1, ix0, ix1] = boxes[i];
+        if iy0 >= iy1 || ix0 >= ix1 {
+            continue;
+        }
+        let base_i = 3 * i * npix;
+        let fi = &basis[base_i..base_i + npix];
+        let dyi = &basis[base_i + npix..base_i + 2 * npix];
+        let dxi = &basis[base_i + 2 * npix..base_i + 3 * npix];
+        let has_i = flux[i] != 0.0;
+        let (rf_i, ry_i, rx_i) = (1 + i, 1 + m + 2 * i, 2 + m + 2 * i);
+
+        // Sky column and RHS over source i's box.
+        a[rf_i * n] = rect_dot(fi, sw, iy0, iy1, ix0, ix1, side);
+        b[rf_i] = rect_dot(fi, sw_v, iy0, iy1, ix0, ix1, side);
+        if has_i {
+            a[ry_i * n] = rect_dot(dyi, sw, iy0, iy1, ix0, ix1, side);
+            a[rx_i * n] = rect_dot(dxi, sw, iy0, iy1, ix0, ix1, side);
+            b[ry_i] = rect_dot(dyi, sw_v, iy0, iy1, ix0, ix1, side);
+            b[rx_i] = rect_dot(dxi, sw_v, iy0, iy1, ix0, ix1, side);
+        }
+
+        // Diagonal 3x3 block for source i.
+        if has_i {
+            let mut c = [[0.0; 4]; 6];
+            for y in iy0..iy1 {
+                let off = y * side;
+                let (sf, sy, sx) = (
+                    &fi[off + ix0..off + ix1],
+                    &dyi[off + ix0..off + ix1],
+                    &dxi[off + ix0..off + ix1],
+                );
+                let (fc, fr) = sf.as_chunks::<4>();
+                let (yc, yr) = sy.as_chunks::<4>();
+                let (xc, xr) = sx.as_chunks::<4>();
+                for ((vf, vy), vx) in fc.iter().zip(yc).zip(xc) {
+                    for l in 0..4 {
+                        c[0][l] += vf[l] * vf[l];
+                        c[1][l] += vy[l] * vf[l];
+                        c[2][l] += vx[l] * vf[l];
+                        c[3][l] += vy[l] * vy[l];
+                        c[4][l] += vx[l] * vy[l];
+                        c[5][l] += vx[l] * vx[l];
+                    }
+                }
+                for ((&vf, &vy), &vx) in fr.iter().zip(yr).zip(xr) {
+                    c[0][0] += vf * vf;
+                    c[1][0] += vy * vf;
+                    c[2][0] += vx * vf;
+                    c[3][0] += vy * vy;
+                    c[4][0] += vx * vy;
+                    c[5][0] += vx * vx;
+                }
+            }
+            let s = c.map(|v| (v[0] + v[1]) + (v[2] + v[3]));
+            a[rf_i * n + rf_i] = s[0];
+            a[ry_i * n + rf_i] = s[1];
+            a[rx_i * n + rf_i] = s[2];
+            a[ry_i * n + ry_i] = s[3];
+            a[rx_i * n + ry_i] = s[4];
+            a[rx_i * n + rx_i] = s[5];
+        } else {
+            a[rf_i * n + rf_i] = rect_dot(fi, fi, iy0, iy1, ix0, ix1, side);
+        }
+
+        // Off-diagonal pairs j < i: lower triangle has (rf_i, rf_j), (ry_i/rx_i, rf_j),
+        // (ry_j/rx_j, rf_i), and (ry_i/rx_i, ry_j/rx_j).
+        for j in 0..i {
+            let [jy0, jy1, jx0, jx1] = boxes[j];
+            let (y0, y1) = (iy0.max(jy0), iy1.min(jy1));
+            let (x0, x1) = (ix0.max(jx0), ix1.min(jx1));
+            if y0 >= y1 || x0 >= x1 {
+                continue;
+            }
+            let base_j = 3 * j * npix;
+            let fj = &basis[base_j..base_j + npix];
+            let has_j = flux[j] != 0.0;
+            let (rf_j, ry_j, rx_j) = (1 + j, 1 + m + 2 * j, 2 + m + 2 * j);
+
+            if has_i && has_j {
+                let dyj = &basis[base_j + npix..base_j + 2 * npix];
+                let dxj = &basis[base_j + 2 * npix..base_j + 3 * npix];
+                let mut c = [[0.0; 4]; 9];
+                for y in y0..y1 {
+                    let off = y * side;
+                    let (a0, a1, a2) = (
+                        &fi[off + x0..off + x1],
+                        &dyi[off + x0..off + x1],
+                        &dxi[off + x0..off + x1],
+                    );
+                    let (b0, b1, b2) = (
+                        &fj[off + x0..off + x1],
+                        &dyj[off + x0..off + x1],
+                        &dxj[off + x0..off + x1],
+                    );
+                    let (a0c, a0r) = a0.as_chunks::<4>();
+                    let (a1c, a1r) = a1.as_chunks::<4>();
+                    let (a2c, a2r) = a2.as_chunks::<4>();
+                    let (b0c, b0r) = b0.as_chunks::<4>();
+                    let (b1c, b1r) = b1.as_chunks::<4>();
+                    let (b2c, b2r) = b2.as_chunks::<4>();
+                    for (((p0, p1), p2), ((q0, q1), q2)) in a0c
+                        .iter()
+                        .zip(a1c)
+                        .zip(a2c)
+                        .zip(b0c.iter().zip(b1c).zip(b2c))
+                    {
+                        for l in 0..4 {
+                            let (u0, u1, u2) = (p0[l], p1[l], p2[l]);
+                            let (v0, v1, v2) = (q0[l], q1[l], q2[l]);
+                            c[0][l] += u0 * v0;
+                            c[1][l] += u0 * v1;
+                            c[2][l] += u0 * v2;
+                            c[3][l] += u1 * v0;
+                            c[4][l] += u1 * v1;
+                            c[5][l] += u1 * v2;
+                            c[6][l] += u2 * v0;
+                            c[7][l] += u2 * v1;
+                            c[8][l] += u2 * v2;
+                        }
+                    }
+                    for (((&u0, &u1), &u2), ((&v0, &v1), &v2)) in a0r
+                        .iter()
+                        .zip(a1r)
+                        .zip(a2r)
+                        .zip(b0r.iter().zip(b1r).zip(b2r))
+                    {
+                        c[0][0] += u0 * v0;
+                        c[1][0] += u0 * v1;
+                        c[2][0] += u0 * v2;
+                        c[3][0] += u1 * v0;
+                        c[4][0] += u1 * v1;
+                        c[5][0] += u1 * v2;
+                        c[6][0] += u2 * v0;
+                        c[7][0] += u2 * v1;
+                        c[8][0] += u2 * v2;
+                    }
+                }
+                let s = c.map(|v| (v[0] + v[1]) + (v[2] + v[3]));
+                a[rf_i * n + rf_j] = s[0];
+                a[ry_j * n + rf_i] = s[1];
+                a[rx_j * n + rf_i] = s[2];
+                a[ry_i * n + rf_j] = s[3];
+                a[ry_i * n + ry_j] = s[4];
+                a[ry_i * n + rx_j] = s[5];
+                a[rx_i * n + rf_j] = s[6];
+                a[rx_i * n + ry_j] = s[7];
+                a[rx_i * n + rx_j] = s[8];
+            } else {
+                a[rf_i * n + rf_j] = rect_dot(fi, fj, y0, y1, x0, x1, side);
+                if has_i {
+                    a[ry_i * n + rf_j] = rect_dot(dyi, fj, y0, y1, x0, x1, side);
+                    a[rx_i * n + rf_j] = rect_dot(dxi, fj, y0, y1, x0, x1, side);
+                }
+                if has_j {
+                    let dyj = &basis[base_j + npix..base_j + 2 * npix];
+                    let dxj = &basis[base_j + 2 * npix..base_j + 3 * npix];
+                    a[ry_j * n + rf_i] = rect_dot(dyj, fi, y0, y1, x0, x1, side);
+                    a[rx_j * n + rf_i] = rect_dot(dxj, fi, y0, y1, x0, x1, side);
+                }
+            }
+        }
+    }
+}
+
 /// Least-squares equations for the nodes. Each row couples a node to those up to
 /// three away along both axes.
 struct System {
@@ -735,9 +1211,227 @@ struct System {
     right: Vec<f64>,
 }
 
-/// Reusable per-chunk [`System`] buffers across PSF refinement rounds.
+/// Upper-triangle accumulator for one parallel chunk of stamps (stencil entries `24..49`).
+struct SystemPart {
+    grid: Grid,
+    upper: Vec<[f64; 25]>,
+    right: Vec<f64>,
+    model: Vec<f64>,
+    eval: EvalScratch,
+}
+
+impl SystemPart {
+    fn new(grid: Grid) -> Self {
+        let n = grid.side().pow(2);
+        SystemPart {
+            grid,
+            upper: vec![[0.0; 25]; n],
+            right: vec![0.0; n],
+            model: Vec::new(),
+            eval: EvalScratch::default(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.upper.fill([0.0; 25]);
+        self.right.fill(0.0);
+    }
+
+    fn add_pixel(&mut self, offset: [f64; 2], value: f64, weight: f64) {
+        let ([y, x], [wy, wx]) = self.grid.weights(offset, spline);
+        let wx_rows = [0, 1, 2, 3].map(|ix| [0, 1, 2, 3].map(|jx| wx[ix] * wx[jx]));
+        add_upper_pixel(
+            &mut self.upper,
+            &mut self.right,
+            self.grid.side(),
+            y,
+            x,
+            &wy,
+            &wx,
+            &wx_rows,
+            value,
+            weight,
+        );
+    }
+
+    fn add_stamp_refined(&mut self, psf: &Psf, stamp: &Stamp, clip: bool, reach_lim: f64) {
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            #[target_feature(enable = "avx2,fma")]
+            fn wide(part: &mut SystemPart, psf: &Psf, stamp: &Stamp, clip: bool, reach_lim: f64) {
+                part.add_stamp_refined_inner(psf, stamp, clip, reach_lim);
+            }
+            // SAFETY: the processor supports AVX2 and FMA.
+            unsafe { wide(self, psf, stamp, clip, reach_lim) };
+            return;
+        }
+        self.add_stamp_refined_inner(psf, stamp, clip, reach_lim);
+    }
+
+    #[inline(always)]
+    fn add_stamp_refined_inner(&mut self, psf: &Psf, stamp: &Stamp, clip: bool, reach_lim: f64) {
+        let (ny_s, nx_s) = stamp.data.dim();
+        let rows = active_span(stamp.center[0], reach_lim, ny_s);
+        let cols = active_span(stamp.center[1], reach_lim, nx_s);
+        if rows.is_empty() || cols.is_empty() {
+            return;
+        }
+        let npix = ny_s * nx_s;
+        if self.model.len() < npix {
+            self.model.resize(npix, 0.0);
+        }
+        let model_mut = &mut self.model[..npix];
+        psf.eval_box(
+            stamp.center,
+            rows.clone(),
+            cols.clone(),
+            &mut self.eval,
+            |y, x, val| {
+                model_mut[y * nx_s + x] = val;
+            },
+        );
+        let model = &self.model[..npix];
+
+        let (fine, fine_f, center_f, side) = (
+            self.grid.fine,
+            self.grid.fine as f64,
+            self.grid.center() as f64,
+            self.grid.side(),
+        );
+        let last = side as f64 - 2.001;
+        let ny0 = (rows.start as f64 - stamp.center[0]) * fine_f + center_f;
+        let ny1 = ((rows.end - 1) as f64 - stamp.center[0]) * fine_f + center_f;
+        let nx0 = (cols.start as f64 - stamp.center[1]) * fine_f + center_f;
+        let nx1 = ((cols.end - 1) as f64 - stamp.center[1]) * fine_f + center_f;
+        let interior = ny0 >= 1.0 && ny1 <= last && nx0 >= 1.0 && nx1 <= last;
+
+        let inv_flux = 1.0 / stamp.flux;
+        let inv_flux2 = inv_flux * inv_flux;
+        let data_slice = stamp.data.as_slice().expect("contiguous stamp data");
+        let var_slice = stamp
+            .variance
+            .as_slice()
+            .expect("contiguous stamp variance");
+
+        if interior {
+            // Every integer pixel in the stamp shares the same fractional node position.
+            let (ry0, rx0) = (ny0 as usize - 1, nx0 as usize - 1);
+            let (wy, wx) = (spline(ny0 - ny0.floor()), spline(nx0 - nx0.floor()));
+            let wx_rows = [0, 1, 2, 3].map(|ix| [0, 1, 2, 3].map(|jx| wx[ix] * wx[jx]));
+            for y in rows.clone() {
+                let ry = ry0 + (y - rows.start) * fine;
+                let row_off = y * nx_s;
+                for x in cols.clone() {
+                    let idx = row_off + x;
+                    let data = data_slice[idx];
+                    if data.is_nan() {
+                        continue;
+                    }
+                    let (value, m) = (data * inv_flux, model[idx]);
+                    let error2 = var_slice[idx] * inv_flux2 + (VARIATION * m).powi(2);
+                    if clip
+                        && (value - m).powi(2) > OUTLIER * OUTLIER * (error2 + (0.1 * m).powi(2))
+                    {
+                        continue;
+                    }
+                    let rx = rx0 + (x - cols.start) * fine;
+                    add_upper_pixel(
+                        &mut self.upper,
+                        &mut self.right,
+                        side,
+                        ry,
+                        rx,
+                        &wy,
+                        &wx,
+                        &wx_rows,
+                        value,
+                        1.0 / error2,
+                    );
+                }
+            }
+        } else {
+            for y in rows {
+                let row_off = y * nx_s;
+                for x in cols.clone() {
+                    let idx = row_off + x;
+                    let data = data_slice[idx];
+                    if data.is_nan() {
+                        continue;
+                    }
+                    let (value, m) = (data * inv_flux, model[idx]);
+                    let error2 = var_slice[idx] * inv_flux2 + (VARIATION * m).powi(2);
+                    if clip
+                        && (value - m).powi(2) > OUTLIER * OUTLIER * (error2 + (0.1 * m).powi(2))
+                    {
+                        continue;
+                    }
+                    let ([ry, rx], [wy, wx]) = self.grid.weights(stamp.offset((y, x)), spline);
+                    let wx_rows = [0, 1, 2, 3].map(|ix| [0, 1, 2, 3].map(|jx| wx[ix] * wx[jx]));
+                    add_upper_pixel(
+                        &mut self.upper,
+                        &mut self.right,
+                        side,
+                        ry,
+                        rx,
+                        &wy,
+                        &wx,
+                        &wx_rows,
+                        value,
+                        1.0 / error2,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn add_upper_pixel(
+    upper: &mut [[f64; 25]],
+    right: &mut [f64],
+    side: usize,
+    y: usize,
+    x: usize,
+    wy: &[f64; 4],
+    wx: &[f64; 4],
+    wx_rows: &[[f64; 4]; 4],
+    value: f64,
+    weight: f64,
+) {
+    for iy in 0..4 {
+        let row_base = (y + iy) * side + x;
+        let urow = &mut upper[row_base..row_base + 4];
+        let rrow = &mut right[row_base..row_base + 4];
+        let wy_i = weight * wy[iy];
+        let wy_diag = wy_i * wy[iy];
+        let wy_v = wy_i * value;
+        for ix in 0..4 {
+            rrow[ix] += wy_v * wx[ix];
+            let dst = &mut urow[ix];
+            let wxr = &wx_rows[ix];
+            for jx in ix..4 {
+                dst[jx - ix] += wy_diag * wxr[jx];
+            }
+        }
+        for (jy, &wy_j) in wy.iter().enumerate().skip(iy + 1) {
+            let s = wy_i * wy_j;
+            let dy_off = (jy - iy) * 7;
+            for ix in 0..4 {
+                let d = &mut urow[ix][dy_off - ix..][..4];
+                let wxr = &wx_rows[ix];
+                d[0] += s * wxr[0];
+                d[1] += s * wxr[1];
+                d[2] += s * wxr[2];
+                d[3] += s * wxr[3];
+            }
+        }
+    }
+}
+
+/// Reusable per-chunk [`SystemPart`] buffers across PSF refinement rounds.
 struct SystemPool {
-    parts: Vec<System>,
+    parts: Vec<SystemPart>,
     total: System,
 }
 
@@ -749,7 +1443,7 @@ impl SystemPool {
     fn new(grid: Grid, n_stamps: usize) -> Self {
         let n_parts = n_stamps.div_ceil(Self::MIN_CHUNK).clamp(1, Self::MAX_PARTS);
         SystemPool {
-            parts: (0..n_parts).map(|_| System::new(grid)).collect(),
+            parts: (0..n_parts).map(|_| SystemPart::new(grid)).collect(),
             total: System::new(grid),
         }
     }
@@ -758,39 +1452,69 @@ impl SystemPool {
     fn build(
         &mut self,
         stamps: &[Stamp],
-        add_stamp: impl Fn(&mut System, &Stamp) + Sync,
+        add_stamp: impl Fn(&mut SystemPart, &Stamp) + Sync,
     ) -> &mut System {
         let n_parts = self
             .parts
             .len()
             .min(stamps.len().div_ceil(Self::MIN_CHUNK).max(1));
-        if n_parts <= 1 {
-            self.total.clear();
+        let used = if n_parts <= 1 {
+            self.parts[0].clear();
             for stamp in stamps {
-                add_stamp(&mut self.total, stamp);
+                add_stamp(&mut self.parts[0], stamp);
             }
-            return &mut self.total;
-        }
-        let chunk_size = stamps.len().div_ceil(n_parts);
-        let used = stamps.len().div_ceil(chunk_size);
-        self.parts[..used]
+            1
+        } else {
+            let chunk_size = stamps.len().div_ceil(n_parts);
+            let used = stamps.len().div_ceil(chunk_size);
+            self.parts[..used]
+                .par_iter_mut()
+                .zip(stamps.par_chunks(chunk_size))
+                .for_each(|(local, chunk)| {
+                    local.clear();
+                    for stamp in chunk {
+                        add_stamp(local, stamp);
+                    }
+                });
+            used
+        };
+
+        let parts = &self.parts[..used];
+        self.total
+            .matrix
             .par_iter_mut()
-            .zip(stamps.par_chunks(chunk_size))
-            .for_each(|(local, chunk)| {
-                local.clear();
-                for stamp in chunk {
-                    add_stamp(local, stamp);
+            .zip(self.total.right.par_iter_mut())
+            .enumerate()
+            .for_each(|(node, (row, rhs))| {
+                *row = [0.0; 49];
+                let mut sum_rhs = 0.0;
+                for part in parts {
+                    let src = &part.upper[node];
+                    for k in 0..25 {
+                        row[24 + k] += src[k];
+                    }
+                    sum_rhs += part.right[node];
                 }
+                *rhs = sum_rhs;
             });
-        self.total.clear();
-        for part in &self.parts[..used] {
-            for (ar, br) in self.total.matrix.iter_mut().zip(&part.matrix) {
-                for k in 0..49 {
-                    ar[k] += br[k];
+
+        let side = self.total.grid.side();
+        for y in 0..side {
+            for x in 0..side {
+                let node = y * side + x;
+                let upper = self.total.matrix[node];
+                for dy in 0..=3 {
+                    let dx_start: isize = if dy == 0 { 1 } else { -3 };
+                    for dx in dx_start..=3 {
+                        let ny = y + dy;
+                        let nx = x as isize + dx;
+                        if ny < side && (0..side as isize).contains(&nx) {
+                            let other = ny * side + nx as usize;
+                            let k = (dy as isize * 7 + dx) as usize;
+                            self.total.matrix[other][24 - k] = upper[24 + k];
+                        }
+                    }
                 }
-            }
-            for (ar, br) in self.total.right.iter_mut().zip(&part.right) {
-                *ar += *br;
             }
         }
         &mut self.total
@@ -806,11 +1530,7 @@ impl System {
         }
     }
 
-    fn clear(&mut self) {
-        self.matrix.fill([0.0; 49]);
-        self.right.fill(0.0);
-    }
-
+    #[cfg(test)]
     fn add_pixel(&mut self, offset: [f64; 2], value: f64, weight: f64) {
         let ([y, x], [wy, wx]) = self.grid.weights(offset, spline);
         let side = self.grid.side();
@@ -1158,36 +1878,38 @@ fn spline_slope(t: f64) -> [f64; 4] {
     ]
 }
 
-/// The solution of equations whose lower triangle, by rows, is symmetric and positive.
-/// Uses row-major Cholesky-Banachiewicz so all inner loops are contiguous unit-stride.
-fn solve_symmetric(mut a: Vec<f64>, mut b: Vec<f64>) -> Option<Vec<f64>> {
+/// Solves symmetric positive-definite equations in place via row-major Cholesky.
+fn solve_symmetric_in_place(a: &mut [f64], b: &mut [f64]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        #[target_feature(enable = "avx2,fma")]
+        fn wide(a: &mut [f64], b: &mut [f64]) -> bool {
+            solve_symmetric_inner(a, b)
+        }
+        // SAFETY: the processor supports AVX2 and FMA.
+        return unsafe { wide(a, b) };
+    }
+    solve_symmetric_inner(a, b)
+}
+
+#[inline(always)]
+fn solve_symmetric_inner(a: &mut [f64], b: &mut [f64]) -> bool {
     let n = b.len();
     for i in 0..n {
         let (above, rest) = a.split_at_mut(i * n);
         let row_i = &mut rest[..n];
         for j in 0..i {
-            let row_j = &above[j * n..j * n + j];
-            let mut sum = 0.0;
-            for k in 0..j {
-                sum += row_i[k] * row_j[k];
-            }
+            let sum = dot4(&row_i[..j], &above[j * n..j * n + j]);
             row_i[j] = (row_i[j] - sum) / above[j * n + j];
         }
-        let mut diag = row_i[i];
-        for &v in &row_i[..i] {
-            diag -= v * v;
-        }
+        let diag = row_i[i] - dot4(&row_i[..i], &row_i[..i]);
         if diag.is_nan() || diag <= 0.0 {
-            return None;
+            return false;
         }
         row_i[i] = diag.sqrt();
     }
     for i in 0..n {
-        let row_i = &a[i * n..i * n + i];
-        let mut sum = 0.0;
-        for k in 0..i {
-            sum += row_i[k] * b[k];
-        }
+        let sum = dot4(&a[i * n..i * n + i], &b[..i]);
         b[i] = (b[i] - sum) / a[i * n + i];
     }
     for i in (0..n).rev() {
@@ -1198,7 +1920,7 @@ fn solve_symmetric(mut a: Vec<f64>, mut b: Vec<f64>) -> Option<Vec<f64>> {
             b[k] -= row_i[k] * xi;
         }
     }
-    Some(b)
+    true
 }
 
 /// The solution of three equations; `None` if there is not one.
@@ -1482,5 +2204,19 @@ mod tests {
         let psf_2 = run(2);
         let psf_6 = run(6);
         assert_eq!(psf_2.nodes, psf_6.nodes);
+        let sources = crate::find_sources(image.view(), 1.0, SHARP);
+        let clean = |threads: usize| {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                psf_2
+                    .clone()
+                    .without_neighbours(image.view(), error.view(), &stars, &sources, Light::All)
+                    .0
+            })
+        };
+        assert_eq!(clean(2).nodes, clean(6).nodes);
     }
 }
