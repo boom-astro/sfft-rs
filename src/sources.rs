@@ -3,7 +3,7 @@ use std::f64::consts::PI;
 use ndarray::{Array2, ArrayView2, Axis, Zip};
 use rayon::prelude::*;
 
-use crate::system::{add_convolved, add_rows};
+use crate::system::{add_convolved_f32, add_rows_f32};
 use crate::{Error, Pixel};
 
 /// Touching sources are apart when the light between them drops by this share.
@@ -97,28 +97,36 @@ pub(crate) fn smoothed(
     image: impl Fn([usize; 2]) -> f64 + Sync,
 ) -> Array2<f32> {
     let half = taper.len() / 2;
-    let mut values = vec![0.0; ny * nx];
+    let taper_f32: Vec<f32> = taper.iter().map(|&t| t as f32).collect();
+    let mut values = vec![0.0f32; ny * nx];
     values
         .par_chunks_mut(nx)
         .enumerate()
         .for_each(|(y, values)| {
             for (x, value) in values.iter_mut().enumerate() {
-                *value = Some(image([y, x])).filter(|v| v.is_finite()).unwrap_or(0.0);
+                let v = image([y, x]);
+                *value = if v.is_finite() { v as f32 } else { 0.0 };
             }
         });
     let mut out = Array2::zeros((ny, nx));
-    Zip::indexed(out.axis_iter_mut(Axis(0))).par_for_each(|y, mut out| {
-        // The sum along y, with room for the taper on both sides.
-        let mut line = vec![0.0; nx + 2 * half];
-        let rows = taper.iter().enumerate().filter_map(|(i, t)| {
-            let from = (y + i).checked_sub(half).filter(|from| *from < ny)?;
-            Some((&values[from * nx..(from + 1) * nx], *t))
-        });
-        add_rows(&mut line[half..half + nx], &rows.collect::<Vec<_>>());
-        let mut sum = vec![0.0; nx];
-        add_convolved(&mut sum, &line, taper);
-        out.iter_mut().zip(sum).for_each(|(out, v)| *out = v as f32);
-    });
+    out.axis_iter_mut(Axis(0))
+        .into_par_iter()
+        .enumerate()
+        .for_each_init(
+            || (vec![0.0f32; nx + 2 * half], Vec::with_capacity(taper.len())),
+            |(line, rows), (y, mut out_row)| {
+                line.fill(0.0);
+                rows.clear();
+                for (i, &t) in taper_f32.iter().enumerate() {
+                    if let Some(from) = (y + i).checked_sub(half).filter(|from| *from < ny) {
+                        rows.push((&values[from * nx..(from + 1) * nx], t));
+                    }
+                }
+                add_rows_f32(&mut line[half..half + nx], rows);
+                let out_slice = out_row.as_slice_mut().expect("rows are contiguous");
+                add_convolved_f32(out_slice, line, &taper_f32);
+            },
+        );
     out
 }
 

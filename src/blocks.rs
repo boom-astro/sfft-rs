@@ -5,10 +5,10 @@ use std::ops::Mul;
 
 use ndarray::{Array2, ArrayView2, ArrayViewMut2, Axis, s};
 use rayon::prelude::*;
-use rustfft::num_complex::Complex64;
+use rustfft::num_complex::{Complex32, Complex64};
 
 use crate::Pixel;
-use crate::fourier::{Fft2, Spectrum, Work, even_fast_size};
+use crate::fourier::{Fft2, Fft2f32, Spectrum, Spectrum32, Work, Work32, even_fast_size};
 
 /// Beyond this many pixels a block and its transform leave a core's cache.
 const CACHED: usize = 640 * 640;
@@ -29,10 +29,20 @@ impl Blocks {
     /// count as zero beyond their edges.
     pub fn new(shape: [usize; 2], reach: usize) -> Self {
         let threads = rayon::current_num_threads();
+        let radix_penalty = |n: usize| {
+            if n.is_power_of_two() {
+                1.0
+            } else if !n.is_multiple_of(5) {
+                1.08
+            } else {
+                1.18
+            }
+        };
         let cost = |grid: [usize; 2], blocks: usize| {
             let pixels = grid[0] * grid[1];
             let slow = if pixels > CACHED { UNCACHED_COST } else { 1.0 };
-            blocks.div_ceil(threads) as f64 * pixels as f64 * (pixels as f64).log2() * slow
+            let radix = radix_penalty(grid[0]) * radix_penalty(grid[1]);
+            blocks.div_ceil(threads) as f64 * pixels as f64 * (pixels as f64).log2() * slow * radix
         };
         let whole = shape.map(|n| even_fast_size(n + reach));
         let mut best = (cost(whole, 1), whole, shape, 0);
@@ -89,6 +99,121 @@ impl Blocks {
 
     pub fn is_periodic(&self) -> bool {
         [self.fft.n0, self.fft.n1] == self.shape
+    }
+
+    pub fn lead(&self) -> usize {
+        self.lead
+    }
+
+    pub fn fft32(&self) -> Fft2f32 {
+        Fft2f32::new([self.fft.n0, self.fft.n1])
+    }
+
+    /// Single-precision [`convolve`](Self::convolve) for non-negative / non-amplifying
+    /// `f32` convolutions such as variance propagation.
+    pub fn convolve_f32<P, Q>(
+        &self,
+        fft: &Fft2f32,
+        parts: &[(ArrayView2<P>, &[Complex32])],
+    ) -> Array2<Q>
+    where
+        P: Pixel,
+        Q: Pixel,
+    {
+        if self.step == self.shape && rayon::current_num_threads() > 1 {
+            let mut sum: Spectrum32 = Vec::new();
+            for (image, filter) in parts {
+                let mut part = fft.image(*image);
+                part.par_iter_mut().zip(*filter).for_each(|(v, f)| *v *= *f);
+                if sum.is_empty() {
+                    sum = part;
+                } else {
+                    sum.par_iter_mut().zip(&part).for_each(|(s, v)| *s += v);
+                }
+            }
+            let image = fft.image_of(&sum);
+            return image
+                .slice(s![..self.shape[0], ..self.shape[1]])
+                .mapv(|v| Q::from_value(f64::from(v)));
+        }
+        let mut out = Array2::from_elem((self.shape[0], self.shape[1]), Q::from_value(0.0));
+        self.cut(&mut out).into_par_iter().for_each_init(
+            || (fft.work(), Vec::new(), Vec::new()),
+            |(work, sum, part), (start, mut out)| {
+                let mut empty = true;
+                for (image, filter) in parts {
+                    if empty {
+                        if self.block_f32(fft, *image, start, sum, work) {
+                            sum.iter_mut().zip(*filter).for_each(|(s, f)| *s *= *f);
+                            empty = false;
+                        }
+                    } else if self.block_f32(fft, *image, start, part, work) {
+                        let products = part.iter().zip(*filter).map(|(v, f)| *v * *f);
+                        sum.iter_mut().zip(products).for_each(|(s, v)| *s += v);
+                    }
+                }
+                if empty {
+                    return;
+                }
+                self.rows_f32(fft, sum, work, out.dim(), 0, |y, row| {
+                    out.row_mut(y)
+                        .iter_mut()
+                        .zip(row)
+                        .for_each(|(o, v)| *o = Q::from_value(f64::from(*v)));
+                });
+            },
+        );
+        out
+    }
+
+    pub fn rows_f32(
+        &self,
+        fft: &Fft2f32,
+        spectrum: &mut Spectrum32,
+        work: &mut Work32,
+        (ny, nx): (usize, usize),
+        margin: usize,
+        mut take: impl FnMut(usize, &[f32]),
+    ) {
+        let first = self.lead - margin;
+        fft.inverse_rows(spectrum, work, |y, row| {
+            if let Some(y) = y.checked_sub(first).filter(|y| *y < ny + 2 * margin) {
+                take(y, &row[first..first + nx + 2 * margin]);
+            }
+        });
+    }
+
+    pub fn block_f32<P: Pixel>(
+        &self,
+        fft: &Fft2f32,
+        image: ArrayView2<P>,
+        start: [usize; 2],
+        spectrum: &mut Spectrum32,
+        work: &mut Work32,
+    ) -> bool {
+        let range = |axis: usize| {
+            let first = start[axis].saturating_sub(self.lead);
+            let last = (start[axis] + [fft.n0, fft.n1][axis] - self.lead).min(self.shape[axis]);
+            (first..last, first + self.lead - start[axis])
+        };
+        let ((rows, top), (columns, left)) = (range(0), range(1));
+        let image = image.slice_move(s![rows, columns]);
+        if image.iter().all(|v| v.value() == 0.0) {
+            return false;
+        }
+        fft.forward_rows(spectrum, work, |y, row| {
+            let Some(y) = y.checked_sub(top).filter(|y| *y < image.nrows()) else {
+                return false;
+            };
+            row[..left].fill(0.0);
+            row[left + image.ncols()..].fill(0.0);
+            row[left..]
+                .iter_mut()
+                .zip(image.row(y))
+                .for_each(|(r, v)| *r = v.value() as f32);
+            true
+        });
+        true
     }
 
     /// The sum of the images, each convolved with the filter whose transform on

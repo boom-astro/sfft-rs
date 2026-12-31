@@ -189,63 +189,182 @@ impl System {
         weights: ArrayView2<W>,
         wanted: usize,
     ) -> WeightedNormal {
-        const CHUNK: usize = 4096;
+        let n = self.unknowns.len();
+        let (pixels, exact) = self.sample(reference, weights, wanted);
+        let sums = self.normal_sums(reference, science, &pixels);
+        WeightedNormal::new(&sums, n, exact)
+    }
 
-        // The science image comes last, as one more image of the system.
+    /// Accumulates the lower-triangular `(n+1) x (n+1)` normal-equation sums
+    /// (column-major) over `pixels` with their weights.
+    pub(crate) fn normal_sums<P: Pixel>(
+        &self,
+        reference: ArrayView2<P>,
+        science: ArrayView2<P>,
+        pixels: &[([usize; 2], f64)],
+    ) -> Vec<f64> {
+        const CHUNK: usize = 4096;
         let n = self.unknowns.len();
         let columns = n + 1;
-        let (pixels, exact) = self.sample(reference, weights, wanted);
-        let mut sums = vec![0.0; columns * columns];
-        let mut values = vec![0.0; CHUNK.min(pixels.len()) * columns];
-        let mut centers = vec![0.0; CHUNK.min(pixels.len()) * self.planes.len()];
-        for pixels in pixels.chunks(CHUNK) {
-            let values = &mut values[..pixels.len() * columns];
-            let roots: Vec<f64> = pixels.iter().map(|(_, weight)| weight.sqrt()).collect();
-            let runs = runs(pixels);
-            let centers = &mut centers[..pixels.len() * self.planes.len()];
-            for (plane, center) in self.planes.iter().zip(centers.chunks_mut(pixels.len())) {
-                products(reference, plane, &runs, [0, 0], center);
+        if pixels.is_empty() {
+            return vec![0.0; columns * columns];
+        }
+        let free = self.unknowns.side * self.unknowns.side - 1;
+        let center_idx = self.unknowns.center();
+        let half = self.half_width() as isize;
+        let side = self.unknowns.side;
+
+        struct ChunkWork {
+            sums: Vec<f64>,
+            values: Vec<f64>,
+            centers: Vec<f64>,
+            shifted_ref: Vec<f64>,
+            roots: Vec<f64>,
+            runs: Vec<Run>,
+        }
+        let init = || ChunkWork {
+            sums: vec![0.0; columns * columns],
+            values: vec![0.0; CHUNK * columns],
+            centers: vec![0.0; CHUNK * self.planes.len()],
+            shifted_ref: vec![0.0; CHUNK],
+            roots: vec![0.0; CHUNK],
+            runs: Vec::with_capacity(CHUNK / 4),
+        };
+        let process_chunk = |state: &mut ChunkWork, chunk: &[([usize; 2], f64)]| {
+            let ChunkWork {
+                sums,
+                values: values_buf,
+                centers: centers_buf,
+                shifted_ref: ref_buf,
+                roots: roots_buf,
+                runs: runs_buf,
+            } = state;
+            let len = chunk.len();
+            let values = &mut values_buf[..len * columns];
+            let centers = &mut centers_buf[..len * self.planes.len()];
+            let shifted_ref = &mut ref_buf[..len];
+            fill_runs(chunk, runs_buf);
+            let unweighted = chunk.iter().all(|&(_, w)| w == 1.0);
+            let roots: &[f64] = if unweighted {
+                &[]
+            } else {
+                let r = &mut roots_buf[..len];
+                for (out, &(_, w)) in r.iter_mut().zip(chunk) {
+                    *out = w.sqrt();
+                }
+                r
+            };
+
+            // Center reference values shared across all planes.
+            fetch_shifted(reference, runs_buf, [0, 0], shifted_ref);
+            for (plane, center) in self.planes.iter().zip(centers.chunks_mut(len)) {
+                scale_by_plane(shifted_ref, plane, runs_buf, [0, 0], center);
             }
-            let center = |plane: usize| &centers[plane * pixels.len()..][..pixels.len()];
-            values
-                .par_chunks_mut(pixels.len())
-                .enumerate()
-                .for_each(|(i, column)| {
-                    let positions = column.iter_mut().zip(pixels);
-                    match (i < n).then(|| self.unknowns.get(i)) {
-                        Some(Unknown::Pixel { term, pixel }) => {
-                            let m = self.half_width() as isize;
-                            let side = self.unknowns.side;
-                            let shift = [pixel / side, pixel % side].map(|p| m - p as isize);
-                            products(reference, &self.planes[term], &runs, shift, column);
-                            let pairs = column.iter_mut().zip(center(term));
-                            pairs.for_each(|(out, center)| *out -= center);
+
+            // Kernel pixel unknowns grouped by shift so reference is read once per kernel pixel.
+            for pixel_idx in 0..free {
+                let pixel = pixel_idx + usize::from(pixel_idx >= center_idx);
+                let shift = [pixel / side, pixel % side].map(|p| half - p as isize);
+                fetch_shifted(reference, runs_buf, shift, shifted_ref);
+                for term in 0..self.unknowns.kernel {
+                    let col_idx = term * free + pixel_idx;
+                    let col = &mut values[col_idx * len..(col_idx + 1) * len];
+                    let center = &centers[term * len..(term + 1) * len];
+                    scale_sub_plane(
+                        shifted_ref,
+                        &self.planes[term],
+                        runs_buf,
+                        shift,
+                        center,
+                        col,
+                    );
+                    if !unweighted {
+                        for (v, &r) in col.iter_mut().zip(roots) {
+                            *v *= r;
                         }
-                        Some(Unknown::Scale { term }) => {
-                            column.copy_from_slice(center(self.scaling[term]));
-                        }
-                        Some(Unknown::Background { term }) => {
-                            let term = &self.background[term];
-                            positions.for_each(|(out, ([y, x], _))| *out = term.y[*y] * term.x[*x]);
-                        }
-                        None => positions.for_each(|(out, (p, _))| *out = science[*p].value()),
                     }
-                    column.iter_mut().zip(&roots).for_each(|(v, r)| *v *= r);
-                });
-            let values = faer::MatRef::from_column_major_slice(values, pixels.len(), columns);
+                }
+            }
+
+            // Scale unknowns.
+            let scale_start = self.unknowns.n_pixels();
+            for term in 0..self.unknowns.scaling {
+                let col_idx = scale_start + term;
+                let col = &mut values[col_idx * len..(col_idx + 1) * len];
+                let center = &centers[self.scaling[term] * len..(self.scaling[term] + 1) * len];
+                if unweighted {
+                    col.copy_from_slice(center);
+                } else {
+                    for ((out, &c), &r) in col.iter_mut().zip(center).zip(roots) {
+                        *out = c * r;
+                    }
+                }
+            }
+
+            // Background unknowns.
+            let bg_start = scale_start + self.unknowns.scaling;
+            for (term_idx, term) in self.background.iter().enumerate() {
+                let col_idx = bg_start + term_idx;
+                let col = &mut values[col_idx * len..(col_idx + 1) * len];
+                if unweighted {
+                    for (out, &([y, x], _)) in col.iter_mut().zip(chunk) {
+                        *out = term.y[y] * term.x[x];
+                    }
+                } else {
+                    for ((out, &([y, x], _)), &r) in col.iter_mut().zip(chunk).zip(roots) {
+                        *out = term.y[y] * term.x[x] * r;
+                    }
+                }
+            }
+
+            // Science column (last).
+            let sci_col = &mut values[n * len..(n + 1) * len];
+            if unweighted {
+                for (out, &(p, _)) in sci_col.iter_mut().zip(chunk) {
+                    *out = science[p].value();
+                }
+            } else {
+                for ((out, &(p, _)), &r) in sci_col.iter_mut().zip(chunk).zip(roots) {
+                    *out = science[p].value() * r;
+                }
+            }
+
+            let mat = faer::MatRef::from_column_major_slice(values, len, columns);
             triangular::matmul(
-                faer::MatMut::from_column_major_slice_mut(&mut sums, columns, columns),
+                faer::MatMut::from_column_major_slice_mut(sums, columns, columns),
                 triangular::BlockStructure::TriangularLower,
                 faer::Accum::Add,
-                values.transpose(),
+                mat.transpose(),
                 triangular::BlockStructure::Rectangular,
-                values,
+                mat,
                 triangular::BlockStructure::Rectangular,
                 1.0,
-                faer::get_global_parallelism(),
+                faer::Par::Seq,
             );
+        };
+
+        if pixels.len() <= CHUNK {
+            let mut state = init();
+            process_chunk(&mut state, pixels);
+            return state.sums;
         }
-        WeightedNormal::new(&sums, n, exact)
+
+        pixels
+            .par_chunks(CHUNK)
+            .fold(init, |mut state, chunk| {
+                process_chunk(&mut state, chunk);
+                state
+            })
+            .map(|state| state.sums)
+            .reduce(
+                || vec![0.0; columns * columns],
+                |mut a, b| {
+                    for (a, b) in a.iter_mut().zip(b) {
+                        *a += b;
+                    }
+                    a
+                },
+            )
     }
 
     /// About `wanted` of the pixels of nonzero weight, with their weights
@@ -257,9 +376,26 @@ impl System {
         wanted: usize,
     ) -> (Vec<([usize; 2], f64)>, bool) {
         const TILES: usize = 8;
-        let used =
-            |((y, x), w): ((usize, usize), &W)| (w.value() > 0.0).then_some(([y, x], w.value()));
-        let pixels: Vec<_> = weights.indexed_iter().filter_map(used).collect();
+        let row_pixels: Vec<Vec<([usize; 2], f64)>> = weights
+            .axis_iter(ndarray::Axis(0))
+            .into_par_iter()
+            .enumerate()
+            .map(|(y, row)| {
+                let mut out = Vec::new();
+                for (x, w) in row.iter().enumerate() {
+                    let w = w.value();
+                    if w > 0.0 {
+                        out.push(([y, x], w));
+                    }
+                }
+                out
+            })
+            .collect();
+        let total_len: usize = row_pixels.iter().map(Vec::len).sum();
+        let mut pixels = Vec::with_capacity(total_len);
+        for row in row_pixels {
+            pixels.extend(row);
+        }
         if pixels.len() <= wanted {
             return (pixels, true);
         }
@@ -351,59 +487,92 @@ impl System {
 
     /// [`evaluate`](Self::evaluate) by summing over the kernel at every pixel.
     pub fn evaluate_directly<P: Pixel>(&self, reference: ArrayView2<P>, x: &[f64]) -> Array2<P> {
+        const BAND: usize = 64;
         let kernels = self.kernels(x);
         let (across, index) = self.across();
+        let n_across = across.len();
         let side = self.unknowns.side;
         let m = side / 2;
         let [ny, nx] = self.shape;
         let [n0, n1] = [self.fft.n0, self.fft.n1];
+        let line_len = nx + 2 * m;
+
+        // Pre-group planes per across index.
+        let groups: Vec<Vec<usize>> = (0..n_across)
+            .map(|j| {
+                index
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(p, &idx)| (idx == j).then_some(p))
+                    .collect()
+            })
+            .collect();
+
         let mut image = Array2::from_elem((ny, nx), P::from_value(0.0));
+        let fill_line = |from: usize, factor: &[f64], line: &mut [f64]| {
+            let row = reference.row(from);
+            multiply_row(row, factor, &mut line[m..m + nx]);
+            for i in 0..m {
+                let at = |xx: usize| {
+                    if xx < nx {
+                        row[xx].value() * factor[xx]
+                    } else {
+                        0.0
+                    }
+                };
+                line[i] = at((i + n1 - m) % n1);
+                line[m + nx + i] = at((nx + i) % n1);
+            }
+        };
+
         image
-            .outer_iter_mut()
+            .axis_chunks_iter_mut(ndarray::Axis(0), BAND)
             .into_par_iter()
             .enumerate()
             .for_each_init(
-                || (vec![0.0; nx + 2 * m], vec![0.0; side], vec![0.0; nx]),
-                |(line, taps, sum), (y, mut out)| {
-                    sum.fill(0.0);
-                    for a in 0..side {
-                        let from = (y + n0 + m - a) % n0;
-                        if from >= ny {
-                            continue;
-                        }
-                        let row = reference.row(from);
-                        for (j, factor) in across.iter().enumerate() {
-                            taps.fill(0.0);
-                            for (plane, kernel) in self
-                                .planes
-                                .iter()
-                                .zip(&kernels)
-                                .zip(&index)
-                                .filter_map(|(pair, i)| (*i == j).then_some(pair))
-                            {
-                                for (tap, k) in taps.iter_mut().zip(kernel.row(a)) {
-                                    *tap += k * plane.y[from];
+                || {
+                    (
+                        vec![0.0; side * n_across * line_len],
+                        vec![usize::MAX; side],
+                        vec![0.0; side],
+                        vec![0.0; nx],
+                    )
+                },
+                |(ring, cached_from, taps, sum), (band_idx, mut band)| {
+                    cached_from.fill(usize::MAX);
+                    let y_start = band_idx * BAND;
+                    for (dy, mut out) in band.outer_iter_mut().enumerate() {
+                        let y = y_start + dy;
+                        sum.fill(0.0);
+                        for a in 0..side {
+                            let from = (y + n0 + m - a) % n0;
+                            if from >= ny {
+                                continue;
+                            }
+                            let slot = from % side;
+                            if cached_from[slot] != from {
+                                for (j, factor) in across.iter().enumerate() {
+                                    let base = (slot * n_across + j) * line_len;
+                                    fill_line(from, factor, &mut ring[base..base + line_len]);
                                 }
+                                cached_from[slot] = from;
                             }
-                            multiply_row(row, factor, &mut line[m..m + nx]);
-                            // Beyond its edges the grid wraps around.
-                            for i in 0..m {
-                                let at = |x: usize| {
-                                    if x < nx {
-                                        row[x].value() * factor[x]
-                                    } else {
-                                        0.0
+                            for (j, plane_indices) in groups.iter().enumerate() {
+                                taps.fill(0.0);
+                                for &p in plane_indices {
+                                    let py = self.planes[p].y[from];
+                                    for (tap, k) in taps.iter_mut().zip(kernels[p].row(a)) {
+                                        *tap += k * py;
                                     }
-                                };
-                                line[i] = at((i + n1 - m) % n1);
-                                line[m + nx + i] = at((nx + i) % n1);
+                                }
+                                let base = (slot * n_across + j) * line_len;
+                                add_convolved(sum, &ring[base..base + line_len], taps);
                             }
-                            add_convolved(sum, line, taps);
                         }
-                    }
-                    self.add_background(y, x, sum);
-                    for (out, v) in out.iter_mut().zip(sum) {
-                        *out = P::from_value(*v);
+                        self.add_background(y, x, sum);
+                        for (out, v) in out.iter_mut().zip(sum.iter()) {
+                            *out = P::from_value(*v);
+                        }
                     }
                 },
             );
@@ -423,17 +592,18 @@ impl System {
     pub fn evaluate(&self, planes: &[Spectrum], x: &[f64]) -> Array2<f64> {
         let kernels = self.kernels(x);
         let n0 = self.fft.n0;
-        let image = self.fft.inverse(|c, out| {
-            let mut column = vec![Complex64::default(); n0];
-            let mut scratch = Vec::new();
-            for (plane, kernel) in planes.iter().zip(&kernels) {
-                self.fft.kernel_column(kernel, c, &mut column, &mut scratch);
-                let plane = &plane[c * n0..(c + 1) * n0];
-                for ((out, k), p) in out.iter_mut().zip(&column).zip(plane) {
-                    *out += k * p;
+        let image = self.fft.inverse_with_init(
+            || (vec![Complex64::default(); n0], Vec::new()),
+            |(column, scratch), c, out| {
+                for (plane, kernel) in planes.iter().zip(&kernels) {
+                    self.fft.kernel_column(kernel, c, column, scratch);
+                    let plane = &plane[c * n0..(c + 1) * n0];
+                    for ((out, k), p) in out.iter_mut().zip(column.iter()).zip(plane) {
+                        *out += k * p;
+                    }
                 }
-            }
-        });
+            },
+        );
         let mut image = image.slice_move(s![..self.shape[0], ..self.shape[1]]);
         image
             .outer_iter_mut()
@@ -484,23 +654,20 @@ impl System {
 /// Pixels that follow each other along a row: the first one, and how many.
 type Run = ([usize; 2], usize);
 
-fn runs(pixels: &[([usize; 2], f64)]) -> Vec<Run> {
-    let mut runs: Vec<Run> = Vec::new();
+fn fill_runs(pixels: &[([usize; 2], f64)], runs: &mut Vec<Run>) {
+    runs.clear();
     for &([y, x], _) in pixels {
         match runs.last_mut() {
             Some(([row, first], n)) if *row == y && *first + *n == x => *n += 1,
             _ => runs.push(([y, x], 1)),
         }
     }
-    runs
 }
 
 with_avx2! {
-/// The products of the reference and a plane at pixels a `shift` away from those
-/// of the runs; zero outside the image.
-fn products[P: Pixel](
+/// Fetches shifted reference values along contiguous runs; zero outside the image.
+fn fetch_shifted[P: Pixel](
     reference: ArrayView2<P>,
-    plane: &Term,
     runs: &[Run],
     shift: [isize; 2],
     out: &mut [f64],
@@ -519,15 +686,94 @@ fn products[P: Pixel](
             && first + n <= nx
         {
             let row = &pixels[y * nx + first..][..n];
-            let factor = plane.y[y];
-            for ((out, v), x) in out.iter_mut().zip(row).zip(&plane.x[first..first + n]) {
-                *out = v.value() * factor * x;
+            for (out, v) in out.iter_mut().zip(row) {
+                *out = v.value();
             }
         } else {
             for (i, out) in out.iter_mut().enumerate() {
                 let x = (x + i).wrapping_add_signed(shift[1]);
-                let value = reference.get([y, x]);
-                *out = value.map_or(0.0, |v| v.value() * plane.y[y] * plane.x[x]);
+                *out = reference.get([y, x]).map_or(0.0, |v| v.value());
+            }
+        }
+    }
+}
+
+fn scale_by_plane(
+    shifted_ref: &[f64],
+    plane: &Term,
+    runs: &[Run],
+    shift: [isize; 2],
+    out: &mut [f64],
+) {
+    let ny = plane.y.len();
+    let nx = plane.x.len();
+    let mut src = shifted_ref;
+    let mut dst = out;
+    for &([y, x], n) in runs {
+        let (s, s_after) = src.split_at(n);
+        let (d, d_after) = dst.split_at_mut(n);
+        src = s_after;
+        dst = d_after;
+        let y = y.wrapping_add_signed(shift[0]);
+        let first = x.wrapping_add_signed(shift[1]);
+        if y < ny && first < nx && first + n <= nx {
+            let fy = plane.y[y];
+            for ((out, &v), &px) in d.iter_mut().zip(s).zip(&plane.x[first..first + n]) {
+                *out = v * fy * px;
+            }
+        } else {
+            for (i, (out, &v)) in d.iter_mut().zip(s).enumerate() {
+                let x = (x + i).wrapping_add_signed(shift[1]);
+                *out = if y < ny && x < nx {
+                    v * plane.y[y] * plane.x[x]
+                } else {
+                    0.0
+                };
+            }
+        }
+    }
+}
+
+fn scale_sub_plane(
+    shifted_ref: &[f64],
+    plane: &Term,
+    runs: &[Run],
+    shift: [isize; 2],
+    center: &[f64],
+    out: &mut [f64],
+) {
+    let ny = plane.y.len();
+    let nx = plane.x.len();
+    let mut src = shifted_ref;
+    let mut ctr = center;
+    let mut dst = out;
+    for &([y, x], n) in runs {
+        let (s, s_after) = src.split_at(n);
+        let (c, c_after) = ctr.split_at(n);
+        let (d, d_after) = dst.split_at_mut(n);
+        src = s_after;
+        ctr = c_after;
+        dst = d_after;
+        let y = y.wrapping_add_signed(shift[0]);
+        let first = x.wrapping_add_signed(shift[1]);
+        if y < ny && first < nx && first + n <= nx {
+            let fy = plane.y[y];
+            for (((out, &v), &px), &cv) in d
+                .iter_mut()
+                .zip(s)
+                .zip(&plane.x[first..first + n])
+                .zip(c)
+            {
+                *out = v * fy * px - cv;
+            }
+        } else {
+            for (i, ((out, &v), &cv)) in d.iter_mut().zip(s).zip(c).enumerate() {
+                let x = (x + i).wrapping_add_signed(shift[1]);
+                *out = if y < ny && x < nx {
+                    v * plane.y[y] * plane.x[x] - cv
+                } else {
+                    -cv
+                };
             }
         }
     }
@@ -542,8 +788,13 @@ pub(crate) fn add_convolved(out: &mut [f64], line: &[f64], taps: &[f64]) {
     add_in_groups(out, line, taps);
 }
 
-/// Adds the rows, each times its factor.
-pub(crate) fn add_rows(out: &mut [f64], rows: &[(&[f64], f64)]) {
+/// Single-precision [`add_convolved`] for source/change smoothing.
+pub(crate) fn add_convolved_f32(out: &mut [f32], line: &[f32], taps: &[f32]) {
+    add_in_groups_f32(out, line, taps);
+}
+
+/// Single-precision [`add_rows`] for source/change smoothing.
+pub(crate) fn add_rows_f32(out: &mut [f32], rows: &[(&[f32], f32)]) {
     let (fours, rest) = rows.as_chunks::<4>();
     for [(a, ka), (b, kb), (c, kc), (d, kd)] in fours {
         let rows = a.iter().zip(*b).zip(c.iter().zip(*d));
@@ -555,6 +806,32 @@ pub(crate) fn add_rows(out: &mut [f64], rows: &[(&[f64], f64)]) {
         out.iter_mut().zip(*row).for_each(|(out, v)| *out += factor * v);
     }
 }
+}
+
+#[inline(always)]
+fn add_in_groups_f32(out: &mut [f32], line: &[f32], taps: &[f32]) {
+    let (fours, rest) = taps.as_chunks::<4>();
+    for (i, taps) in fours.iter().rev().enumerate() {
+        add_taps_f32(out, &line[4 * i + rest.len()..], taps);
+    }
+    match *rest {
+        [a] => add_taps_f32(out, line, &[a]),
+        [a, b] => add_taps_f32(out, line, &[a, b]),
+        [a, b, c] => add_taps_f32(out, line, &[a, b, c]),
+        _ => {}
+    }
+}
+
+#[inline(always)]
+fn add_taps_f32<const N: usize>(out: &mut [f32], line: &[f32], taps: &[f32; N]) {
+    let line = &line[..out.len() + N - 1];
+    for (x, out) in out.iter_mut().enumerate() {
+        let mut sum = 0.0f32;
+        for (b, tap) in taps.iter().enumerate() {
+            sum += tap * line[x + N - 1 - b];
+        }
+        *out += sum;
+    }
 }
 
 /// Several taps at a time, to load and store `out` less often.
