@@ -2,11 +2,6 @@
 
 #include <cuda_runtime.h>
 #include <cufft.h>
-#include <thrust/copy.h>
-#include <thrust/functional.h>
-#include <thrust/inner_product.h>
-#include <thrust/iterator/counting_iterator.h>
-#include <thrust/reduce.h>
 #include <thrust/remove.h>
 #include <thrust/sort.h>
 #include <thrust/system/cuda/execution_policy.h>
@@ -31,9 +26,8 @@ constexpr double FLOOR = 1e-5;
 // Pixels whose rows of the system are held at once, and how they are shared
 // among the blocks that multiply them.
 constexpr int CHUNK = 1 << 16;
-constexpr int SLICE = 8192;
-constexpr int DEPTH = 32;
-constexpr int TILE = 16;
+constexpr int SLICE_LARGE = 8192;
+constexpr int SLICE_SMALL = 2048;
 // Chunk size for double-buffered pinned H2D/D2H transfers (L3-resident).
 constexpr size_t TRANSFER_CHUNK = 4 << 20;
 
@@ -101,6 +95,58 @@ class PinnedBuffer {
  private:
   T* data_ = nullptr;
   size_t size_ = 0;
+};
+
+// Free-list device allocator for Thrust temporary storage so Thrust calls do
+// not trigger per-call cudaMalloc/cudaFree device-wide stalls.
+class AllocatorState {
+ public:
+  AllocatorState() = default;
+  AllocatorState(const AllocatorState&) = delete;
+  AllocatorState& operator=(const AllocatorState&) = delete;
+  ~AllocatorState() { release(); }
+
+  void release() {
+    for (auto& kv : free_blocks_) cudaFree(kv.second);
+    free_blocks_.clear();
+    for (auto& kv : live_blocks_) cudaFree(kv.first);
+    live_blocks_.clear();
+  }
+
+  char* allocate(std::ptrdiff_t num_bytes) {
+    size_t bytes = num_bytes > 0 ? size_t(num_bytes) : 1;
+    auto it = free_blocks_.lower_bound(bytes);
+    char* ptr = nullptr;
+    size_t cap = bytes;
+    if (it != free_blocks_.end()) {
+      cap = it->first;
+      ptr = it->second;
+      free_blocks_.erase(it);
+    } else {
+      check(cudaMalloc(&ptr, bytes));
+    }
+    live_blocks_[ptr] = cap;
+    return ptr;
+  }
+
+  void deallocate(char* ptr, size_t) {
+    auto it = live_blocks_.find(ptr);
+    if (it == live_blocks_.end()) return;
+    free_blocks_.emplace(it->second, ptr);
+    live_blocks_.erase(it);
+  }
+
+ private:
+  std::multimap<size_t, char*> free_blocks_;
+  std::map<char*, size_t> live_blocks_;
+};
+
+// Lightweight copyable handle passed to `thrust::cuda::par(alloc)`.
+struct CachedAllocator {
+  using value_type = char;
+  AllocatorState* state;
+  char* allocate(std::ptrdiff_t n) { return state->allocate(n); }
+  void deallocate(char* p, size_t n) { state->deallocate(p, n); }
 };
 
 template <class F>
@@ -180,36 +226,323 @@ static __device__ double lanczos(const float* image, Shape shape, double y, doub
 }
 
 // Adds `sign` times the products of every pair of columns, summed over the rows,
-// to the lower triangle of `sums`. A block takes TILE by TILE pairs and SLICE rows.
-// `rows` is stored column-major with stride CHUNK, so threads load along `row`
-// (`r = k % DEPTH`) for fully coalesced global reads, with padded shared memory
-// (`TILE + 1`) to avoid bank conflicts.
-static __global__ void add_products(const double* rows, int n, int columns, double sign,
-                                    double* sums) {
-  __shared__ double left[DEPTH][TILE + 1], right[DEPTH][TILE + 1];
-  int thread = threadIdx.x, i = thread / TILE, j = thread % TILE;
+// to the lower triangle of `sums`. Each 16x16 block computes a BTILE x BTILE tile
+// with an RTILE x RTILE register accumulator per thread, using coalesced loads
+// along `row` and padded shared memory (`BTILE + 1`) to avoid bank conflicts.
+template <int BTILE, int RTILE, int KDEPTH>
+static __global__ void add_products_tiled(const double* rows, int n, int columns, double sign,
+                                          int slice, double* sums) {
+  static_assert(BTILE == 16 * RTILE, "16x16 threads per block");
+  __shared__ double left[KDEPTH][BTILE + 1], right[KDEPTH][BTILE + 1];
+  int thread = threadIdx.x;
+  int ti = thread / 16, tj = thread % 16;
   int p = int((sqrt(8.0 * blockIdx.x + 1) - 1) / 2);
   int q = blockIdx.x - p * (p + 1) / 2;
-  auto load = [=](int tile, int r, int c, int first) {
-    int column = tile * TILE + c, row = first + r;
+  int p_col0 = p * BTILE, q_col0 = q * BTILE;
+  auto load = [=](int col0, int r, int c, int first) {
+    int column = col0 + c, row = first + r;
     return column < columns && row < n ? rows[size_t(column) * CHUNK + row] : 0.0;
   };
-  int end = min((int(blockIdx.y) + 1) * SLICE, n);
-  double sum = 0;
-  for (int first = blockIdx.y * SLICE; first < end; first += DEPTH) {
-    for (int k = thread; k < DEPTH * TILE; k += TILE * TILE) {
-      int r = k % DEPTH, c = k / DEPTH;
-      double lv = load(p, r, c, first);
+  int end = min((int(blockIdx.y) + 1) * slice, n);
+  double acc[RTILE][RTILE];
+#pragma unroll
+  for (int u = 0; u < RTILE; u++)
+#pragma unroll
+    for (int v = 0; v < RTILE; v++) acc[u][v] = 0.0;
+
+  for (int first = blockIdx.y * slice; first < end; first += KDEPTH) {
+    for (int k = thread; k < KDEPTH * BTILE; k += 256) {
+      int r = k % KDEPTH, c = k / KDEPTH;
+      double lv = load(p_col0, r, c, first);
       left[r][c] = lv;
-      right[r][c] = (p == q) ? lv : load(q, r, c, first);
+      right[r][c] = (p == q) ? lv : load(q_col0, r, c, first);
     }
     __syncthreads();
-    for (int row = 0; row < DEPTH; row++) sum += left[row][i] * right[row][j];
+    for (int row = 0; row < KDEPTH; row++) {
+      double a[RTILE], b[RTILE];
+#pragma unroll
+      for (int u = 0; u < RTILE; u++) a[u] = left[row][ti * RTILE + u];
+#pragma unroll
+      for (int v = 0; v < RTILE; v++) b[v] = right[row][tj * RTILE + v];
+#pragma unroll
+      for (int u = 0; u < RTILE; u++)
+#pragma unroll
+        for (int v = 0; v < RTILE; v++) acc[u][v] += a[u] * b[v];
+    }
     __syncthreads();
   }
-  int row = p * TILE + i, column = q * TILE + j;
-  if (row < columns && column <= row)
-    atomicAdd(&sums[size_t(column) * columns + row], sign * sum);
+#pragma unroll
+  for (int u = 0; u < RTILE; u++) {
+    int row = p_col0 + ti * RTILE + u;
+    if (row >= columns) continue;
+#pragma unroll
+    for (int v = 0; v < RTILE; v++) {
+      int column = q_col0 + tj * RTILE + v;
+      if (column <= row) atomicAdd(&sums[size_t(column) * columns + row], sign * acc[u][v]);
+    }
+  }
+}
+
+// Marks non-finite pixels in `missing` and appends their indices to `out` with
+// block-level aggregation (at most one global atomic per block).
+template <class T>
+static __global__ void mark_and_collect_holes(const T* image, size_t n, uint8_t* missing,
+                                              int* out, unsigned int* d_count) {
+  __shared__ unsigned int block_count, block_offset;
+  if (threadIdx.x == 0) {
+    block_count = 0;
+    block_offset = 0;
+  }
+  __syncthreads();
+  size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  bool hole = false;
+  unsigned int local = 0;
+  if (i < n) {
+    hole = !isfinite(image[i]);
+    missing[i] = uint8_t(hole);
+    if (hole) local = atomicAdd(&block_count, 1u);
+  }
+  __syncthreads();
+  if (threadIdx.x == 0 && block_count > 0) block_offset = atomicAdd(d_count, block_count);
+  __syncthreads();
+  if (hole) out[block_offset + local] = int(i);
+}
+
+// Collects indices where `mask[i] != 0` into `out` with block-level aggregation.
+static __global__ void collect_mask_indices(const uint8_t* mask, size_t n, int* out,
+                                            unsigned int* d_count) {
+  __shared__ unsigned int block_count, block_offset;
+  if (threadIdx.x == 0) {
+    block_count = 0;
+    block_offset = 0;
+  }
+  __syncthreads();
+  size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  bool on = false;
+  unsigned int local = 0;
+  if (i < n) {
+    on = mask[i] != 0;
+    if (on) local = atomicAdd(&block_count, 1u);
+  }
+  __syncthreads();
+  if (threadIdx.x == 0 && block_count > 0) block_offset = atomicAdd(d_count, block_count);
+  __syncthreads();
+  if (on) out[block_offset + local] = int(i);
+}
+
+// Device-driven neighbor mean pass for `fill_async` (zero host synchronization).
+template <class T>
+static __global__ void fill_compute_means(const T* image, Shape shape, const int* at,
+                                          const unsigned int* d_count, double* mean) {
+  unsigned int n = *d_count;
+  for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < n;
+       i += gridDim.x * blockDim.x) {
+    mean[i] = NAN;
+    int idx = at[i];
+    if (isfinite(image[idx])) continue;
+    int y = idx / shape.nx, x = idx % shape.nx, count = 0;
+    double sum = 0;
+    for (int row = max(y - 1, 0); row < min(y + 2, shape.ny); row++)
+      for (int column = max(x - 1, 0); column < min(x + 2, shape.nx); column++) {
+        double v = image[size_t(row) * shape.nx + column];
+        if (isfinite(v)) {
+          sum += v;
+          count++;
+        }
+      }
+    if (count > 0) mean[i] = sum / count;
+  }
+}
+
+template <class T>
+static __global__ void fill_apply_means(T* image, const int* at, const unsigned int* d_count,
+                                        const double* mean) {
+  unsigned int n = *d_count;
+  for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < n;
+       i += gridDim.x * blockDim.x) {
+    if (isfinite(mean[i])) image[at[i]] = mean[i];
+  }
+}
+
+template <class T>
+static __global__ void fill_zero_remaining(T* image, const int* at, const unsigned int* d_count) {
+  unsigned int n = *d_count;
+  for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < n;
+       i += gridDim.x * blockDim.x) {
+    if (!isfinite(image[at[i]])) image[at[i]] = 0;
+  }
+}
+
+// Single-pass fused sum of science and reference light over shared source pixels.
+static __global__ void sum_brightness_pair(size_t n, const float* sci, const float* ref,
+                                           const uint8_t* a, const uint8_t* b, const uint8_t* c,
+                                           const uint8_t* d, double* totals) {
+  __shared__ double s_sci[256], s_ref[256];
+  size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  double vs = 0.0, vr = 0.0;
+  if (i < n && a[i] && b[i] && !c[i] && !d[i]) {
+    vs = double(sci[i]);
+    vr = double(ref[i]);
+  }
+  s_sci[threadIdx.x] = vs;
+  s_ref[threadIdx.x] = vr;
+  __syncthreads();
+  for (int stride = 128; stride > 0; stride >>= 1) {
+    if (threadIdx.x < stride) {
+      s_sci[threadIdx.x] += s_sci[threadIdx.x + stride];
+      s_ref[threadIdx.x] += s_ref[threadIdx.x + stride];
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    if (s_sci[0] != 0.0) atomicAdd(&totals[0], s_sci[0]);
+    if (s_ref[0] != 0.0) atomicAdd(&totals[1], s_ref[0]);
+  }
+}
+
+// Single-pass refit mask comparison returning `[differ, left, removed, added]`.
+static __global__ void count_mask_changes(size_t n, const uint8_t* kept, const uint8_t* fitted,
+                                          unsigned long long* counts) {
+  __shared__ unsigned int s_diff[256], s_left[256], s_rem[256], s_add[256];
+  size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  unsigned int d = 0, l = 0, rem = 0, add = 0;
+  if (i < n) {
+    uint8_t k = kept[i], f = fitted[i];
+    d = k != f;
+    l = k;
+    rem = f && !k;
+    add = !f && k;
+  }
+  s_diff[threadIdx.x] = d;
+  s_left[threadIdx.x] = l;
+  s_rem[threadIdx.x] = rem;
+  s_add[threadIdx.x] = add;
+  __syncthreads();
+  for (int stride = 128; stride > 0; stride >>= 1) {
+    if (threadIdx.x < stride) {
+      s_diff[threadIdx.x] += s_diff[threadIdx.x + stride];
+      s_left[threadIdx.x] += s_left[threadIdx.x + stride];
+      s_rem[threadIdx.x] += s_rem[threadIdx.x + stride];
+      s_add[threadIdx.x] += s_add[threadIdx.x + stride];
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    if (s_diff[0]) atomicAdd(&counts[0], (unsigned long long)s_diff[0]);
+    if (s_left[0]) atomicAdd(&counts[1], (unsigned long long)s_left[0]);
+    if (s_rem[0]) atomicAdd(&counts[2], (unsigned long long)s_rem[0]);
+    if (s_add[0]) atomicAdd(&counts[3], (unsigned long long)s_add[0]);
+  }
+}
+
+// Shared-memory tiled `subtract_reference` for `hw <= 10`, caching `reference`
+// and per-plane `plane_y`/`plane_x` slices per 16x16 output block.
+static __global__ void subtract_reference_tiled(Shape s, int hw, int n_planes, int n_background,
+                                                const double* kernel, const double* factor,
+                                                const double* plane_y, const double* plane_x,
+                                                const double* background_y,
+                                                const double* background_x, const double* science,
+                                                const double* reference, double* to) {
+  constexpr int MAX_TILE = 16 + 2 * 10;
+  __shared__ double ref_tile[MAX_TILE][MAX_TILE];
+  __shared__ double sy[MAX_TILE], sx[MAX_TILE];
+  int side = 2 * hw + 1;
+  int tile_w = 16 + 2 * hw;
+  int y0 = int(blockIdx.y) * 16 - hw;
+  int x0 = int(blockIdx.x) * 16 - hw;
+  int tid = int(threadIdx.y) * 16 + int(threadIdx.x);
+  int total_tile = tile_w * tile_w;
+  for (int k = tid; k < total_tile; k += 256) {
+    int ly = k / tile_w, lx = k % tile_w;
+    int gy = y0 + ly, gx = x0 + lx;
+    ref_tile[ly][lx] = (gy >= 0 && gx >= 0 && gy < s.ny && gx < s.nx)
+                           ? reference[size_t(gy) * s.nx + gx]
+                           : 0.0;
+  }
+  __syncthreads();
+
+  int y = int(blockIdx.y) * 16 + int(threadIdx.y);
+  int x = int(blockIdx.x) * 16 + int(threadIdx.x);
+  bool in_image = y < s.ny && x < s.nx;
+  bool interior = in_image && y >= hw && x >= hw && y + hw < s.ny && x + hw < s.nx;
+  double sum = 0.0;
+  for (int p = 0; p < n_planes; p++) {
+    if (tid < tile_w) {
+      int gy = y0 + tid, gx = x0 + tid;
+      sy[tid] = (gy >= 0 && gy < s.ny) ? plane_y[size_t(p) * s.ny + gy] : 0.0;
+      sx[tid] = (gx >= 0 && gx < s.nx) ? plane_x[size_t(p) * s.nx + gx] : 0.0;
+    }
+    __syncthreads();
+    if (interior) {
+      const double* kp = kernel + size_t(p) * side * side;
+      for (int ay = 0; ay < side; ay++) {
+        int ly = int(threadIdx.y) + 2 * hw - ay;
+        double py = sy[ly];
+        double row_sum = 0.0;
+        for (int ax = 0; ax < side; ax++) {
+          int lx = int(threadIdx.x) + 2 * hw - ax;
+          row_sum += kp[ay * side + ax] * ref_tile[ly][lx] * sx[lx];
+        }
+        sum += py * row_sum;
+      }
+    }
+    __syncthreads();
+  }
+  if (!in_image) return;
+  size_t idx = size_t(y) * s.nx + x;
+  if (!interior) {
+    to[idx] = NAN;
+    return;
+  }
+  for (int k = 0; k < n_background; k++)
+    sum += factor[k] * background_y[size_t(k) * s.ny + y] * background_x[size_t(k) * s.nx + x];
+  to[idx] = science[idx] - sum;
+}
+
+// Shared-memory tiled vertical smooth (`half <= 16`).
+static __global__ void smooth_y_tiled(Shape s, const double* image, const uint8_t* usable,
+                                      const double* taper, int half, double* lines) {
+  constexpr int MAX_H = 16;
+  __shared__ double tile[16 + 2 * MAX_H][16];
+  int x = int(blockIdx.x) * 16 + int(threadIdx.x);
+  int y_base = int(blockIdx.y) * 16 - half;
+  int tile_h = 16 + 2 * half;
+  for (int ly = int(threadIdx.y); ly < tile_h; ly += 16) {
+    int gy = y_base + ly;
+    double v = 0.0;
+    if (x < s.nx && gy >= 0 && gy < s.ny) {
+      size_t idx = size_t(gy) * s.nx + x;
+      if (usable[idx]) v = image[idx];
+    }
+    tile[ly][threadIdx.x] = v;
+  }
+  __syncthreads();
+  int y = int(blockIdx.y) * 16 + int(threadIdx.y);
+  if (y >= s.ny || x >= s.nx) return;
+  double sum = 0.0;
+  for (int k = 0; k <= 2 * half; k++) sum += taper[k] * tile[int(threadIdx.y) + k][threadIdx.x];
+  lines[size_t(y) * s.nx + x] = sum;
+}
+
+// Shared-memory tiled horizontal smooth (`half <= 16`).
+static __global__ void smooth_x_tiled(Shape s, const double* lines, const double* taper, int half,
+                                      float* out) {
+  constexpr int MAX_H = 16;
+  __shared__ double tile[256 + 2 * MAX_H];
+  int y = int(blockIdx.y);
+  int x_base = int(blockIdx.x) * 256 - half;
+  int tile_w = 256 + 2 * half;
+  size_t row_off = size_t(y) * s.nx;
+  for (int lx = int(threadIdx.x); lx < tile_w; lx += 256) {
+    int gx = x_base + lx;
+    tile[lx] = (gx >= 0 && gx < s.nx) ? lines[row_off + gx] : 0.0;
+  }
+  __syncthreads();
+  int x = int(blockIdx.x) * 256 + int(threadIdx.x);
+  if (x >= s.nx) return;
+  double sum = 0.0;
+  for (int k = 0; k <= 2 * half; k++) sum += taper[k] * tile[int(threadIdx.x) + k];
+  out[row_off + x] = float(sum);
 }
 
 struct Grid {
@@ -251,12 +584,17 @@ struct SfftGpu {
 
   Buffer<double> grid, lattice, kernel, kernels, factors, means, rows, sums, filter;
   Buffer<int> holes, pixels, scaling;
+  Buffer<unsigned int> count_buf;
+  Buffer<unsigned long long> refit_counts;
+  Buffer<double> pair_totals;
   Buffer<Complex> spectrum, total, kernel_spectra[2];
   Buffer<float> out, out_science, out_variance, smooth_light, smooth_difference;
+  AllocatorState thrust_alloc;
 
   // Double-buffered L3-resident pinned staging slots (16 MB total) so H2D/D2H
   // CPU memcpy overlaps PCIe DMA without thrashing L3 or pinning whole images.
   PinnedBuffer<char> h2d_pin[2], d2h_pin[2];
+  PinnedBuffer<unsigned long long> scalar_pin;
   int h2d_slot = 0;
 
   explicit SfftGpu(int device) : device(device) {
@@ -272,12 +610,14 @@ struct SfftGpu {
       h2d_pin[k].of(TRANSFER_CHUNK);
       d2h_pin[k].of(TRANSFER_CHUNK);
     }
+    scalar_pin.of(8);
   }
 
   ~SfftGpu() {
     cudaSetDevice(device);
     if (stream) cudaStreamSynchronize(stream);
     if (copy_stream) cudaStreamSynchronize(copy_stream);
+    thrust_alloc.release();
     clear_grids();
     if (ev_image) cudaEventDestroy(ev_image);
     if (ev_science) cudaEventDestroy(ev_science);
@@ -429,40 +769,56 @@ struct SfftGpu {
     return to.data();
   }
 
-  // Marks the missing pixels and gives them the mean of their neighbours, up to
-  // `depth` pixels from a good one, and zero beyond. Returns their number.
+  // Marks missing pixels and fills them asynchronously with neighbor means up to
+  // `depth` passes without host synchronization (uses `grid` as scratch).
+  template <class T>
+  void fill_async(T* image, Shape shape, int depth, uint8_t* missing) {
+    size_t total_n = shape.size();
+    if (total_n == 0) return;
+    int* at = holes.of(total_n);
+    unsigned int* d_count = count_buf.of(1);
+    check(cudaMemsetAsync(d_count, 0, sizeof(unsigned int), stream));
+    constexpr int threads = 256;
+    unsigned int blocks = unsigned((total_n + threads - 1) / threads);
+    mark_and_collect_holes<<<blocks, threads, 0, stream>>>(image, total_n, missing, at, d_count);
+    check(cudaGetLastError());
+    double* mean = grid.of(total_n);
+    unsigned int fill_blocks = std::min(blocks, 1024u);
+    for (int pass = 0; pass < depth; pass++) {
+      fill_compute_means<<<fill_blocks, threads, 0, stream>>>(image, shape, at, d_count, mean);
+      fill_apply_means<<<fill_blocks, threads, 0, stream>>>(image, at, d_count, mean);
+    }
+    fill_zero_remaining<<<fill_blocks, threads, 0, stream>>>(image, at, d_count);
+    check(cudaGetLastError());
+  }
+
+  // Same as `fill_async`, returning the count of missing pixels (used in `match`
+  // to skip the missing-pixel FFT when zero).
   template <class T>
   size_t fill(T* image, Shape shape, int depth, uint8_t* missing) {
-    run(shape.size(), [=] __device__(size_t i) { missing[i] = !isfinite(image[i]); });
-    int* at = holes.of(shape.size());
-    thrust::counting_iterator<int> all(0);
-    auto end = thrust::copy_if(thrust::cuda::par.on(stream), all, all + shape.size(), missing, at,
-                               thrust::identity<uint8_t>());
-    size_t n = end - at;
+    size_t total_n = shape.size();
+    if (total_n == 0) return 0;
+    int* at = holes.of(total_n);
+    unsigned int* d_count = count_buf.of(1);
+    check(cudaMemsetAsync(d_count, 0, sizeof(unsigned int), stream));
+    constexpr int threads = 256;
+    unsigned int blocks = unsigned((total_n + threads - 1) / threads);
+    mark_and_collect_holes<<<blocks, threads, 0, stream>>>(image, total_n, missing, at, d_count);
+    check(cudaGetLastError());
+    unsigned int* host_count = reinterpret_cast<unsigned int*>(scalar_pin.data());
+    check(cudaMemcpyAsync(host_count, d_count, sizeof(unsigned int), cudaMemcpyDeviceToHost,
+                          stream));
+    check(cudaStreamSynchronize(stream));
+    size_t n = *host_count;
+    if (n == 0) return 0;
     double* mean = means.of(n);
-    for (int pass = 0; n > 0 && pass < depth; pass++) {
-      run(n, [=] __device__(size_t i) {
-        mean[i] = NAN;
-        if (isfinite(image[at[i]])) return;
-        int y = at[i] / shape.nx, x = at[i] % shape.nx, count = 0;
-        double sum = 0;
-        for (int row = max(y - 1, 0); row < min(y + 2, shape.ny); row++)
-          for (int column = max(x - 1, 0); column < min(x + 2, shape.nx); column++) {
-            double v = image[size_t(row) * shape.nx + column];
-            if (isfinite(v)) {
-              sum += v;
-              count++;
-            }
-          }
-        if (count > 0) mean[i] = sum / count;
-      });
-      run(n, [=] __device__(size_t i) {
-        if (isfinite(mean[i])) image[at[i]] = mean[i];
-      });
+    unsigned int fill_blocks = std::min(unsigned((n + threads - 1) / threads), 1024u);
+    for (int pass = 0; pass < depth; pass++) {
+      fill_compute_means<<<fill_blocks, threads, 0, stream>>>(image, shape, at, d_count, mean);
+      fill_apply_means<<<fill_blocks, threads, 0, stream>>>(image, at, d_count, mean);
     }
-    run(n, [=] __device__(size_t i) {
-      if (!isfinite(image[at[i]])) image[at[i]] = 0;
-    });
+    fill_zero_remaining<<<fill_blocks, threads, 0, stream>>>(image, at, d_count);
+    check(cudaGetLastError());
     return n;
   }
 
@@ -477,7 +833,7 @@ struct SfftGpu {
       filled = out.of(from.size());
       check(cudaMemcpyAsync(filled, image, from.size() * sizeof(float), cudaMemcpyDeviceToDevice,
                             stream));
-      fill(filled, from, 3, given_missing.of(from.size()));
+      fill_async(filled, from, 3, given_missing.of(from.size()));
     }
     float* to_image = reference.of(to.size());
     float* to_variance = reference_variance.of(to.size());
@@ -515,19 +871,18 @@ struct SfftGpu {
   // pixels that both images have.
   double brightness_ratio() {
     size_t n = shape.size();
-    const float* images[2] = {science.data(), reference.data()};
-    const uint8_t *a = science_sources.data(), *b = reference_sources.data();
-    const uint8_t *c = science_missing.data(), *d = reference_missing.data();
-    double* values = grid.of(n);
-    double light[2];
-    for (int i : {0, 1}) {
-      const float* image = images[i];
-      run(n, [=] __device__(size_t i) {
-        values[i] = a[i] && b[i] && !c[i] && !d[i] ? double(image[i]) : 0.0;
-      });
-      light[i] = thrust::reduce(thrust::cuda::par.on(stream), values, values + n);
-    }
-    return light[0] > 0 && light[1] > 0 ? light[0] / light[1] : 1.0;
+    if (n == 0) return 1.0;
+    double* totals = pair_totals.of(2);
+    check(cudaMemsetAsync(totals, 0, 2 * sizeof(double), stream));
+    constexpr int threads = 256;
+    sum_brightness_pair<<<unsigned((n + threads - 1) / threads), threads, 0, stream>>>(
+        n, science.data(), reference.data(), science_sources.data(), reference_sources.data(),
+        science_missing.data(), reference_missing.data(), totals);
+    check(cudaGetLastError());
+    double* host = reinterpret_cast<double*>(scalar_pin.data());
+    check(cudaMemcpyAsync(host, totals, 2 * sizeof(double), cudaMemcpyDeviceToHost, stream));
+    check(cudaStreamSynchronize(stream));
+    return host[0] > 0 && host[1] > 0 ? host[0] / host[1] : 1.0;
   }
 
   // Convolves a filled image with a kernel given by its transform. Also finds
@@ -620,6 +975,15 @@ struct SfftGpu {
     size_t n = s.size();
     const uint8_t* usable = this->usable.data();
     double* lines = grid.of(n);
+    float* out = to.of(n);
+    if (half <= 16 && s.ny > 0 && s.nx > 0) {
+      dim3 gy(unsigned((s.nx + 15) / 16), unsigned((s.ny + 15) / 16));
+      smooth_y_tiled<<<gy, dim3(16, 16), 0, stream>>>(s, image, usable, taper, half, lines);
+      dim3 gx(unsigned((s.nx + 255) / 256), unsigned(s.ny));
+      smooth_x_tiled<<<gx, 256, 0, stream>>>(s, lines, taper, half, out);
+      check(cudaGetLastError());
+      return out;
+    }
     run(n, [=] __device__(size_t i) {
       int y = i / s.nx, x = i % s.nx;
       double sum = 0;
@@ -629,7 +993,6 @@ struct SfftGpu {
       }
       lines[i] = sum;
     });
-    float* out = to.of(n);
     run(n, [=] __device__(size_t i) {
       int x = i % s.nx;
       double sum = 0;
@@ -660,7 +1023,8 @@ struct SfftGpu {
       bool bright = usable[i] && share * of * of > a * science[i] + b * reference[i];
       shares[i] = bright ? double(d[i]) / of : NAN;
     });
-    auto policy = thrust::cuda::par.on(stream);
+    CachedAllocator alloc{&thrust_alloc};
+    auto policy = thrust::cuda::par(alloc).on(stream);
     size_t bright = thrust::remove_if(policy, shares, shares + n,
                                       [=] __device__(double v) { return isnan(v); }) -
                     shares;
@@ -668,10 +1032,11 @@ struct SfftGpu {
     if (bright > size_t(c.usable) / 100) {
       auto median = [&] {
         thrust::sort(policy, shares, shares + bright);
-        double value;
-        download(&value, shares + bright / 2, 1);
+        double* value = reinterpret_cast<double*>(scalar_pin.data());
+        check(cudaMemcpyAsync(value, shares + bright / 2, sizeof(double), cudaMemcpyDeviceToHost,
+                              stream));
         check(cudaStreamSynchronize(stream));
-        return value;
+        return *value;
       };
       double middle = usual = median();
       run(bright, [=] __device__(size_t i) { shares[i] = fabs(shares[i] - middle); });
@@ -684,29 +1049,64 @@ struct SfftGpu {
       changed[i] = by * by > a * science[i] + b * reference[i] + share * of * of;
     });
     // How far each pixel is from a change along its row, up to one more than
-    // the reach.
-    int* across = holes.of(n);
+    // the reach (stored as uint8_t when reach < 254 for 4x lower bandwidth).
     int reach = c.reach;
-    run(n, [=] __device__(size_t i) {
-      int x = i % s.nx, distance = 0;
-      auto at = [&](int x) { return x >= 0 && x < s.nx && changed[i / s.nx * s.nx + x]; };
-      while (distance <= reach && !at(x - distance) && !at(x + distance)) distance++;
-      across[i] = distance;
-    });
     uint8_t* fitted = fit.data();
     uint8_t* kept = given_sources.of(n);
-    run(n, [=] __device__(size_t i) {
-      int y = i / s.nx, x = i % s.nx;
-      bool keep = usable[i];
-      for (int row = max(y - reach, 0); keep && row <= min(y + reach, s.ny - 1); row++) {
-        int distance = across[size_t(row) * s.nx + x];
-        keep = distance * distance + (row - y) * (row - y) > reach * reach;
-      }
-      kept[i] = keep;
-    });
-    size_t differ = thrust::inner_product(policy, kept, kept + n, fitted, size_t(0),
-                                          thrust::plus<size_t>(), thrust::not_equal_to<uint8_t>());
-    size_t left = thrust::reduce(policy, kept, kept + n, size_t(0));
+    if (reach < 254) {
+      uint8_t* across = delta_mask.of(n);
+      run(n, [=] __device__(size_t i) {
+        int x = i % s.nx, distance = 0;
+        size_t row_off = i / s.nx * s.nx;
+        auto at = [&](int cx) { return cx >= 0 && cx < s.nx && changed[row_off + cx]; };
+        while (distance <= reach && !at(x - distance) && !at(x + distance)) distance++;
+        across[i] = uint8_t(distance);
+      });
+      run(n, [=] __device__(size_t i) {
+        int y = i / s.nx, x = i % s.nx;
+        bool keep = usable[i];
+        for (int row = max(y - reach, 0); keep && row <= min(y + reach, s.ny - 1); row++) {
+          int distance = across[size_t(row) * s.nx + x];
+          keep = distance * distance + (row - y) * (row - y) > reach * reach;
+        }
+        kept[i] = keep;
+      });
+    } else {
+      int* across = holes.of(n);
+      run(n, [=] __device__(size_t i) {
+        int x = i % s.nx, distance = 0;
+        size_t row_off = i / s.nx * s.nx;
+        auto at = [&](int cx) { return cx >= 0 && cx < s.nx && changed[row_off + cx]; };
+        while (distance <= reach && !at(x - distance) && !at(x + distance)) distance++;
+        across[i] = distance;
+      });
+      run(n, [=] __device__(size_t i) {
+        int y = i / s.nx, x = i % s.nx;
+        bool keep = usable[i];
+        for (int row = max(y - reach, 0); keep && row <= min(y + reach, s.ny - 1); row++) {
+          int distance = across[size_t(row) * s.nx + x];
+          keep = distance * distance + (row - y) * (row - y) > reach * reach;
+        }
+        kept[i] = keep;
+      });
+    }
+
+    unsigned long long* d_counts = refit_counts.of(4);
+    check(cudaMemsetAsync(d_counts, 0, 4 * sizeof(unsigned long long), stream));
+    constexpr int threads = 256;
+    if (n > 0) {
+      count_mask_changes<<<unsigned((n + threads - 1) / threads), threads, 0, stream>>>(
+          n, kept, fitted, d_counts);
+      check(cudaGetLastError());
+    }
+    unsigned long long* h_counts = scalar_pin.data();
+    check(cudaMemcpyAsync(h_counts, d_counts, 4 * sizeof(unsigned long long),
+                          cudaMemcpyDeviceToHost, stream));
+    check(cudaStreamSynchronize(stream));
+    size_t differ = size_t(h_counts[0]);
+    size_t left = size_t(h_counts[1]);
+    size_t n_removed = size_t(h_counts[2]);
+    size_t n_added = size_t(h_counts[3]);
     if (differ <= size_t(c.settled) || 2 * left < size_t(c.usable)) {
       *n_fitted = -1;
       return;
@@ -716,10 +1116,14 @@ struct SfftGpu {
     bool downdated = false;
     if (!init_diag.empty() && differ * 4 < left) {
       uint8_t* delta = delta_mask.of(n);
-      run(n, [=] __device__(size_t i) { delta[i] = fitted[i] && !kept[i]; });
-      accumulate_mask(m, delta, -1.0);
-      run(n, [=] __device__(size_t i) { delta[i] = !fitted[i] && kept[i]; });
-      accumulate_mask(m, delta, 1.0);
+      if (n_removed > 0) {
+        run(n, [=] __device__(size_t i) { delta[i] = fitted[i] && !kept[i]; });
+        accumulate_mask(m, delta, -1.0);
+      }
+      if (n_added > 0) {
+        run(n, [=] __device__(size_t i) { delta[i] = !fitted[i] && kept[i]; });
+        accumulate_mask(m, delta, 1.0);
+      }
       int side = 2 * half_width + 1;
       int n_unknowns = int(m.n_kernel) * (side * side - 1) + int(m.n_scaling) + backgrounds;
       int columns = n_unknowns + 1;
@@ -776,10 +1180,19 @@ struct SfftGpu {
     const int* scale_plane = scaling.data();
 
     int* at = pixels.of(s.size());
-    thrust::counting_iterator<int> all(0);
-    auto end = thrust::copy_if(thrust::cuda::par.on(stream), all, all + s.size(), mask, at,
-                               thrust::identity<uint8_t>());
-    size_t n_pixels = end - at;
+    unsigned int* d_count = count_buf.of(1);
+    check(cudaMemsetAsync(d_count, 0, sizeof(unsigned int), stream));
+    constexpr int threads = 256;
+    if (s.size() > 0) {
+      collect_mask_indices<<<unsigned((s.size() + threads - 1) / threads), threads, 0, stream>>>(
+          mask, s.size(), at, d_count);
+      check(cudaGetLastError());
+    }
+    unsigned int* host_count = reinterpret_cast<unsigned int*>(scalar_pin.data());
+    check(cudaMemcpyAsync(host_count, d_count, sizeof(unsigned int), cudaMemcpyDeviceToHost,
+                          stream));
+    check(cudaStreamSynchronize(stream));
+    size_t n_pixels = *host_count;
     if (n_pixels == 0) return 0;
 
     const double* science = matched_science.data();
@@ -798,13 +1211,19 @@ struct SfftGpu {
         };
         for (int k = 0; k < n_kernel; k++) {
           const double *ty = plane_y + size_t(k) * s.ny, *tx = plane_x + size_t(k) * s.nx;
-          for (int a = 0; a < side * side; a++) {
-            if (a == side * side / 2) continue;
-            int from_y = y + hw - a / side, from_x = x + hw - a % side;
-            bool inside = from_y >= 0 && from_x >= 0 && from_y < s.ny && from_x < s.nx;
-            double there =
-                inside ? reference[size_t(from_y) * s.nx + from_x] * ty[from_y] * tx[from_x] : 0.0;
-            put(there - here * ty[y] * tx[x]);
+          double center = here * ty[y] * tx[x];
+          for (int ay = 0; ay < side; ay++) {
+            int from_y = y + hw - ay;
+            bool y_ok = from_y >= 0 && from_y < s.ny;
+            double ty_v = y_ok ? ty[from_y] : 0.0;
+            size_t row_off = y_ok ? size_t(from_y) * s.nx : 0;
+            for (int ax = 0; ax < side; ax++) {
+              if (ay == hw && ax == hw) continue;
+              int from_x = x + hw - ax;
+              bool inside = y_ok && from_x >= 0 && from_x < s.nx;
+              double there = inside ? reference[row_off + from_x] * ty_v * tx[from_x] : 0.0;
+              put(there - center);
+            }
           }
         }
         for (int k = 0; k < n_scaling; k++)
@@ -814,9 +1233,19 @@ struct SfftGpu {
           put(background_y[size_t(k) * s.ny + y] * background_x[size_t(k) * s.nx + x]);
         put(science[p]);
       });
-      int tiles = (columns + TILE - 1) / TILE;
-      dim3 blocks(tiles * (tiles + 1) / 2, (n + SLICE - 1) / SLICE);
-      add_products<<<blocks, TILE * TILE, 0, stream>>>(row, n, columns, sign, sum);
+      if (columns > 128) {
+        constexpr int BTILE = 64;
+        int tiles = (columns + BTILE - 1) / BTILE;
+        int slice = columns <= 256 ? SLICE_SMALL : SLICE_LARGE;
+        dim3 blocks(tiles * (tiles + 1) / 2, (n + slice - 1) / slice);
+        add_products_tiled<64, 4, 16><<<blocks, 256, 0, stream>>>(row, n, columns, sign, slice, sum);
+      } else {
+        constexpr int BTILE = 32;
+        int tiles = (columns + BTILE - 1) / BTILE;
+        dim3 blocks(tiles * (tiles + 1) / 2, (n + SLICE_SMALL - 1) / SLICE_SMALL);
+        add_products_tiled<32, 2, 32>
+            <<<blocks, 256, 0, stream>>>(row, n, columns, sign, SLICE_SMALL, sum);
+      }
       check(cudaGetLastError());
     }
     return n_pixels;
@@ -858,11 +1287,11 @@ struct SfftGpu {
     float* dev_science = out_science.of(n);
     float* dev_variance = out_variance.of(n);
 
-    // Queue all three output kernels on `stream` first, recording an event after
-    // each so `copy_stream` + CPU chunked D2H overlap GPU compute.
-    // `fill` mutates `difference` in place, so clear `difference_ready`.
+    // Queue all three output kernels asynchronously on `stream` first, recording
+    // an event after each so `copy_stream` + CPU chunked D2H overlap GPU compute.
+    // `fill_async` mutates `difference` in place, so clear `difference_ready`.
     difference_ready = false;
-    fill(difference, s, FILL_DEPTH, given_missing.of(n));
+    fill_async(difference, s, FILL_DEPTH, given_missing.of(n));
     decorrelate(g, difference, filter, [=] __device__(size_t i, double v) {
       int y = i / s.nx, x = i % s.nx;
       bool outside = min(y, x) < edge || y + edge >= s.ny || x + edge >= s.nx;
@@ -894,25 +1323,33 @@ struct SfftGpu {
     const double *background_y = this->background_y.data(), *background_x = this->background_x.data();
     const double *science = matched_science.data(), *reference = matched_reference.data();
     double* to = difference.of(s.size());
-    run(s.size(), [=] __device__(size_t i) {
-      int y = i / s.nx, x = i % s.nx;
-      if (min(y, x) < hw || y + hw >= s.ny || x + hw >= s.nx) {
-        to[i] = NAN;
-        return;
-      }
-      double sum = 0;
-      for (int a = 0; a < side * side; a++) {
-        size_t from_y = y + hw - a / side, from_x = x + hw - a % side;
-        double value = 0;
-        for (int p = 0; p < n_planes; p++)
-          value += kernel[p * side * side + a] * plane_y[size_t(p) * s.ny + from_y] *
-                   plane_x[size_t(p) * s.nx + from_x];
-        sum += value * reference[from_y * s.nx + from_x];
-      }
-      for (int k = 0; k < n_background; k++)
-        sum += factor[k] * background_y[size_t(k) * s.ny + y] * background_x[size_t(k) * s.nx + x];
-      to[i] = science[i] - sum;
-    });
+    if (hw <= 10 && s.ny > 0 && s.nx > 0) {
+      dim3 grid_dim(unsigned((s.nx + 15) / 16), unsigned((s.ny + 15) / 16));
+      subtract_reference_tiled<<<grid_dim, dim3(16, 16), 0, stream>>>(
+          s, hw, n_planes, n_background, kernel, factor, plane_y, plane_x, background_y,
+          background_x, science, reference, to);
+      check(cudaGetLastError());
+    } else {
+      run(s.size(), [=] __device__(size_t i) {
+        int y = i / s.nx, x = i % s.nx;
+        if (min(y, x) < hw || y + hw >= s.ny || x + hw >= s.nx) {
+          to[i] = NAN;
+          return;
+        }
+        double sum = 0;
+        for (int a = 0; a < side * side; a++) {
+          size_t from_y = y + hw - a / side, from_x = x + hw - a % side;
+          double value = 0;
+          for (int p = 0; p < n_planes; p++)
+            value += kernel[p * side * side + a] * plane_y[size_t(p) * s.ny + from_y] *
+                     plane_x[size_t(p) * s.nx + from_x];
+          sum += value * reference[from_y * s.nx + from_x];
+        }
+        for (int k = 0; k < n_background; k++)
+          sum += factor[k] * background_y[size_t(k) * s.ny + y] * background_x[size_t(k) * s.nx + x];
+        to[i] = science[i] - sum;
+      });
+    }
     if (n_k > 0) {
       last_kernels.assign(to_kernels, to_kernels + n_k);
     } else {
@@ -971,7 +1408,7 @@ struct SfftGpu {
     float* variances[2] = {science_variance.data(), reference_variance.data()};
     for (int part = 0; part < 2; part++) {
       float* variance = variances[part];
-      fill(variance, shape, FILL_DEPTH, missing);
+      fill_async(variance, shape, FILL_DEPTH, missing);
       run(n, [=] __device__(size_t i) { any[i] |= missing[i]; });
       Complex* k = kernel_spectra[part].data();
       run(g.frequencies(), [=] __device__(size_t i) {
