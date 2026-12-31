@@ -90,12 +90,15 @@ impl Sky {
 
     /// Limits the noise to what the electrons of the sky explain, at `gain` of them per
     /// unit and with `read` more from reading a pixel. Faint stars that nobody sees
-    /// scatter a crowded sky more, but a subtraction takes them away.
+    /// scatter a crowded sky more, but a subtraction takes them away. A sky below its
+    /// scatter was subtracted before, and its electrons are not known.
     pub fn limit_noise(&mut self, gain: f64, read: f64) {
         for ((y, x), noise) in self.noise.indexed_iter_mut() {
             // The level has two more cells on every side.
-            let electrons = (gain * self.level[[y + 2, x + 2]]).max(0.0) + read * read;
-            *noise = noise.min(ABOVE * electrons.sqrt() / gain);
+            let level = self.level[[y + 2, x + 2]];
+            if level > *noise {
+                *noise = noise.min(ABOVE * (gain * level + read * read).sqrt() / gain);
+            }
         }
     }
 
@@ -273,6 +276,10 @@ mod tests {
         let before = quiet.noise([0, 0], (256, 256));
         quiet.limit_noise(gain, 0.0);
         assert_eq!(quiet.noise([0, 0], (256, 256)), before);
+        let mut without_sky = Sky::measure(image.mapv(|v| v - sky).view(), 128);
+        without_sky.limit_noise(gain, 0.0);
+        let after = without_sky.noise([0, 0], (256, 256));
+        assert!((after / before - 1.0).abs() < 1e-3, "{after}, {before}");
         for i in 0..6000 {
             let (y, x) = (i * 7919 % 255, i * 104_729 % 253);
             let mut star = image.slice_mut(ndarray::s![y..y + 2, x..x + 2]);

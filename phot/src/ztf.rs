@@ -48,6 +48,11 @@ pub fn open(path: &Path, mut fits: Fits) -> Result<Image, Error> {
     let (mjd, gain, read, light) = if is_stack {
         let frames = header.number("NFRAMES")?;
         let gain = GAIN * frames / header.number_or("MEDSCL", 1.0)?;
+        if !(frames > 0.0 && gain > 0.0 && gain.is_finite()) {
+            return Err(Error::Input(
+                "its header does not tell its electrons".into(),
+            ));
+        }
         (f64::NAN, gain, READ * frames.sqrt(), Light::All)
     } else {
         let middle = header.number("OBSMJD")? + header.number("EXPTIME")? / 86_400.0 / 2.0;
