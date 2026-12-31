@@ -309,17 +309,15 @@ impl<'a> Placed<'a> {
         if fluxes.is_empty() {
             return Err(LeftOut::BadPixels);
         }
-        let steady: Vec<(f64, f64)> = used
-            .iter()
-            .filter_map(|pair| pair.reference(self.exposure, at))
-            .collect();
-        let reference = (!steady.is_empty()).then(|| {
-            let n = steady.len() as f64;
-            let error = steady.iter().map(|f| f.1 * f.1).sum::<f64>().sqrt();
-            (steady.iter().map(|f| f.0).sum::<f64>() / n, error / n)
-        });
         // The pairs share the noise of the exposure, so averaging does not reduce it.
         let n = fluxes.len() as f64;
+        let before = used.iter().map(|pair| pair.reference(self.exposure, at));
+        // Without one of them, the sum with the difference would be off.
+        let before: Option<Vec<(f64, f64)>> = before.collect();
+        let reference = before.map(|before| {
+            let error = before.iter().map(|f| f.1 * f.1).sum::<f64>().sqrt();
+            (before.iter().map(|f| f.0).sum::<f64>() / n, error / n)
+        });
         Ok(Point {
             mjd: self.exposure.mjd,
             flux: fluxes.iter().map(|f| f.0).sum::<f64>() / n,
@@ -339,6 +337,8 @@ struct Pair<'a> {
     around: Around,
     /// The light of the template's stars, which was taken out, and where they are.
     steady: Around,
+    /// The template with its bad pixels filled, if it shows the source's place.
+    whole: Option<Around>,
     stars: Vec<[f64; 2]>,
     /// The flux scale of the exposure over that of the template.
     scale: f64,
@@ -381,8 +381,9 @@ impl<'a> Pair<'a> {
         let mut stars = Vec::new();
         let there = template.wcs.locate(exposure.wcs.direction(at));
         let there = there.map(|q| [q[0] + shift[0], q[1] + shift[1]]);
-        let there = there.filter(|_| template.camera.sharp);
-        for (star, flux) in there.map_or(Vec::new(), |at| take_stars(&mut rest, template, at)) {
+        let sharp = there.filter(|_| template.camera.sharp);
+        let taken = sharp.map_or(Vec::new(), |at| take_stars(&mut rest, template, at));
+        for &(star, flux) in &taken {
             let direction = [star[0] - shift[0], star[1] - shift[1]];
             let here = exposure.wcs.locate(template.wcs.direction(direction));
             let here = here.ok_or_else(|| Error::Input("a star is not on the image".into()))?;
@@ -411,6 +412,17 @@ impl<'a> Pair<'a> {
                 *variance = (template.noise * template.noise) as f32;
             }
         }
+        let whole = there.map(|there| {
+            let mut whole = rest.clone();
+            for (star, flux) in taken {
+                add_star(&mut whole, template, star, flux);
+            }
+            let place = Place::new(template, there, template.psf.scale());
+            Around {
+                variance: place.cut(&reference.variance, [0; 2]),
+                ..Around::of(template, &whole, there)
+            }
+        });
         let model = Model {
             half_width: exposure.camera.half_width,
             kernel: Basis::Polynomial {
@@ -450,7 +462,11 @@ impl<'a> Pair<'a> {
                 wide,
                 spread: difference.psf(point.view())?,
             },
-            steady: Around::of(exposure, &steady, at),
+            steady: Around {
+                variance: Array2::ones((place.side, place.side)),
+                ..Around::of(exposure, &steady, at)
+            },
+            whole,
             stars,
             scale: difference.solution.scale_at(middle),
             shift,
@@ -475,12 +491,13 @@ impl<'a> Pair<'a> {
         Some((flux, error.hypot(INEXACT * steady.fold(0.0, f64::max))))
     }
 
-    /// The flux in the template at a position on the exposure, and its error.
+    /// The flux in the template at a position on the exposure, and its error. It has the
+    /// template's own scale, so that the errors of the exposures' zero points stay out of it.
     fn reference(&self, exposure: &Exposure, at: [f64; 2]) -> Option<(f64, f64)> {
         let template = self.reference;
         let there = template.wcs.locate(exposure.wcs.direction(at))?;
         let there = [there[0] + self.shift[0], there[1] + self.shift[1]];
-        Around::of(template, &template.image, there).flux(&template.psf, there)
+        self.whole.as_ref()?.flux(&template.psf, there)
     }
 }
 
