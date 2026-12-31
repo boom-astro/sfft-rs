@@ -94,7 +94,7 @@ impl Packets {
             .iter()
             .filter(|s| s.id != source.id && past(s.image.mjd))
             .collect();
-        let last = before.iter().rposition(|s| s.total >= self.threshold);
+        let last = before.iter().rposition(|s| s.sent);
         let told = last.map(|k| before[k].image.mjd);
         before.drain(..known(before.len(), last.map_or(0, |k| k + 1)));
         let dates = detections.iter().map(|s| s.image.mjd);

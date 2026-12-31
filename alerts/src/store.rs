@@ -154,6 +154,8 @@ pub struct Source {
     pub trust: f64,
     /// Degrees per day north and east, if others of the same time show that it moves.
     pub motion: Option<[f64; 2]>,
+    /// Whether an alert was sent for it.
+    pub sent: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -561,7 +563,7 @@ impl Store {
 const IMAGE: &str =
     "i.id, i.name, i.band, i.detector, i.mjd, i.ra, i.dec, i.north, i.east, i.depth, i.pack";
 const FLUX: &str = "INSERT OR REPLACE INTO forced VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
-const SOURCE: &str = "s.id, s.object, s.candidate, s.ra, s.dec, s.flux, s.error, s.score, coalesce(s.total, s.score), s.trust, s.north, s.east, f.held, f.whole";
+const SOURCE: &str = "s.id, s.object, s.candidate, s.ra, s.dec, s.flux, s.error, s.score, coalesce(s.total, s.score), s.trust, s.north, s.east, f.held, f.whole, coalesce(s.sent, 0) > 0";
 const SOURCES: &str = "sources s JOIN images i ON i.id = s.image
     LEFT JOIN forced f ON f.object = s.object AND f.image = s.image";
 
@@ -607,7 +609,8 @@ fn as_source(row: &Row) -> rusqlite::Result<Source> {
             .get::<_, Option<f64>>(10)?
             .zip(row.get::<_, Option<f64>>(11)?)
             .map(<[f64; 2]>::from),
-        image: stored(row, 14)?,
+        sent: row.get(14)?,
+        image: stored(row, 15)?,
     })
 }
 
@@ -1292,6 +1295,7 @@ mod tests {
             total: score,
             trust,
             motion: None,
+            sent: false,
         }
     }
 
