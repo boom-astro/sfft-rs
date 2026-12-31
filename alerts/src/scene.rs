@@ -70,7 +70,7 @@ impl Scene {
             holes: Array2::zeros(shape),
         };
         let mut tiles = Vec::new();
-        for (by, (mut l_band, mut w_band, mut d_band, mut m_band, mut h_band)) in itertools_zip5(
+        for (by, (mut l_band, mut w_band, mut d_band, mut m_band, mut h_band)) in zip_tile_bands(
             scene.light.axis_chunks_iter_mut(Axis(0), FINE * TILE),
             scene.weight.axis_chunks_iter_mut(Axis(0), TILE),
             scene.depth.axis_chunks_iter_mut(Axis(0), TILE),
@@ -115,7 +115,7 @@ impl Scene {
     }
 }
 
-fn itertools_zip5<A, B, C, D, E>(
+fn zip_tile_bands<A, B, C, D, E>(
     a: impl Iterator<Item = A>,
     b: impl Iterator<Item = B>,
     c: impl Iterator<Item = C>,
@@ -611,8 +611,7 @@ impl Squares {
         self.count.fill(0.0);
     }
 
-    /// Adds a sample this many times.
-    /// Reordered by `(dy, dx)` offset so writes to `self.pairs` are contiguous along `x`.
+    /// Adds a sample this many times, writing contiguous `(dy, dx)` offset slices.
     fn add(&mut self, s: &Sample, times: f32) {
         let (wy, wx) = (spline(s.part[0]), spline(s.part[1]));
         let (row0, col0) = (s.node / STRIDE, s.node % STRIDE);
@@ -631,7 +630,7 @@ impl Squares {
             }
         }
 
-        // Precompute x-products grouped by dx = l - k (contiguous along k!).
+        // Group horizontal products by dx = l - k so pair updates are contiguous along x.
         let wx_d0 = [wx[0] * wx[0], wx[1] * wx[1], wx[2] * wx[2], wx[3] * wx[3]];
         let wx_d1 = [wx[0] * wx[1], wx[1] * wx[2], wx[2] * wx[3]];
         let wx_d2 = [wx[0] * wx[2], wx[1] * wx[3]];
@@ -697,14 +696,14 @@ impl Squares {
             let here_base = y * STRIDE + PAD;
             let here: [f32; SIDE] = *x[here_base..].first_chunk::<SIDE>().expect("a row");
             let mut sum = [0.0f32; SIDE];
-            // k = 0 (diagonal): only updates sum.
+            // Diagonal (k = 0) updates only this row.
             {
                 let pairs = &self.pairs[(y * NEAR.len()) * STRIDE + PAD..][..SIDE];
                 for i in 0..SIDE {
                     sum[i] = pairs[i] * here[i];
                 }
             }
-            // k = 1..25: fuse both directions so `pairs[i]` is loaded once!
+            // Off-diagonals accumulate both symmetric directions from a single load of `pairs`.
             for (k, (rows, columns)) in NEAR.into_iter().enumerate().skip(1) {
                 let pairs = &self.pairs[(y * NEAR.len() + k) * STRIDE + PAD..][..SIDE];
                 let there = ((y + rows) * STRIDE + PAD).wrapping_add_signed(columns);
@@ -855,7 +854,7 @@ impl Likeness {
 
     #[inline(always)]
     fn times(&self, x: &[f32], out: &mut [f32]) {
-        // Symmetric 15-tap separable convolution fused row-by-row in a 676-byte L1 stack buffer.
+        // Symmetric 15-tap separable convolution applied row by row.
         let t0 = self.0[REACH];
         let t1 = self.0[REACH + 1];
         let t2 = self.0[REACH + 2];
@@ -912,6 +911,78 @@ impl Likeness {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn squares_times_and_likeness_match_direct_sums() {
+        let mut sq = Squares::new();
+        let samples = [
+            Sample {
+                node: node(10, 12),
+                part: [0.3, 0.7],
+                value: 12.5,
+                variance: 4.0,
+                weight: 0.25,
+            },
+            Sample {
+                node: node(11, 13),
+                part: [0.8, 0.2],
+                value: -3.0,
+                variance: 2.0,
+                weight: 0.5,
+            },
+        ];
+        for s in &samples {
+            sq.add(s, 1.0);
+        }
+        let mut x = vec![0.0f32; NODES];
+        for y in 0..SIDE {
+            for col in 0..SIDE {
+                x[node(y, col)] = ((y * 13 + col * 7) % 29) as f32 * 0.1 - 1.0;
+            }
+        }
+        let mut got = vec![0.0f32; NODES];
+        sq.times(&x, &mut got);
+        // Check `x^T A x == sum_s w_s * (s.light(x))^2`.
+        let quad: f64 = x
+            .iter()
+            .zip(&got)
+            .map(|(a, b)| f64::from(*a) * f64::from(*b))
+            .sum();
+        let expected: f64 = samples
+            .iter()
+            .map(|s| f64::from(s.weight) * f64::from(s.light(&x)).powi(2))
+            .sum();
+        assert!((quad - expected).abs() < 1e-5 * expected.abs().max(1.0));
+
+        // Check `Likeness::times` is symmetric: `x^T L y == y^T L x`.
+        let mut taps = [0.0f32; 2 * REACH + 1];
+        for d in 0..=REACH {
+            let v = (-(d as f32 * 0.4).powi(2)).exp();
+            taps[REACH + d] = v;
+            taps[REACH - d] = v;
+        }
+        let likeness = Likeness(taps);
+        let mut y_vec = vec![0.0f32; NODES];
+        for r in 0..SIDE {
+            for col in 0..SIDE {
+                y_vec[node(r, col)] = ((r * 5 + col * 11) % 23) as f32 * 0.1 - 0.8;
+            }
+        }
+        let (mut lx, mut ly) = (vec![0.0f32; NODES], vec![0.0f32; NODES]);
+        likeness.times(&x, &mut lx);
+        likeness.times(&y_vec, &mut ly);
+        let a: f64 = y_vec
+            .iter()
+            .zip(&lx)
+            .map(|(u, v)| f64::from(*u) * f64::from(*v))
+            .sum();
+        let b: f64 = x
+            .iter()
+            .zip(&ly)
+            .map(|(u, v)| f64::from(*u) * f64::from(*v))
+            .sum();
+        assert!((a - b).abs() < 1e-4 * a.abs().max(1.0));
+    }
 
     const WIDTH: f64 = 0.45;
 

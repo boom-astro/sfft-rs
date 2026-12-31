@@ -105,12 +105,6 @@ pub fn fit_and_render(places: &[[f64; 2]], frames: &[Frame]) -> (Vec<Point>, Vec
     (points, models)
 }
 
-/// The points at these places that together look most like the images.
-#[allow(dead_code)]
-pub fn fit(places: &[[f64; 2]], frames: &[Frame]) -> Vec<Point> {
-    fit_and_render(places, frames).0
-}
-
 /// The points in the images.
 pub fn render(points: &[Point], frames: &[Frame]) -> Vec<Array2<f32>> {
     let empty = |frame: &Frame| Array2::zeros(frame.image.dim());
