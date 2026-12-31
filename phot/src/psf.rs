@@ -24,6 +24,10 @@ const ROUNDS: usize = 8;
 const VARIATION: f64 = 0.02;
 /// How sharply the PSF may bend between nodes, as a share of its brightness there.
 const BEND: f64 = 1.0;
+/// How far the equations for the nodes are solved, and in how many steps at most. The nodes
+/// that few stars hold are the last to settle, and would stay where rounding leaves them.
+const SOLVED: f64 = 1e-20;
+const MOST_STEPS: usize = 5000;
 /// Pixels this many errors from the PSF belong to another source.
 const OUTLIER: f64 = 5.0;
 /// How often the light of stars' neighbours is taken out with a better PSF.
@@ -852,14 +856,14 @@ impl System {
         let mut z: Vec<f64> = rest.iter().zip(&inv_diag).map(|(r, d)| r * d).collect();
         let mut direction = z.clone();
         let mut size = dot(&rest, &z);
-        let goal = 1e-10
+        let goal = SOLVED
             * self
                 .right
                 .iter()
                 .zip(&inv_diag)
                 .map(|(r, d)| r * r * d)
                 .sum::<f64>();
-        for _ in 0..1000 {
+        for _ in 0..MOST_STEPS {
             if size <= goal {
                 break;
             }
@@ -1050,6 +1054,37 @@ mod tests {
             let flux = top / bottom;
             assert!((flux - 1.0).abs() < 0.01, "flux {flux} at {y}, {x}");
         }
+    }
+
+    #[test]
+    fn the_nodes_do_not_depend_on_the_first_guess() {
+        // Two stars hold few of the nodes, and the smoothness the others.
+        let grid = Grid::new(1.0);
+        let psf = Psf {
+            grid,
+            nodes: Array2::from_shape_fn((grid.side(), grid.side()), |node| {
+                0.1 / (1.0 + grid.distance(node).powi(2)).powf(2.2) + 1e-4
+            }),
+            middle: [0.0; 2],
+        };
+        let mut noise = Noise(88_172_645_463_325_252);
+        let mut system = System::new(grid);
+        let reach = REACH as i32;
+        for (star, y, x) in (0..2)
+            .flat_map(|s| (-reach..=reach).map(move |y| (s, y)))
+            .flat_map(|(s, y)| (-reach..=reach).map(move |x| (s, y, x)))
+        {
+            let offset = [y, x].map(|v| f64::from(v) + 0.4 * f64::from(star));
+            system.add_pixel(offset, truth(offset) + 0.01 * noise.normal(), 1e4);
+        }
+        system.add_smoothness(&psf.brightness());
+        let from_psf = system.solve(&psf.nodes);
+        let from_zero = system.solve(&Array2::zeros(psf.nodes.dim()));
+        let peak = from_psf.iter().copied().fold(0.0, f64::max);
+        let apart = (&from_psf - &from_zero)
+            .iter()
+            .fold(0.0_f64, |most, d| most.max(d.abs()));
+        assert!(apart < 2e-6 * peak, "{apart} of {peak}");
     }
 
     #[test]
