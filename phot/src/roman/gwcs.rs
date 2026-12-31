@@ -8,6 +8,8 @@ use crate::coordinates::{dot, minus, unit_vector};
 const MAX_STEPS: usize = 20;
 /// Change of position, in pixels, at which the inverse has converged.
 const CONVERGED: f64 = 1e-7;
+/// Maximum number of coordinates carried between gWCS transform steps.
+const MAX_COORDS: usize = 8;
 
 /// The sky coordinates of an image or of a part of it.
 #[derive(Debug, Clone)]
@@ -42,6 +44,11 @@ impl Gwcs {
         for step in &wcs.steps {
             if step.inputs() != width {
                 return Err(Error::Wcs("two of its steps do not fit together".into()));
+            }
+            if step.max_width() > MAX_COORDS {
+                return Err(Error::Wcs(format!(
+                    "a step uses more than {MAX_COORDS} coordinates"
+                )));
             }
             width = step.outputs();
         }
@@ -231,6 +238,16 @@ impl Transform {
         }
     }
 
+    fn max_width(&self) -> usize {
+        let own = self.inputs().max(self.outputs());
+        match self {
+            Transform::Compose(a, b) | Transform::Concatenate(a, b) | Transform::Divide(a, b) => {
+                own.max(a.max_width()).max(b.max_width())
+            }
+            _ => own,
+        }
+    }
+
     #[inline]
     fn apply(&self, v: &[f64]) -> Small {
         match self {
@@ -297,11 +314,10 @@ impl Transform {
     }
 }
 
-/// Stack-allocated small coordinate vector (up to 8 channels) to eliminate
-/// per-node heap allocations inside `Gwcs::sky` and `Gwcs::locate`.
+/// Stack-allocated coordinate buffer for transform steps (checked against `MAX_COORDS`).
 #[derive(Clone, Copy)]
 struct Small {
-    data: [f64; 8],
+    data: [f64; MAX_COORDS],
     len: usize,
 }
 
@@ -309,21 +325,21 @@ impl Small {
     #[inline(always)]
     fn new() -> Self {
         Small {
-            data: [0.0; 8],
+            data: [0.0; MAX_COORDS],
             len: 0,
         }
     }
 
     #[inline(always)]
     fn from_1(a: f64) -> Self {
-        let mut data = [0.0; 8];
+        let mut data = [0.0; MAX_COORDS];
         data[0] = a;
         Small { data, len: 1 }
     }
 
     #[inline(always)]
     fn from_2(a: f64, b: f64) -> Self {
-        let mut data = [0.0; 8];
+        let mut data = [0.0; MAX_COORDS];
         data[0] = a;
         data[1] = b;
         Small { data, len: 2 }
@@ -331,7 +347,7 @@ impl Small {
 
     #[inline(always)]
     fn from_3(a: f64, b: f64, c: f64) -> Self {
-        let mut data = [0.0; 8];
+        let mut data = [0.0; MAX_COORDS];
         data[0] = a;
         data[1] = b;
         data[2] = c;
@@ -402,4 +418,20 @@ fn same_domain(node: &Node) -> Result<bool, Error> {
         (Some(a), Some(b)) => matrix(a)? == matrix(b)?,
         _ => true,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_step_exceeds_max_coords() {
+        let wide = Transform::Compose(
+            Box::new(Transform::Remap(vec![0; MAX_COORDS + 1])),
+            Box::new(Transform::Remap(vec![0, 1])),
+        );
+        assert_eq!(wide.inputs(), 1);
+        assert_eq!(wide.outputs(), 2);
+        assert_eq!(wide.max_width(), MAX_COORDS + 1);
+    }
 }

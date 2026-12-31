@@ -431,7 +431,7 @@ impl Psf {
     /// fluxes.
     fn refined(&self, stamps: &[Stamp], clip: bool) -> Psf {
         let reach_lim = self.reach() as f64 + 0.5;
-        let mut system = stamps
+        let parts: Vec<System> = stamps
             .par_chunks(16)
             .map(|chunk| {
                 let mut local = System::new(self.grid);
@@ -459,20 +459,18 @@ impl Psf {
                 }
                 local
             })
-            .reduce(
-                || System::new(self.grid),
-                |mut a, b| {
-                    for (ar, br) in a.matrix.iter_mut().zip(&b.matrix) {
-                        for k in 0..49 {
-                            ar[k] += br[k];
-                        }
-                    }
-                    for (ar, br) in a.right.iter_mut().zip(&b.right) {
-                        *ar += *br;
-                    }
-                    a
-                },
-            );
+            .collect();
+        let mut system = System::new(self.grid);
+        for part in parts {
+            for (ar, br) in system.matrix.iter_mut().zip(&part.matrix) {
+                for k in 0..49 {
+                    ar[k] += br[k];
+                }
+            }
+            for (ar, br) in system.right.iter_mut().zip(&part.right) {
+                *ar += *br;
+            }
+        }
         system.add_smoothness(&self.brightness());
         let mut psf = Psf {
             grid: self.grid,
@@ -621,8 +619,7 @@ impl Stamp {
                     }
                 }
                 let weight = 1.0 / (self.variance[p] + (VARIATION * v).powi(2));
-                // Fill lower triangle (j <= i) only; terms are pushed in strictly increasing index order?
-                // Actually 1+i and 1+at.len()+2*i are interleaved across i, so use max/min to stay in lower triangle.
+                // Accumulate only the lower triangle; star flux and shift indices are interleaved.
                 for (idx_a, &(i, s)) in terms.iter().enumerate() {
                     let ws = weight * s;
                     b[i] += ws * v;

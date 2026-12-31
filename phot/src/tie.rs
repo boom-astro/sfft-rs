@@ -64,7 +64,7 @@ impl Tie {
         } else {
             stars.iter().map(|star| star.0).collect()
         };
-        // Sort second.sources by row so each placed star only inspects sources within +-FARTHEST.
+        // Sort second.sources by row so each placed star only checks sources within FARTHEST.
         let mut sorted_sources = second.sources.clone();
         sorted_sources.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]));
         let farthest2 = FARTHEST * FARTHEST;
@@ -83,34 +83,7 @@ impl Tie {
                 }
             }
         }
-        if votes.is_empty() {
-            return None;
-        }
-        votes.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]));
-        let mut best_count = 0usize;
-        let mut shift = votes[0];
-        let mut lo = 0usize;
-        for (i, &v) in votes.iter().enumerate() {
-            while votes[lo][0] <= v[0] - SAME {
-                lo += 1;
-            }
-            let mut count = 0usize;
-            for &u in &votes[lo..] {
-                let dy = u[0] - v[0];
-                if dy >= SAME {
-                    break;
-                }
-                let dx = u[1] - v[1];
-                if dy * dy + dx * dx < same2 {
-                    count += 1;
-                }
-            }
-            if count >= best_count {
-                best_count = count;
-                shift = v;
-            }
-            let _ = i;
-        }
+        let mut shift = best_shift(&mut votes)?;
         let middle = |pts: &[[f64; 2]]| {
             [0, 1].map(|i| median(&mut pts.iter().map(|v| v[i]).collect::<Vec<_>>()))
         };
@@ -167,4 +140,54 @@ fn difference(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
 fn distance(a: [f64; 2], b: [f64; 2]) -> f64 {
     let [y, x] = difference(a, b);
     y.hypot(x)
+}
+
+/// Sorts `votes` by `(dy, dx)` and picks the shift with the most votes within
+/// `SAME`; ties go to the shift closest to zero, then smallest `(dy, dx)`.
+fn best_shift(votes: &mut [[f64; 2]]) -> Option<[f64; 2]> {
+    if votes.is_empty() {
+        return None;
+    }
+    votes.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]).then_with(|| a[1].total_cmp(&b[1])));
+    let same2 = SAME * SAME;
+    let mut best_count = 0usize;
+    let mut best = votes[0];
+    let mut best_norm2 = f64::INFINITY;
+    let mut lo = 0usize;
+    for &v in votes.iter() {
+        while votes[lo][0] <= v[0] - SAME {
+            lo += 1;
+        }
+        let mut count = 0usize;
+        for &u in &votes[lo..] {
+            let dy = u[0] - v[0];
+            if dy >= SAME {
+                break;
+            }
+            let dx = u[1] - v[1];
+            if dy * dy + dx * dx < same2 {
+                count += 1;
+            }
+        }
+        let norm2 = v[0] * v[0] + v[1] * v[1];
+        if count > best_count || (count == best_count && norm2 < best_norm2) {
+            best_count = count;
+            best = v;
+            best_norm2 = norm2;
+        }
+    }
+    Some(best)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn equal_vote_clusters_pick_smallest_shift() {
+        let mut a = vec![[3.0, 0.0], [3.1, 0.0], [0.2, -0.1], [0.3, -0.1]];
+        let mut b = vec![[0.3, -0.1], [3.1, 0.0], [0.2, -0.1], [3.0, 0.0]];
+        assert_eq!(best_shift(&mut a), Some([0.2, -0.1]));
+        assert_eq!(best_shift(&mut b), Some([0.2, -0.1]));
+    }
 }
