@@ -120,15 +120,15 @@ impl<'a> Subtraction<'a> {
         let tie = tie.ok_or(Unused::Elsewhere)?;
         let (expected, found) = (tie.expected, tie.found);
         // Of a few stars, more may be missing by chance.
-        let least = STARS_SHARE * expected as f64;
-        if found < STARS || (found as f64) < least - (least * (1.0 - STARS_SHARE)).sqrt() {
+        let share = STARS_SHARE - (STARS_SHARE * (1.0 - STARS_SHARE) / expected as f64).sqrt();
+        if !tie.is_same_sky(STARS, share) {
             return Err(Unused::Stars { expected, found });
         }
         let shape = Shape::new(&reference.psf);
         // Of crowded stars, two images may choose different ones for their PSFs.
         let ratio = tie.ratio.filter(|(_, stars)| *stars >= SCALE_STARS);
         let ratio = ratio.or_else(|| self.ratio(reference, &shape, tie.shift));
-        if ratio.is_none() && found >= MANY {
+        if ratio.is_none() && found >= MANY && tie.chance.is_none() {
             return Err(Unused::Blurred(found));
         }
         let scale = ratio.map_or(1.0, |(ratio, _)| 1.0 / ratio);
@@ -309,7 +309,9 @@ impl Subtraction<'_> {
             point.at = [point.at[0] + moved[0], point.at[1] + moved[1]];
         }
         let likeness = Likeness::new(|offset| science.psf.stamp(offset));
-        let scene = Scene::new(science.image.dim(), &mut self.references, &likeness);
+        let judge = science.camera.dark_defects.then_some(science.image.view());
+        let size = science.image.dim();
+        let scene = Scene::new(size, &mut self.references, &likeness, judge);
         let old = |at: [f64; 2]| {
             let light = self.shapes.iter().zip(&turns).map(|(shape, turn)| {
                 let along = |i: usize| turn[i][0] * at[0] + turn[i][1] * at[1];

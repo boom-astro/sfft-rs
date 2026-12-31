@@ -8,8 +8,8 @@ use crate::decorrelate::{
     Decorrelation, NoisePart, check_shape, compose, convolve_filled, psf_flux,
 };
 use crate::sources::{grow, psf_radius, smoothed, taper};
-use crate::subtract::{difference_of_filled, fill_in_place, keep_missing};
-use crate::{Error, Model, Pixel, Solution};
+use crate::subtract::{Difference, difference_of_filled, fill_in_place, keep_missing};
+use crate::{Basis, Error, Model, Pixel, Scaling, Solution};
 
 /// The least part of a pixel that a reference source must cover for the fit to
 /// use it.
@@ -241,6 +241,52 @@ pub fn match_pair<'a, P: Pixel>(
     interpolation: Interpolation,
     changes: Option<&Changes>,
 ) -> Result<MatchedPair<'a, P>, Error> {
+    match_by(
+        model,
+        true,
+        science,
+        reference,
+        to_reference,
+        interpolation,
+        changes,
+    )
+}
+
+/// [`match_pair`] without a fit, for images on the same flux scale with too few
+/// sources to fit a kernel: each is convolved with the PSF of the other alone.
+pub fn match_calibrated_pair<'a, P: Pixel>(
+    science: &Exposure<'a, P>,
+    reference: &Exposure<P>,
+    to_reference: Option<&Mapping>,
+    interpolation: Interpolation,
+) -> Result<MatchedPair<'a, P>, Error> {
+    let model = Model {
+        half_width: 1,
+        kernel: Basis::Polynomial { degree: 0 },
+        scaling: Scaling::Constant,
+        background: None,
+        regularization: None,
+    };
+    match_by(
+        &model,
+        false,
+        science,
+        reference,
+        to_reference,
+        interpolation,
+        None,
+    )
+}
+
+fn match_by<'a, P: Pixel>(
+    model: &Model,
+    is_fitted: bool,
+    science: &Exposure<'a, P>,
+    reference: &Exposure<P>,
+    to_reference: Option<&Mapping>,
+    interpolation: Interpolation,
+    changes: Option<&Changes>,
+) -> Result<MatchedPair<'a, P>, Error> {
     check_pair(science, reference, to_reference)?;
     let shape = science.image.dim();
     let center = [shape.0, shape.1].map(|n| (n as f64 - 1.0) / 2.0);
@@ -324,8 +370,17 @@ pub fn match_pair<'a, P: Pixel>(
         );
     drop((assumed, sources));
     let fit = |pixels: &Array2<bool>| {
-        let reference = matched_reference.view().into();
-        difference_of_filled(model, reference, matched_science.view(), pixels.clone())
+        let reference = matched_reference.view();
+        if is_fitted {
+            let science = matched_science.view();
+            return difference_of_filled(model, reference.into(), science, pixels.clone());
+        }
+        let solution = Solution::unchanged(model, shape.into());
+        Ok(Difference {
+            image: solution.subtract(reference, matched_science.view())?,
+            solution,
+            fitted: 0,
+        })
     };
     let kernel =
         |solution: &Solution| compose(science_psf.view(), solution.kernel_at(center).view());

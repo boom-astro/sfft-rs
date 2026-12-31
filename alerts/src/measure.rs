@@ -93,9 +93,9 @@ pub fn measure(
 ) -> Result<Pack, Error> {
     let base = |file: &str| {
         let name = Path::new(file).file_name().unwrap_or_default();
-        name.to_string_lossy()
-            .trim_end_matches("_cal.asdf")
-            .to_string()
+        let name = name.to_string_lossy();
+        let name = name.trim_end_matches(".asdf").trim_end_matches(".fits");
+        name.trim_end_matches("_cal").to_string()
     };
     let name = base(&job.science);
     let with_fakes = |image: Arc<Exposure>, name: &str, new: bool| {

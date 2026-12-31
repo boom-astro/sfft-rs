@@ -72,6 +72,7 @@ fn image(sources: &[([f64; 2], f64)], fwhm: f64, shift: [f64; 2], seed: u64) -> 
             kernel_degree: 2,
             interpolation: Interpolation::Lanczos3,
             sharp: false,
+            dark_defects: false,
             farthest: 3.0,
         },
         band: "r".into(),
@@ -83,6 +84,7 @@ fn image(sources: &[([f64; 2], f64)], fwhm: f64, shift: [f64; 2], seed: u64) -> 
             radius: 12.0,
             share: within(12.0, fwhm),
         },
+        model: None,
     }
 }
 

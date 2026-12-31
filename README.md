@@ -24,9 +24,9 @@ Its main method is the Saccadic Fast Fourier Transform (SFFT) algorithm of [Hu e
 
 SFFT takes the PSFs and the noise to be the same over the whole image; ZOGY can take them as they vary.
 
-## Light curves from Roman, ZTF, DECam and ATLAS images
+## Light curves from Roman, JWST, ZTF, DECam and ATLAS images
 
-[`phot`](phot) holds `forced-phot`, a program that measures light curves of transients in the public images of the Roman Space Telescope, the Zwicky Transient Facility, the Dark Energy Camera and ATLAS. It does everything that takes around the subtraction: reading the files, sky coordinates, PSFs from the stars, and checks of the pointing and the zero points.
+[`phot`](phot) holds `forced-phot`, a program that measures light curves of transients in the public images of the Roman and James Webb Space Telescopes, the Zwicky Transient Facility, the Dark Energy Camera and ATLAS. It does everything that takes around the subtraction: reading the files, sky coordinates, PSFs from the stars, and checks of the pointing and the zero points.
 
 ## Alerts from Roman's images
 

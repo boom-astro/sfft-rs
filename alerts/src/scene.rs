@@ -4,7 +4,7 @@
 //! pixel without errors that look like new sources. Images with different places of the
 //! pixels on the sky together tell what is in between.
 
-use ndarray::{Array2, Zip, s};
+use ndarray::{Array2, ArrayView2, Zip, s};
 use rayon::prelude::*;
 use skydiff::Mapping;
 
@@ -51,10 +51,16 @@ pub struct Scene {
 }
 
 impl Scene {
-    /// Leaves out pixels of the images that disagree with the others.
-    pub fn new(shape: (usize, usize), images: &mut [Earlier], likeness: &Likeness) -> Scene {
+    /// Leaves out pixels of the images that disagree with the others. Of only two, the
+    /// fainter is right, or the one that is more like the `judge`.
+    pub fn new(
+        shape: (usize, usize),
+        images: &mut [Earlier],
+        likeness: &Likeness,
+        judge: Option<ArrayView2<f32>>,
+    ) -> Scene {
         let dark = dark(images);
-        clean(shape, images, dark);
+        clean(shape, images, dark, judge);
         let tiles = (shape.0.div_ceil(TILE), shape.1.div_ceil(TILE));
         let images = &*images;
         let solved: Vec<Tile> = (0..tiles.0 * tiles.1)
@@ -117,7 +123,7 @@ fn dark(images: &[Earlier]) -> f32 {
 }
 
 /// Blanks the pixels that differ from the median of the images.
-fn clean(shape: (usize, usize), images: &mut [Earlier], dark: f32) {
+fn clean(shape: (usize, usize), images: &mut [Earlier], dark: f32, judge: Option<ArrayView2<f32>>) {
     if images.len() < 2 {
         return;
     }
@@ -135,6 +141,9 @@ fn clean(shape: (usize, usize), images: &mut [Earlier], dark: f32) {
             for (x, out) in row.iter_mut().enumerate() {
                 values.clear();
                 values.extend(moved.iter().map(|m| m[[y, x]]).filter(|v| v.is_finite()));
+                if let Some(judge) = judge.filter(|_| values.len() == 2) {
+                    values.extend(Some(judge[[y, x]]).filter(|v| v.is_finite()));
+                }
                 if !values.is_empty() {
                     // Of two, the fainter, as defects are bright.
                     let k = (values.len() - 1) / 2;
@@ -681,6 +690,14 @@ mod tests {
 
     const SHAPE: (usize, usize) = (90, 90);
 
+    fn likeness() -> Likeness {
+        Likeness::new(|offset| {
+            Array2::from_shape_fn((17, 17), |(y, x)| {
+                star([y as f64 - 8.0 - offset[0], x as f64 - 8.0 - offset[1]])
+            })
+        })
+    }
+
     /// The sky of images with these shifts, next to a level, and the true one.
     fn found(shifts: &[[f64; 2]], level: f32) -> (Scene, Array2<f32>) {
         let shape = SHAPE;
@@ -702,13 +719,33 @@ mod tests {
                 back: Mapping::new(shape, |at| Some([at[0] + s[0], at[1] + s[1]])),
             })
             .collect();
-        let likeness = Likeness::new(|offset| {
-            Array2::from_shape_fn((17, 17), |(y, x)| {
-                star([y as f64 - 8.0 - offset[0], x as f64 - 8.0 - offset[1]])
-            })
-        });
-        let scene = Scene::new(shape, &mut images, &likeness);
+        let scene = Scene::new(shape, &mut images, &likeness(), None);
         (scene, sky(shape, [0.0; 2], &stars) - level)
+    }
+
+    /// The light in the scene at a source that the new image and only one of two older ones have.
+    fn left_of_a_new_source(is_judged: bool) -> f32 {
+        let old: Vec<[f64; 3]> = vec![[20.0, 20.0, 1000.0], [70.0, 65.0, 1000.0]];
+        let new = [old.clone(), vec![[45.0, 45.0, 1000.0]]].concat();
+        let still = || Mapping::new(SHAPE, Some);
+        let mut images: Vec<Earlier> = [&old, &new]
+            .map(|stars| Earlier {
+                image: sky(SHAPE, [0.0; 2], stars),
+                variance: Array2::from_elem(SHAPE, 1.0),
+                there: still(),
+                back: still(),
+            })
+            .into();
+        let new = sky(SHAPE, [0.0; 2], &new);
+        let judge = is_judged.then_some(new.view());
+        let scene = Scene::new(SHAPE, &mut images, &likeness(), judge);
+        scene.light[[90, 90]] / new[[45, 45]]
+    }
+
+    #[test]
+    fn a_source_in_one_of_two_images_stays_out_of_the_scene_unless_the_new_one_decides() {
+        assert!(left_of_a_new_source(false).abs() < 0.02);
+        assert!(left_of_a_new_source(true) > 0.9);
     }
 
     fn worst(shifts: &[[f64; 2]]) -> f32 {
