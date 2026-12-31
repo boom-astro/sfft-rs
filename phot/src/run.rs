@@ -6,7 +6,7 @@
 //!
 //! With `known`, the position is the source's own, found in another filter, and a
 //! star next to it is not taken for it. With `nucleus`, the source is an AGN and is
-//! measured at the brightest light of the templates within three pixels.
+//! measured at the brightest light of the templates within 0.35 arcseconds.
 //!
 //! It takes one command per line and answers each with a line of JSON. An image
 //! is not needed any more once its command is answered.
