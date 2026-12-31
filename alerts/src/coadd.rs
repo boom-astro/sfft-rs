@@ -12,6 +12,8 @@ use crate::{Candidate, Cutouts, Error, Header, Pack, Plate};
 
 /// The side of a cell of the sky in degrees.
 const CELL: f64 = 0.1;
+/// The number of rows of cells from pole to pole.
+const ROWS: i32 = 1800;
 /// A pixel of a stack in degrees, half of a detector's, as each image lies on the sky in
 /// its own way.
 const PIXEL: f64 = 0.055 / 3600.0;
@@ -37,9 +39,9 @@ const SAME: f64 = 3.0;
 const PHASES: usize = 16;
 /// Added to the variance of neighbors, whose noise is nearly the same.
 const APART: f64 = 0.01;
-/// What a likely candidate has: its least significance without one place of a detector, on
-/// blank sky and on known sources, and the most of others.
-const REST: [f64; 2] = [3.0, 4.0];
+/// What a likely candidate has: its least significance without one place of a detector, and
+/// the most of others.
+const REST: f64 = 3.5;
 const STRONGEST: f64 = 0.6;
 const CHI2: f64 = 3.0;
 const MISFIT: f64 = 2.0;
@@ -76,7 +78,7 @@ impl Cell {
         let far = REACH + CELL / 2_f64.sqrt();
         let [ra, dec] = image.middle;
         let [low, high] = [dec - far, dec + far].map(|dec| Cell::of([ra, dec]).row);
-        let cells = (low..=high).flat_map(|row| {
+        let cells = (low.max(0)..=high.min(ROWS - 1)).flat_map(|row| {
             let columns = 0..(360.0 / Cell::width(row)).round() as i32;
             columns.map(move |column| Cell { row, column })
         });
@@ -157,7 +159,7 @@ impl Span {
     /// references. What gets fainter on blank sky most often is one.
     pub fn score(&self, flux: f64) -> f64 {
         let kind = usize::from(self.doubt > DARK);
-        let steady = self.rest > REST[kind] && self.strongest < STRONGEST && self.chi2 < CHI2;
+        let steady = self.rest > REST && self.strongest < STRONGEST && self.chi2 < CHI2;
         let sharp = self.misfit < MISFIT && self.widths[0] < WIDEST;
         let kept = self
             .theirs
@@ -272,25 +274,32 @@ impl Layer {
 
     /// The flux of a source at a place of the image, its error, and that on blank sky.
     fn at(&self, at: [f64; 2]) -> Option<[f32; 3]> {
+        // Far from the image it has no place there.
+        if at.iter().any(|v| v.is_nan()) {
+            return None;
+        }
         let near = at.map(|v| v.round() as isize);
         let off = [0, 1].map(|i| at[i] - near[i] as f64);
-        let [_, error, blank] = self.pixel(near)?;
+        let [_, _, blank] = self.pixel(near)?;
         let [rows, columns] =
             off.map(|v| &self.parts[((v + 0.5) * PHASES as f64).round() as usize]);
-        let mut flux = 0.0;
+        let (mut flux, mut error, mut all) = (0.0, 0.0, 0.0);
         for (i, row) in rows.0.iter().enumerate() {
             for (j, column) in columns.0.iter().enumerate() {
                 let next = [near[0] + i as isize - 1, near[1] + j as isize - 1];
-                let Some([value, ..]) = self.pixel(next) else {
+                let Some([value, own, _]) = self.pixel(next) else {
                     // Next to a hole only the nearest counts.
                     let left = self.packed.response(off) as f32 * self.left;
                     return self.pixel(near).map(|v| v.map(|v| v / left));
                 };
-                flux += row * column * value;
+                let part = row * column;
+                flux += part * value;
+                error += (part * own).powi(2);
+                all += part * part;
             }
         }
         let more = rows.1 * columns.1 / self.left;
-        Some([flux / self.left, error * more, blank * more])
+        Some([flux / self.left, (error / all).sqrt() * more, blank * more])
     }
 
     /// The same for a source in the middle of a pixel.
@@ -396,8 +405,10 @@ struct Sum {
     plate: Plate,
     flux: Array2<f32>,
     error: Array2<f32>,
-    /// Of each block: the scatter of its fluxes over their errors.
+    /// Of each block: the scatter of its fluxes over their errors, and what was taken
+    /// from them.
     scatter: Array2<f32>,
+    level: Array2<f32>,
     /// The width of a source in pixels, as that of a Gaussian.
     width: f64,
 }
@@ -448,7 +459,7 @@ pub fn stack(
     let (band, Cell { row, column }) = (&images[0].band, cell);
     let header = Header {
         name: format!(
-            "stack_{}_{row}_{column}_{}_{}",
+            "stack_{}_{row}_{column}_{days}d_{}_{}",
             band.to_lowercase(),
             thousandth(first),
             thousandth(last)
@@ -487,12 +498,14 @@ impl Sum {
         let empty = || Array2::from_elem((SIDE, SIDE), f32::NAN);
         let (mut flux, mut error) = (empty(), empty());
         let mut scatter = Array2::ones((across, across));
+        let mut level = Array2::zeros((across, across));
         for (i, block) in blocks.into_iter().enumerate() {
             let (y, x) = (i / across, i % across);
             let part = s![y * TILE..(y + 1) * TILE, x * TILE..(x + 1) * TILE];
             flux.slice_mut(part).assign(&block.flux);
             error.slice_mut(part).assign(&block.error);
             scatter[[y, x]] = block.scatter;
+            level[[y, x]] = block.level;
         }
         let width = layers.iter().map(|layer| layer.width).sum::<f64>() / layers.len() as f64;
         Sum {
@@ -502,6 +515,7 @@ impl Sum {
             flux,
             error,
             scatter,
+            level,
         }
     }
 
@@ -546,6 +560,9 @@ impl Sum {
     /// Measures what the references of the images show at each candidate in their own
     /// differences.
     fn compare(&self, candidates: &mut [Candidate], earlier: &[Stored]) -> Result<(), Error> {
+        if candidates.is_empty() {
+            return Ok(());
+        }
         let mut used: BTreeMap<&str, Option<&Stored>> = BTreeMap::new();
         for (name, _) in self.layers.iter().flat_map(|layer| &layer.references) {
             used.insert(name, None);
@@ -572,7 +589,8 @@ impl Sum {
             for layer in &self.layers {
                 if let Some((_, [_, error, _])) = layer.on_sky(places[i]) {
                     for (name, share) in &layer.references {
-                        *weights.entry(name).or_default() += share / error.powi(2);
+                        let part = share / f64::from(layer.left);
+                        *weights.entry(name).or_default() += part / error.powi(2);
                     }
                 }
             }
@@ -611,42 +629,44 @@ impl Sum {
         };
         let along = |step: [isize; 2]| {
             let [before, after] = [-2, 2].map(|k| light(k * step[0], k * step[1]));
-            peak([before?, after?])
+            // Beside a hole, both sides are taken to be alike.
+            peak([before.or(after)?, after.or(before)?])
         };
         let (rows, columns) = (along([1, 0]), along([0, 1]));
         let off = [rows, columns].map(|a| a.map_or(0.0, |a| a[0]));
         let at = [y as f64 + off[0], x as f64 + off[1]];
-        let left = self.light(off).max(0.5);
+        let left = self.light(off);
         let (flux, error) = (f64::from(own) / left, error / left);
         let sky = self.plate.sky(at);
 
-        let mut values = Vec::new();
+        let block = [y / TILE, x / TILE];
+        let (scatter, level) = (self.scatter[block], self.level[block]);
+        let (scatter, level) = (f64::from(scatter), f64::from(level));
+        // Those that the sum leaves out stay: a flux that changes so much is seldom real.
+        let there = self.layers.iter().filter_map(|layer| {
+            let (at, [flux, error, blank]) = layer.on_sky(sky)?;
+            Some((layer, at, [flux - level, error, blank]))
+        });
+        let there: Vec<_> = there.collect();
+        if there.len() < least {
+            return None;
+        }
         let mut places: Vec<Place> = Vec::new();
-        for layer in &self.layers {
-            let Some((at, [value, error, blank])) = layer.on_sky(sky) else {
-                continue;
-            };
-            values.push((layer, [value, error, blank]));
-            let weight = error.powi(-2);
+        for (layer, at, value) in &there {
             let same = |place: &&mut Place| {
                 let far = (at[0] - place.at[0]).hypot(at[1] - place.at[1]);
                 place.detector == layer.detector && far < SAME
             };
-            if let Some(place) = places.iter_mut().find(same) {
-                place.flux += weight * value;
-                place.weight += weight;
-            } else {
-                places.push(Place {
+            match places.iter_mut().find(same) {
+                Some(place) => place.values.push(*value),
+                None => places.push(Place {
                     detector: layer.detector,
-                    at,
-                    flux: weight * value,
-                    weight,
-                });
+                    at: *at,
+                    values: vec![*value],
+                }),
             }
         }
-        if values.len() < least {
-            return None;
-        }
+        let values: Vec<_> = there.iter().map(|(layer, _, v)| (*layer, *v)).collect();
         let weight = |error: f64| error.powi(-2);
         let sum: f64 = values.iter().map(|(_, [_, error, _])| weight(*error)).sum();
         let mean = |of: &dyn Fn(&Layer, f64) -> f64| {
@@ -668,13 +688,9 @@ impl Sum {
             .iter()
             .map(|(_, [_, error, blank])| (weight(*error) * blank).powi(2))
             .sum();
-        let scatter = f64::from(self.scatter[[y / TILE, x / TILE]]);
-        let whole = places
-            .iter()
-            .fold([0.0; 2], |a, b| [a[0] + b.flux, a[1] + b.weight]);
-        let rest = places.iter().map(|own| {
-            let [left, weight] = [whole[0] - own.flux, whole[1] - own.weight];
-            flux.signum() * left / weight.max(f64::MIN_POSITIVE).sqrt() / scatter
+        let rest = places.iter().map(|one| {
+            let others = places.iter().filter(|place| !std::ptr::eq(*place, one));
+            flux.signum() * significance(others.flat_map(|place| &place.values), scatter)
         });
         let rest = if places.len() > 1 {
             rest.fold(f64::MAX, f64::min)
@@ -713,7 +729,7 @@ impl Sum {
                 .fold(0.0, |a: f64, (_, v)| a.max((v[0] / v[1]).abs())),
             places: places.len(),
             rest,
-            misfit: misfit / error,
+            misfit: misfit / f64::from(self.error[[y, x]]),
             widths: [widths[0].max(widths[1]), widths[0].min(widths[1])],
             doubt: 1.0
                 - (blank.sqrt() / sum * scatter / left / error)
@@ -763,22 +779,34 @@ impl Sum {
     }
 }
 
-/// Pixels of a detector that a source is at in some of the images, with the sums of its
-/// weighted fluxes there and of their weights.
+/// Pixels of a detector that a source is at in some of the images, with its flux there, the
+/// error, and that on blank sky.
 struct Place {
     detector: i32,
     at: [f64; 2],
-    flux: f64,
-    weight: f64,
+    values: Vec<[f64; 3]>,
 }
 
-/// Where a source peaks between the pixels, and its width as that of a Gaussian, from its
+/// Of the mean of fluxes with their errors and those on blank sky. What known sources add to
+/// the errors does not get smaller together.
+fn significance<'a>(values: impl Iterator<Item = &'a [f64; 3]>, scatter: f64) -> f64 {
+    let (mut sum, mut own, mut shared) = (0.0, 0.0, 0.0);
+    for [flux, error, blank] in values {
+        let weight = error.powi(-2);
+        sum += weight * flux;
+        own += (weight * blank).powi(2);
+        shared += weight * (error * error - blank * blank).max(0.0).sqrt();
+    }
+    sum / (scatter * own.sqrt()).hypot(shared)
+}
+
+/// Where a source peaks between the pixels, from the highest of them, and its width as that of a Gaussian, from its
 /// light two pixels before and after a pixel over the light there. `None` if it has no end.
 fn peak(sides: [f64; 2]) -> Option<[f64; 2]> {
     // The logarithm of a Gaussian is a parabola.
     let [before, after] = sides.map(|v| v.max(0.05).ln());
     let bend = -(before + after) / 8.0;
-    let at = ((after - before) / 8.0 / bend).clamp(-1.0, 1.0);
+    let at = ((after - before) / 8.0 / bend).clamp(-0.5, 0.5);
     (bend > 0.005).then(|| [at, (0.5 / bend).sqrt()])
 }
 
@@ -787,6 +815,7 @@ struct Block {
     flux: Array2<f32>,
     error: Array2<f32>,
     scatter: f32,
+    level: f32,
 }
 
 fn block(layers: &[Layer], corner: [usize; 2]) -> Block {
@@ -811,6 +840,7 @@ fn block(layers: &[Layer], corner: [usize; 2]) -> Block {
         flux: sums.mapv(|v| v[0] - level),
         error: sums.mapv(|v| (scatter * v[1]).hypot(v[2])),
         scatter,
+        level,
     }
 }
 

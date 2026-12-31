@@ -210,7 +210,7 @@ impl Packets {
             "diaSourceId": s.id,
             "expId": s.image.id,
             "detector": s.image.detector,
-            "midpointMjd": s.image.mjd,
+            "midpointMjd": c.span.as_ref().map_or(s.image.mjd, |span| span.middle),
             "timeProcessedMjd": now,
             "exposureTime": c.span.as_ref().map(|s| s.exposure_time).or(header.exposure_time),
             "ra": s.sky[0],
