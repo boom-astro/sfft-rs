@@ -121,15 +121,15 @@ impl<'a> Subtraction<'a> {
         let tie = tie.ok_or(Unused::Elsewhere)?;
         let (expected, found) = (tie.expected, tie.found);
         // Of a few stars, more may be missing by chance.
-        let least = STARS_SHARE * expected as f64;
-        if found < STARS || (found as f64) < least - (least * (1.0 - STARS_SHARE)).sqrt() {
+        let share = STARS_SHARE - (STARS_SHARE * (1.0 - STARS_SHARE) / expected as f64).sqrt();
+        if !tie.is_same_sky(STARS, share) {
             return Err(Unused::Stars { expected, found });
         }
         let shape = Shape::new(&reference.psf);
         // Of crowded stars, two images may choose different ones for their PSFs.
         let ratio = tie.ratio.filter(|(_, stars)| *stars >= SCALE_STARS);
         let ratio = ratio.or_else(|| self.ratio(reference, &shape, tie.shift));
-        if ratio.is_none() && found >= MANY {
+        if ratio.is_none() && found >= MANY && tie.chance.is_none() {
             return Err(Unused::Blurred(found));
         }
         let scale = ratio.map_or(1.0, |(ratio, _)| 1.0 / ratio);
@@ -268,8 +268,7 @@ impl Subtraction<'_> {
         let (science, shape) = (self.science, &self.shape);
         let together = self.references.iter().zip(&self.shapes);
         let frames: Vec<Frame> = together.map(|(e, shape)| frame(e, shape)).collect();
-        let mut points = points::fit(&science.sources, &frames);
-        let stars = points::render(&points, &frames);
+        let (mut points, stars) = points::fit_and_render(&science.sources, &frames);
         let turns: Vec<[[f64; 2]; 2]> = {
             let middle = [science.image.nrows(), science.image.ncols()].map(|n| n as f64 / 2.0);
             let turns = self.references.iter().map(|e| e.back.jacobian(middle));
@@ -310,7 +309,9 @@ impl Subtraction<'_> {
             point.at = [point.at[0] + moved[0], point.at[1] + moved[1]];
         }
         let likeness = Likeness::new(|offset| science.psf.stamp(offset));
-        let scene = Scene::new(science.image.dim(), &mut self.references, &likeness);
+        let judge = science.camera.dark_defects.then_some(science.image.view());
+        let size = science.image.dim();
+        let scene = Scene::new(size, &mut self.references, &likeness, judge);
         let old = |at: [f64; 2]| {
             let light = self.shapes.iter().zip(&turns).map(|(shape, turn)| {
                 let along = |i: usize| turn[i][0] * at[0] + turn[i][1] * at[1];
@@ -527,11 +528,9 @@ impl Alike {
             .par_iter()
             .filter(|(at, _)| chosen(pixel(*at), MOST, bright.len()))
             .filter_map(|&(at, own)| {
-                let fit =
-                    |variance: &Array2<f32>| shape.fit(image.view(), variance.view(), at, false);
-                let (known, more) = (fit(variance)?, fit(doubt)?);
-                let [flux, known, more] =
-                    [known.flux, known.error, more.error].map(|v| v.powi(2) as f32);
+                let (flux, known, more) =
+                    shape.fit_pair_errors(image.view(), variance.view(), doubt.view(), at)?;
+                let [flux, known, more] = [flux, known, more].map(|v| (v * v) as f32);
                 Some(Remainder {
                     at: own.ln(),
                     flux,

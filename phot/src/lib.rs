@@ -1,21 +1,27 @@
-//! Forced photometry by image subtraction, on images of Roman, ZTF, DECam and ATLAS.
+//! Forced photometry by image subtraction, on images of Roman, JWST, ZTF,
+//! DECam and ATLAS.
 //!
 //! [`Image`] has what a file of any camera is read into; [`Exposure`] is the part of
 //! it that a measurement needs, with its PSF and its stars, and [`light_curve`]
 //! measures a source in several of them.
 
 mod atlas;
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod common;
 mod coordinates;
 mod decam;
 mod error;
 mod exposure;
 mod forced;
 mod image;
+mod jwst;
 mod mask;
 mod psf;
 pub mod roman;
 mod run;
 mod sky;
+mod spikes;
 mod stars;
 mod tie;
 mod ztf;

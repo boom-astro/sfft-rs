@@ -11,6 +11,7 @@ use std::sync::OnceLock;
 
 use libloading::Library;
 use ndarray::{Array2, ArrayView2, CowArray, Ix2};
+use rayon::prelude::*;
 
 use crate::align::{Interpolation, Mapping};
 use crate::basis::Term;
@@ -299,8 +300,14 @@ impl Gpu {
             noise: parts.map(|p| raw_kernel(p.1)),
             grid: grid(Decorrelation::padding(&noise)?),
         };
-        let [mut image, mut variance, mut science] =
-            std::array::from_fn(|_| Array2::<f32>::zeros((ny, nx)));
+        let [mut image, mut variance, mut science] = std::array::from_fn(|_| {
+            // Fault pages in parallel across CPU cores so the D2H staging copy hits RAM speed
+            // rather than serial Linux minor page faults.
+            let mut buf = vec![0.0f32; ny * nx];
+            buf.par_chunks_mut(1024)
+                .for_each(|c| c[0] = std::hint::black_box(0.0));
+            Array2::from_shape_vec((ny, nx), buf).expect("buffer matches shape")
+        });
         // SAFETY: as above; the images have the shape of the last match.
         self.functions.check(unsafe {
             (self.functions.subtract)(

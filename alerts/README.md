@@ -35,7 +35,7 @@ makes alerts for each image that the archive gets from that date on, until it is
 4. **Detection.** Sources at five times their error or more, brighter or fainter than before, are fitted with the PSF.
 5. **Score.** Decision trees give each a score from 0 to 1 from 34 features: its shape in the difference and in the image before anything was done to it, how much light the references have there, streaks and bright stars nearby, flagged pixels, and what the same pixels had in the exposures just before and after, of other parts of the sky. The last ones find hot pixels and the afterglow of bright stars. A small network then looks at the cutouts of those that are not already unlikely, and gives two fifths of the logarithm of the odds.
 6. **Other exposures.** Exposures of the same night that hold the same place raise the score of a source that is in all of them and lower that of one that is not. On bright galaxies and around bright stars they count less, and on the spikes of bright stars not at all, as what a subtraction leaves there is in all of them too. A source that is a little further along a line in each exposure moves, as objects beyond Neptune do, and is supported by that.
-7. **Objects.** Detections within 0.09″ are one object. Each object is measured in all images of its place, before and after its detection. Small errors of the images' coordinates are taken out. Later images have the object in their references too, which takes a part of its flux away or all of it. A pack tells how much each reference counts at each place, and what the object had in it is known from its earlier fluxes, so that part is added back. All fluxes of a light curve then count from before the first detection.
+7. **Objects.** A detection within 0.135″ of an object, or 0.2″ if its score is below 0.3, belongs to it, unless the object has another one in the same image. Each object is measured in all images of its place, before and after its detection. Small errors of the images' coordinates are taken out. Later images have the object in their references too, which takes a part of its flux away or all of it. A pack tells how much each reference counts at each place, and what the object had in it is known from its earlier fluxes, so that part is added back. All fluxes of a light curve then count from before the first detection.
 8. **Alerts.** Detections with a score of 0.3 or more are written with the history of their object, its fluxes in all images, and cutouts of the new image, the reference and the difference. This is done when all exposures that a detector took in a visit are measured.
 
 ## How well it works
@@ -72,6 +72,8 @@ skydiff-alerts alerts store.sqlite alerts                      # write what was 
 ```
 
 Only `measure` takes long, and its jobs do not depend on each other. [`osg`](osg) runs them on HTCondor. Each needs about 2 GB of images, which it gets from the archive. `batch` measures a list of jobs, several at a time, and goes on where it was if it is started again.
+
+`measure` also takes exposures of JWST's NIRCam, by the paths of their files (`*_cal.fits`). The search of the archive and the model that scores detections are for Roman alone. Where only two older images of NIRCam cover a place and disagree, the new one decides, as bad pixels can be dark there; a source that is already in one of the two is then missed.
 
 `alerts` with `--each` writes one message per file in a folder for each day, as [BOOM](https://github.com/boom-astro/boom) reads them.
 
