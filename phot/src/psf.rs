@@ -738,22 +738,28 @@ struct SystemPool {
 }
 
 impl SystemPool {
+    /// Fixed chunk cap so partial sums and merge order are independent of thread count.
+    const MAX_PARTS: usize = 16;
+    const MIN_CHUNK: usize = 16;
+
     fn new(grid: Grid, n_stamps: usize) -> Self {
-        let max_chunks = rayon::current_num_threads().max(1);
-        let n_parts = n_stamps.div_ceil(16).clamp(1, max_chunks);
+        let n_parts = n_stamps.div_ceil(Self::MIN_CHUNK).clamp(1, Self::MAX_PARTS);
         SystemPool {
             parts: (0..n_parts).map(|_| System::new(grid)).collect(),
             total: System::new(grid),
         }
     }
 
-    /// Accumulates stamps across `parts` in parallel, then merges in deterministic chunk order.
+    /// Accumulates stamps across fixed `parts` in parallel, then merges in deterministic order.
     fn build(
         &mut self,
         stamps: &[Stamp],
         add_stamp: impl Fn(&mut System, &Stamp) + Sync,
     ) -> &mut System {
-        let n_parts = self.parts.len().min(stamps.len().div_ceil(16).max(1));
+        let n_parts = self
+            .parts
+            .len()
+            .min(stamps.len().div_ceil(Self::MIN_CHUNK).max(1));
         if n_parts <= 1 {
             self.total.clear();
             for stamp in stamps {
@@ -1362,7 +1368,7 @@ mod tests {
     }
 
     #[test]
-    fn from_stars_is_deterministic_and_solves_tightly() {
+    fn ic0_solver_is_deterministic_and_solves_tightly() {
         let grid = Grid::new(1.0);
         let mut system = System::new(grid);
         let n = system.right.len();
@@ -1400,5 +1406,46 @@ mod tests {
             .sum();
         let rhs: f64 = system.right.iter().map(|b| b * b).sum();
         assert!(res <= 1e-9 * rhs, "residual too large: {res} vs {rhs}");
+    }
+
+    #[test]
+    fn from_stars_is_independent_of_thread_count() {
+        const SIDE: usize = 256;
+        let mut noise = Noise(12_345_678_901_234);
+        let mut image = Array2::from_shape_fn((SIDE, SIDE), |_| noise.normal());
+        let mut stars = Vec::new();
+        for iy in 0..6 {
+            for ix in 0..6 {
+                let at = [
+                    22.0 + iy as f64 * 40.0 + (noise.uniform() - 0.5),
+                    22.0 + ix as f64 * 40.0 + (noise.uniform() - 0.5),
+                ];
+                let flux = 5000.0 + 3000.0 * noise.uniform();
+                stars.push(Star { at, flux });
+                let (cy, cx) = (at[0].round() as isize, at[1].round() as isize);
+                for dy in -12..=12 {
+                    for dx in -12..=12 {
+                        let (y, x) = ((cy + dy) as usize, (cx + dx) as usize);
+                        image[[y, x]] += flux * truth([y as f64 - at[0], x as f64 - at[1]]);
+                    }
+                }
+            }
+        }
+        let image = image.mapv(|v| v as f32);
+        let error = Array2::from_elem((SIDE, SIDE), 1.0_f32);
+        let run = |threads: usize| {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                Psf::from_stars(image.view(), error.view(), &stars, SHARP, Light::All)
+                    .unwrap()
+                    .0
+            })
+        };
+        let psf_2 = run(2);
+        let psf_6 = run(6);
+        assert_eq!(psf_2.nodes, psf_6.nodes);
     }
 }
