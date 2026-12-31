@@ -14,6 +14,8 @@ const LEAST: usize = 20;
 const STEP: usize = 16;
 /// Where the first of them starts, in pixels from the star.
 const START: usize = 16;
+/// Where the light along a spike is measured, each time to twice as far.
+const STARTS: [usize; 3] = [START, 2 * START, 4 * START];
 /// How far to the sides of a spike to look, and which part of that has none of its light.
 const ACROSS: isize = 24;
 const BESIDE: isize = 16;
@@ -28,6 +30,8 @@ const TRIES: isize = 3;
 const MORE: f64 = 1.5;
 /// A spike that fades is no more than this many times brighter than nearer to the star.
 const BRIGHTER: f64 = 1.5;
+/// A spike goes on behind another source if this many steps after it have light.
+const BEHIND: usize = 2;
 /// Steps in which the angle of a spike is looked for, in degrees.
 const TURN: f64 = 0.5;
 
@@ -89,19 +93,22 @@ fn level(image: ArrayView2<f32>, from: [f64; 2], angle: f64, start: usize) -> f6
     median(&mut line.collect::<Vec<_>>())
 }
 
+/// The angles that a spike with a direction may have, the direction itself first.
+fn angles(direction: f64, loose: f64) -> impl Iterator<Item = f64> {
+    let steps = (loose / TURN) as i32;
+    let turns = (1..=steps).flat_map(|i| [-i, i]);
+    let turns = std::iter::once(0).chain(turns);
+    turns.map(move |i| direction + f64::from(i) * TURN)
+}
+
 /// The angle near a direction with the most light.
 fn brightest(image: ArrayView2<f32>, from: [f64; 2], direction: f64, loose: f64) -> f64 {
-    let steps = (loose / TURN) as i32;
     let light = |angle: f64| -> f64 {
-        let levels = [2 * START, 4 * START].map(|start| level(image, from, angle, start));
+        let levels = STARTS.map(|start| level(image, from, angle, start));
         levels.iter().filter(|v| !v.is_nan()).sum()
     };
-    let angles = (-steps..=steps).map(|i| direction + f64::from(i) * TURN);
-    let best = angles.map(|a| (light(a), a)).max_by(|a, b| {
-        let from_direction = |angle: f64| -(angle - direction).abs();
-        a.0.total_cmp(&b.0)
-            .then(from_direction(a.1).total_cmp(&from_direction(b.1)))
-    });
+    let lit = angles(direction, loose).map(|angle| (light(angle), angle));
+    let best = lit.reduce(|best, next| if next.0 > best.0 { next } else { best });
     best.map_or(direction, |best| best.1)
 }
 
@@ -111,7 +118,7 @@ fn contrast(image: ArrayView2<f32>, noise: f64, from: [f64; 2], spikes: &Spikes)
     let at = |start: usize| {
         let level = |angle: f64| level(image, from, angle, start);
         let more = spikes.directions.iter().filter_map(|d| {
-            let light = level(*d);
+            let light = angles(*d, spikes.loose).map(level).fold(f64::NAN, f64::max);
             let between = level(d - spikes.between).max(level(d + spikes.between));
             (light > FAINT * noise + MORE * between.max(0.0)).then_some(light - between)
         });
@@ -121,10 +128,7 @@ fn contrast(image: ArrayView2<f32>, noise: f64, from: [f64; 2], spikes: &Spikes)
         }
         more.iter().sum()
     };
-    [START, 2 * START, 4 * START]
-        .map(at)
-        .into_iter()
-        .fold(0.0, f64::max)
+    STARTS.map(at).into_iter().fold(0.0, f64::max)
 }
 
 /// The middles of groups of bright pixels, with the saturated ones inside.
@@ -183,8 +187,22 @@ fn spike(
         (2 * line.len() >= STEP).then(|| median(&mut line))
     };
     let mut out = Vec::new();
+    let mut hide = |start: usize, wide: [usize; 2]| {
+        for (sign, wide) in [-1.0, 1.0].into_iter().zip(wide) {
+            // One more, for the light that the median does not show.
+            // Half pixels, so that none is skipped along a slanted spike.
+            for across in 0..=2 * wide {
+                let line = (2 * start..2 * (start + STEP)).map(|r| r as f64 / 2.0);
+                out.extend(line.filter_map(|r| at(r, sign * across as f64 / 2.0)));
+            }
+        }
+    };
     let mut dark = 0;
     let mut before = f64::INFINITY;
+    let mut wide = [0; 2];
+    // Steps with another source on the spike, and how many have followed.
+    let mut under = Vec::new();
+    let mut behind = 0;
     for start in (START..).step_by(STEP) {
         let levels: Vec<Option<f64>> = (-ACROSS..=ACROSS).map(|a| level(start, a)).collect();
         let value = |a: isize| levels[(a + ACROSS) as usize];
@@ -205,28 +223,34 @@ fn spike(
         }
         let light = middle - beside;
         if light < FAINT * noise {
+            under.clear();
             dark += 1;
             if dark >= if fades { 2 } else { GAP } {
                 break;
             }
             continue;
         }
-        dark = 0;
-        if fades && light > BRIGHTER * before + noise {
+        let is_other = fades && light > BRIGHTER * before + noise;
+        if is_other {
+            if dark == 0 {
+                under.push(start);
+                behind = 0;
+            }
+            dark = 0;
             continue;
         }
+        dark = 0;
         before = light;
-        for sign in [-1, 1] {
-            let wide = (0..BESIDE)
-                .take_while(|a| value(sign * a).is_none_or(|v| v - beside >= FAINT * noise / 2.0));
-            // One more, for the light that the median does not show.
-            // Half pixels, so that none is skipped along a slanted spike.
-            for across in 0..=2 * wide.count() {
-                let across = sign as f64 * across as f64 / 2.0;
-                let line = (2 * start..2 * (start + STEP)).map(|r| r as f64 / 2.0);
-                out.extend(line.filter_map(|r| at(r, across)));
-            }
+        behind += 1;
+        if behind == BEHIND {
+            under.drain(..).for_each(|start| hide(start, wide));
         }
+        wide = [-1, 1].map(|sign| {
+            let is_lit =
+                |a: &isize| value(sign * a).is_none_or(|v| v - beside >= FAINT * noise / 2.0);
+            (0..BESIDE).take_while(is_lit).count()
+        });
+        hide(start, wide);
     }
     out
 }
@@ -331,6 +355,51 @@ mod tests {
             assert!(on(60.0, *direction) && on(105.0, *direction), "{direction}");
             assert!(!on(40.0, direction + 25.0), "{direction}");
         }
+    }
+
+    #[test]
+    fn a_star_without_a_middle_is_found_when_its_spikes_are_a_little_off() {
+        let at = [200.0, 210.0];
+        let spikes = Spikes {
+            loose: 3.0,
+            halo: false,
+            ..SPIKES
+        };
+        let image = Array2::from_shape_fn((400, 400), |(y, x)| {
+            let (dy, dx) = (y as f64 - at[0], x as f64 - at[1]);
+            let r = dy.hypot(dx);
+            let on = SPIKES.directions.iter().any(|d| {
+                let (sin, cos) = (d + 3.0).to_radians().sin_cos();
+                dy * sin + dx * cos > 0.0 && (dy * cos - dx * sin).abs() < 1.5
+            });
+            match r {
+                r if r < 34.0 => f32::NAN,
+                r if r < 36.0 => 150.0,
+                r if on && r < 120.0 => 5.0,
+                _ => 0.0,
+            }
+        });
+        let found = find(image.view(), 1.0, &spikes);
+        for direction in SPIKES.directions {
+            let (sin, cos) = (direction + 3.0).to_radians().sin_cos();
+            let is_found = [60.0, 90.0, 105.0]
+                .map(|r| found[[at[0] + r * sin, at[1] + r * cos].map(|v| v.round() as usize)]);
+            assert_eq!(is_found, [true; 3], "{direction}");
+        }
+    }
+
+    #[test]
+    fn a_galaxy_on_a_spike_that_goes_on_is_hidden() {
+        let at = [200.0, 150.0];
+        let galaxy =
+            Array2::from_shape_fn((400, 400), |(y, x)| wide(y, x, [200.0, 215.0], 3.0) / 50.0);
+        let fading = Spikes {
+            fades: true,
+            halo: false,
+            ..SPIKES
+        };
+        let found = find((star(at, 0.0) + galaxy).view(), 1.0, &fading);
+        assert!([190, 215, 250].iter().all(|x| found[[200, *x]]));
     }
 
     #[test]
