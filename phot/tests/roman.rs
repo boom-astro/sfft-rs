@@ -147,6 +147,8 @@ fn a_transient_is_measured_where_it_is() {
         assert!(off.abs() < 3.0, "{point:?}, and {flux} was put in");
         assert!((5.0..40.0).contains(&point.error), "{point:?}");
         assert_eq!(point.templates, [1]);
+        let (before, error) = point.reference.unwrap();
+        assert!(before.abs() < 3.0 * error, "{point:?}");
         let (offset, stars) = point.zero_point.unwrap();
         assert!(offset.abs() < 0.01 && stars > 60, "{point:?}");
     }
@@ -190,7 +192,37 @@ fn a_bright_star_that_stays_the_same_has_no_flux() {
             (0.015..0.025).contains(&(point.error / steady)),
             "{point:?}"
         );
+        let (before, error) = point.reference.unwrap();
+        assert!((before / steady - 1.0).abs() < 0.01, "{point:?}");
+        assert!(error < 0.005 * steady, "{point:?}");
     }
+}
+
+#[test]
+fn a_bad_pixel_does_not_hide_the_flux_in_the_templates() {
+    let at = |y: f64, x: f64| wcs([1700, 1700]).sky([320.0 + y, 320.0 + x]);
+    let steps = (-20..=20).flat_map(|y| (-20..=20).map(move |x| [y, x].map(f64::from)));
+    let light = |[y, x]: [f64; 2]| 300.0 * (-(y * y + x * x) / 100.0).exp();
+    let galaxy = steps.map(|[y, x]| (at(y, x), light([y, x])));
+    let all: Vec<Source> = stars(7).into_iter().chain(galaxy).collect();
+    let source = at(0.0, 0.0);
+    let seen = |bad: bool, seed| {
+        let mut image = image(&all, [1700, 1700], [0.0; 2], seed);
+        if bad {
+            image.data[[320, 320]] = f32::NAN;
+        }
+        Exposure::new(image, source).unwrap()
+    };
+    let exposures = [seen(false, 44)];
+    let before = |templates: &[Exposure]| {
+        let curve = light_curve(&exposures, templates, source, true);
+        let point = curve.points[0].as_ref().unwrap();
+        assert_eq!(point.templates.len(), templates.len());
+        point.reference.unwrap().0
+    };
+    let right = before(&[seen(false, 43)]);
+    let ratio = before(&[seen(true, 43)]) / right;
+    assert!((ratio - 1.0).abs() < 0.03, "{ratio}");
 }
 
 #[test]

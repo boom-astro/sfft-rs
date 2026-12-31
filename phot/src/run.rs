@@ -54,6 +54,9 @@ struct PointOf<'a> {
     /// Nanojanskys.
     flux: f64,
     error: f64,
+    /// The flux at the same place in the templates and its error, if they show it.
+    reference: Option<f64>,
+    reference_error: Option<f64>,
     /// The zero point's error in magnitudes, and the stars that tell.
     zero_point: Option<f64>,
     stars: usize,
@@ -170,6 +173,8 @@ fn measure(
                 mjd: point.mjd,
                 flux: point.flux,
                 error: point.error,
+                reference: point.reference.map(|r| r.0),
+                reference_error: point.reference.map(|r| r.1),
                 zero_point: point.zero_point.map(|z| z.0),
                 stars: point.zero_point.map_or(0, |z| z.1),
                 templates: point
