@@ -138,6 +138,12 @@ pub fn measure(
         Some(Beside::new(&*image.ok()?, science.mjd))
     });
     let beside: Vec<Beside> = beside.collect();
+    if let Some(placed) = &subtracted.placed {
+        say(format!("{name}: its coordinates are those of a reference"));
+        for (.., quality) in &mut used {
+            (0..2).for_each(|i| quality.offset[i] -= placed.offset[i]);
+        }
+    }
     let mut pack = examine(&name, &science, &subtracted, &beside, job.threshold, model)?;
     pack.header.exposure_time = job.exposure_time;
     pack.header.references = used;
@@ -168,7 +174,13 @@ pub fn examine(
     for candidate in &mut candidates {
         candidate.score = model.map(|m| score(m, science, candidate, &Cutouts::default()));
     }
-    let plate = Plate::new(&science.wcs, science.shape)?;
+    let (plate, scatter) = match &subtracted.placed {
+        Some(placed) => (placed.plate.clone(), placed.scatter),
+        None => (Plate::new(&science.wcs, science.shape)?, science.scatter),
+    };
+    if subtracted.placed.is_some() {
+        (candidates.iter_mut()).for_each(|c| c.sky = plate.sky(c.at));
+    }
     let mut likely: Vec<&mut Candidate> = candidates
         .iter_mut()
         .filter(|c| c.score.is_some_and(|score| score >= UNLIKELY))
@@ -203,6 +215,7 @@ pub fn examine(
         references: Vec::new(),
         covered: finite as f64 / subtracted.image.len() as f64,
         rays_marked: science.rays_marked,
+        scatter,
         response: Vec::new(),
         candidates,
     };

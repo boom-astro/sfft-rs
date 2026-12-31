@@ -78,6 +78,7 @@ pub fn open(path: &Path) -> Result<Image, Error> {
         data,
         suspect: Some(suspect),
         rays_marked,
+        scatter: number("wcs_fit_results.rmse").ok(),
         noise: Noise::Error(error),
         camera: CAMERA,
         light: light::of(band)?,

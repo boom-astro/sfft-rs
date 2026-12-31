@@ -6,7 +6,8 @@ use rayon::prelude::*;
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
-use crate::{Candidate, Error, Forced, Header, Name, Pack, Packed, Reference};
+use crate::subtract::is_placed;
+use crate::{Candidate, Error, Forced, Header, Name, Pack, Packed, Quality, Reference};
 
 /// Detections at most this far apart, in degrees, are of one object: 0.09 arcseconds
 /// or, if larger, this many times the error of the position.
@@ -723,7 +724,10 @@ fn part_of(id: i64) -> i64 {
 fn insert_image(work: &Transaction, path: &Path, header: &Header) -> Result<Stored, Error> {
     // Its coordinates become those of its first reference, through the later ones.
     let mut offsets = Vec::new();
-    for (name, _, quality) in &header.references {
+    let is_good = |quality: &Quality| is_placed(quality.scatter);
+    let good = is_placed(header.scatter) || header.references.iter().any(|(.., q)| is_good(q));
+    let references = header.references.iter();
+    for (name, _, quality) in references.filter(|(.., q)| !good || is_good(q)) {
         let sql = "SELECT north, east FROM images WHERE name = ?1";
         let own = work.prepare_cached(sql)?.query_row([name], |row| {
             Ok([row.get::<_, f64>(0)?, row.get::<_, f64>(1)?])
@@ -768,7 +772,7 @@ fn insert_image(work: &Transaction, path: &Path, header: &Header) -> Result<Stor
 }
 
 /// A position moved by degrees north and east.
-fn moved([ra, dec]: [f64; 2], [north, east]: [f64; 2]) -> [f64; 2] {
+pub fn moved([ra, dec]: [f64; 2], [north, east]: [f64; 2]) -> [f64; 2] {
     let ra = ra + east / dec.to_radians().cos().max(1e-6);
     [ra.rem_euclid(360.0), dec + north]
 }

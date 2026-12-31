@@ -56,5 +56,5 @@ pub use score::Model;
 pub use shape::{Fitted, Shape};
 pub use shelf::Shelf;
 pub use store::{Area, History, Object, Point, Source, Store, Stored};
-pub use subtract::{Quality, Subtracted, Subtraction, Unused};
+pub use subtract::{Placed, Quality, Subtracted, Subtraction, Unused};
 pub use watch::{Survey, append, date, now, read, send, send_each};

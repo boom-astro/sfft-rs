@@ -24,11 +24,21 @@ pub struct Plate {
 
 impl Plate {
     pub fn new(wcs: &Wcs, shape: (usize, usize)) -> Result<Plate, Error> {
+        Plate::through(|at| Some(wcs.sky(at)), shape)
+    }
+
+    /// From the sky coordinates of positions `[y, x]`.
+    pub fn through(
+        sky: impl Fn([f64; 2]) -> Option<[f64; 2]>,
+        shape: (usize, usize),
+    ) -> Result<Plate, Error> {
         let (ny, nx) = shape;
         let middle = [ny, nx].map(|n| (n as f64 - 1.0) / 2.0);
-        let [ra, dec] = wcs.sky(middle).map(f64::to_radians);
+        let missing = || Error::Input("the sky coordinates have no plane".into());
+        let center = sky(middle).ok_or_else(missing)?;
+        let [ra, dec] = center.map(f64::to_radians);
         let axes = [
-            unit_vector(wcs.sky(middle)),
+            unit_vector(center),
             [-dec.sin() * ra.cos(), -dec.sin() * ra.sin(), dec.cos()],
             [-ra.sin(), ra.cos(), 0.0],
         ];
@@ -44,10 +54,9 @@ impl Plate {
         let pixels: Vec<[f64; 2]> = nodes
             .map(|v| [middle[0] * (1.0 + v[0]), middle[1] * (1.0 + v[1])])
             .collect();
-        let missing = || Error::Input("the sky coordinates have no plane".into());
         let plane = pixels
             .iter()
-            .map(|at| plate.project(unit_vector(wcs.sky(*at))));
+            .map(|at| plate.project(unit_vector(sky(*at)?)));
         let plane: Vec<[f64; 2]> = plane.collect::<Option<_>>().ok_or_else(missing)?;
         plate.half[1] = plane.iter().flatten().fold(0.0, |a, v| v.abs().max(a));
         let [pixel, angle] = plate.half;
@@ -62,7 +71,7 @@ impl Plate {
             plate.to_pixel[i] = fit(&to, &values(&from)).ok_or_else(missing)?;
         }
         for at in &pixels {
-            let back = plate.pixel(wcs.sky(*at));
+            let back = sky(*at).and_then(|sky| plate.pixel(sky));
             let off = back.map_or(f64::MAX, |b| (b[0] - at[0]).hypot(b[1] - at[1]));
             if off > EXACT {
                 let why = format!("the sky coordinates are {off:.3} pixels from a polynomial");

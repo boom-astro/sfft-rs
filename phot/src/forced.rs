@@ -3,7 +3,7 @@ use skydiff::{Basis, Mapping, Model, Scaling, match_calibrated_pair, match_pair}
 
 use crate::psf::{Psf, solve3};
 use crate::sky::median;
-use crate::{Error, Exposure, Tie, separation, unit_vector};
+use crate::{Error, Exposure, Shift, Tie, separation, unit_vector};
 
 // Lengths are in pixels, where the scale of both PSFs is 1.
 /// Pixels around the source that the kernel is not fitted to, as its change
@@ -109,7 +109,7 @@ pub fn light_curve(
         .filter(|&j| is_trusted(ties.iter().filter_map(|t| t[j])))
         .collect();
     // Where the sky of each of them is on the exposures.
-    let places: Vec<Vec<Option<[f64; 2]>>> = trusted
+    let places: Vec<Vec<Option<Shift>>> = trusted
         .iter()
         .map(|&j| exposures.iter().map(|e| shift(&templates[j], e)).collect())
         .collect();
@@ -129,10 +129,10 @@ pub fn light_curve(
         let on = &exposures[i];
         trusted.iter().zip(&places).find_map(|(&j, places)| {
             let (other, there) = (&templates[j], shift(&templates[frame], &templates[j])?);
-            let at = other.wcs.sky(moved(other.wcs.pixel(position)?, there));
-            let at = moved(on.wcs.pixel(at)?, places[i]?);
+            let at = other.wcs.sky(there.there(other.wcs.pixel(position)?));
+            let at = places[i]?.there(on.wcs.pixel(at)?);
             let from = on.wcs.pixel(position)?;
-            Some([at[0] - from[0], at[1] - from[1]])
+            Some(Shift::even([at[0] - from[0], at[1] - from[1]]))
         })
     };
     let zero_points = zero_points(ties.iter().map(|t| t[frame]));
@@ -201,13 +201,9 @@ fn compared(first: &Exposure, second: &Exposure) -> Option<Tie> {
 }
 
 /// Where the sky of the first image is on the second, less where the coordinates place it.
-fn shift(first: &Exposure, second: &Exposure) -> Option<[f64; 2]> {
+fn shift(first: &Exposure, second: &Exposure) -> Option<Shift> {
     let tie = compared(first, second).filter(is_same_sky);
     tie.map(|tie| tie.shift)
-}
-
-fn moved(at: [f64; 2], shift: [f64; 2]) -> [f64; 2] {
-    [at[0] + shift[0], at[1] + shift[1]]
 }
 
 fn is_same_sky(tie: &Tie) -> bool {
@@ -246,7 +242,7 @@ fn zero_points(ties: impl Iterator<Item = Option<Tie>>) -> Vec<Option<(f64, usiz
 struct Placed<'a> {
     exposure: &'a Exposure,
     /// Where its stars are, less where its coordinates place them.
-    shift: [f64; 2],
+    shift: Shift,
     pairs: Vec<Pair>,
     /// Whether a subtraction failed.
     failed: bool,
@@ -254,12 +250,11 @@ struct Placed<'a> {
 
 impl Placed<'_> {
     fn at(&self, position: [f64; 2]) -> Option<[f64; 2]> {
-        Some(moved(self.exposure.wcs.pixel(position)?, self.shift))
+        Some(self.shift.there(self.exposure.wcs.pixel(position)?))
     }
 
     fn sky(&self, at: [f64; 2]) -> [f64; 2] {
-        let at = [at[0] - self.shift[0], at[1] - self.shift[1]];
-        self.exposure.wcs.sky(at)
+        self.exposure.wcs.sky(self.shift.back(at))
     }
 
     /// The star of the templates that is the source, and how far it is from a position.
@@ -353,7 +348,7 @@ impl Pair {
         at: [f64; 2],
     ) -> Result<Pair, Error> {
         let shape = exposure.image.dim();
-        let shift = tie.map_or([0.0; 2], |tie| tie.shift);
+        let shift = tie.map_or(Shift::default(), |tie| tie.shift);
         let ratio = tie
             .and_then(|tie| tie.ratio)
             .filter(|r| r.1 >= STARS)
@@ -364,11 +359,12 @@ impl Pair {
         let mut steady = Array2::zeros(shape);
         let mut stars = Vec::new();
         let there = template.wcs.locate(exposure.wcs.direction(at));
-        let there = there.map(|q| [q[0] + shift[0], q[1] + shift[1]]);
+        let there = there.map(|q| shift.there(q));
         let there = there.filter(|_| template.camera.sharp);
         for (star, flux) in there.map_or(Vec::new(), |at| take_stars(&mut rest, template, at)) {
-            let direction = [star[0] - shift[0], star[1] - shift[1]];
-            let here = exposure.wcs.locate(template.wcs.direction(direction));
+            let here = exposure
+                .wcs
+                .locate(template.wcs.direction(shift.back(star)));
             let here = here.ok_or_else(|| Error::Input("a star is not on the image".into()))?;
             add_star(&mut steady, exposure, here, flux / ratio);
             stars.push(here);
@@ -379,8 +375,8 @@ impl Pair {
         let (first, target) = (corner(exposure), corner(template));
         let to_template = Mapping::new(shape, |[y, x]| {
             let direction = exposure.wcs.direction([y + first[0], x + first[1]]);
-            let q = template.wcs.locate(direction)?;
-            Some([0, 1].map(|i| q[i] + shift[i] - target[i]))
+            let q = shift.there(template.wcs.locate(direction)?);
+            Some([q[0] - target[0], q[1] - target[1]])
         });
         let wide = exposure.psf.scale().max(template.psf.scale());
         let mut sources = exposure.fit.clone();

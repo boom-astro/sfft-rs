@@ -14,6 +14,9 @@ pub struct Image {
     pub suspect: Option<Array2<bool>>,
     /// Whether the file tells which pixels cosmic rays hit.
     pub rays_marked: bool,
+    /// How far the stars that gave it its sky coordinates are from them, in arcseconds,
+    /// if the file tells.
+    pub scatter: Option<f64>,
     pub noise: Noise,
     pub wcs: Wcs,
     pub camera: Camera,

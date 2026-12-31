@@ -37,4 +37,4 @@ pub use roman::parse_mjd;
 pub use run::run;
 pub use sky::Sky;
 pub use stars::{Source, Star, find as find_stars, sources as find_sources, width as star_width};
-pub use tie::Tie;
+pub use tie::{Shift, Tie};

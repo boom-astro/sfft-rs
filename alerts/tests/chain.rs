@@ -3,7 +3,7 @@
 #[path = "../../phot/tests/common/mod.rs"]
 mod common;
 
-use alerts::{Area, FEATURES, Model, Pack, Packed, Packets, Store, Subtraction, examine};
+use alerts::{Area, FEATURES, Model, Pack, Packed, Packets, Quality, Store, Subtraction, examine};
 use apache_avro::types::Value;
 use common::Random;
 use ndarray::Array2;
@@ -70,6 +70,7 @@ fn exposure(sources: &[Source], shift: [f64; 2], mjd: f64, seed: u64) -> Exposur
         }),
         suspect: None,
         rays_marked: true,
+        scatter: None,
         noise: Noise::Error(variance.mapv(|v| v.sqrt() as f32)),
         wcs: Wcs::Fits(Box::new(
             skydiff::Wcs::from_header(&Header::new(&header)).unwrap(),
@@ -315,4 +316,72 @@ fn a_star_that_changes_is_found_where_it_is() {
         "{found:?} for {change}"
     );
     assert!(found.flux > 5.0 * found.error);
+}
+
+#[test]
+fn an_image_with_poor_coordinates_takes_those_of_a_reference() {
+    let earlier = field();
+    let at = [300.0, 420.0];
+    let now = [earlier.as_slice(), &[(at, 6000.0, WIDTH)]].concat();
+    let mut science = exposure(&now, [0.0; 2], 61_375.0, 70);
+    let sky = science.wcs.sky(at);
+    // A pixel away in the middle, and half of one more at the edges.
+    let header = format!(
+        "CTYPE1  = 'RA---TAN'\nCTYPE2  = 'DEC--TAN'\nCRVAL1  = 150.0\nCRVAL2  = 2.0\n\
+         CRPIX1  = 321.8\nCRPIX2  = 320.4\nCD1_1   = -{}\nCD2_2   = {PIXEL}\nCD1_2   = {}\n",
+        PIXEL * 1.0015,
+        PIXEL * 0.0015
+    );
+    let wcs = skydiff::Wcs::from_header(&Header::new(&header)).unwrap();
+    science.wcs = Wcs::Fits(Box::new(wcs));
+    let model = model();
+    let name = "r0104903003001002001_0004_wfi07_f158";
+    let off = |pack: &Pack| {
+        let near = |c: &&alerts::Candidate| (c.at[0] - at[0]).hypot(c.at[1] - at[1]) < 0.3;
+        let found = pack.header.candidates.iter().find(near).unwrap().sky;
+        (found[0] - sky[0]).hypot(found[1] - sky[1]) / PIXEL
+    };
+    let own = pack(&science, &earlier, name, &model);
+    science.scatter = Some(0.2);
+    let better = pack(&science, &earlier, name, &model);
+    assert!(off(&own) > 0.7 && off(&better) < 0.1);
+    assert!(better.header.candidates.len() <= own.header.candidates.len() + 2);
+}
+
+#[test]
+fn references_with_poor_coordinates_do_not_move_an_image() {
+    let earlier = field();
+    let at = [300.0, 420.0];
+    let now = [earlier.as_slice(), &[(at, 6000.0, WIDTH)]].concat();
+    let science = exposure(&now, [0.0; 2], 61_375.0, 80);
+    let name = "r0104903003001002001_0005_wfi07_f158";
+    let mut pack = pack(&science, &earlier, name, &model());
+    let folder = std::env::temp_dir().join(format!("skydiff-placed-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join(format!("{name}.pack"));
+    let sky = science.wcs.sky(at);
+    let mut off = |scatters: &[f64]| {
+        let reference = |(i, scatter): (usize, &f64)| {
+            let north = if *scatter > 0.1 { PIXEL } else { 0.0 };
+            let quality = Quality {
+                expected: 100,
+                found: 100,
+                shift: [0.0; 2],
+                offset: [north, 0.0],
+                scale: 1.0,
+                scatter: Some(*scatter),
+            };
+            (format!("reference {i}"), 61_300.0, quality)
+        };
+        pack.header.references = scatters.iter().enumerate().map(reference).collect();
+        pack.write(&path).unwrap();
+        let mut store = Store::open(&folder.join(format!("{}.sqlite", scatters.len()))).unwrap();
+        store.add(std::slice::from_ref(&path), 0.5).unwrap();
+        let sources = store.unsent(0.5).unwrap();
+        let off = |s: &alerts::Source| (s.sky[0] - sky[0]).hypot(s.sky[1] - sky[1]) / PIXEL;
+        sources.iter().map(off).fold(f64::MAX, f64::min)
+    };
+    assert!(off(&[0.2]) < 0.1);
+    assert!(off(&[0.2, 0.01, 0.2]) < 0.1);
+    std::fs::remove_dir_all(&folder).unwrap();
 }

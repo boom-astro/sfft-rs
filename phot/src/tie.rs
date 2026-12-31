@@ -1,4 +1,5 @@
 use crate::exposure::Exposure;
+use crate::psf::solve3;
 use crate::sky::median;
 
 /// The farthest that two images' coordinates may be apart, in pixels.
@@ -13,6 +14,81 @@ const FEW: usize = 20;
 const LUCK: [f64; 2] = [5.0, 3.0];
 /// This many stars measured in both images place them better than all sources.
 const PRECISE: usize = 5;
+/// This many also tell how the shift changes across the image.
+const SLOPED: usize = 30;
+/// Stars this many times farther from the others than usual are not the same.
+const APART: f64 = 4.5;
+
+/// A position, and by how much a star there is off.
+type Seen = ([f64; 2], [f64; 2]);
+
+/// How far the sky is from where an image's coordinates place it, in pixels `[y, x]`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Shift {
+    middle: [f64; 2],
+    /// At the middle, and the change per pixel along y and x.
+    parts: [[f64; 3]; 2],
+}
+
+impl Shift {
+    /// The same everywhere.
+    pub fn even([y, x]: [f64; 2]) -> Shift {
+        Shift {
+            middle: [0.0; 2],
+            parts: [[y, 0.0, 0.0], [x, 0.0, 0.0]],
+        }
+    }
+
+    /// The one closest to these at their positions, without those far from most others.
+    fn through(mut seen: Vec<Seen>, middle: [f64; 2]) -> Option<Shift> {
+        loop {
+            if seen.len() < SLOPED {
+                return None;
+            }
+            let (mut a, mut b) = ([[0.0; 3]; 3], [[0.0; 3]; 2]);
+            for (at, v) in &seen {
+                let terms = [1.0, at[0] - middle[0], at[1] - middle[1]];
+                for i in 0..3 {
+                    (0..3).for_each(|j| a[i][j] += terms[i] * terms[j]);
+                    (0..2).for_each(|k| b[k][i] += terms[i] * v[k]);
+                }
+            }
+            let parts = [solve3(a, b[0])?, solve3(a, b[1])?];
+            let shift = Shift { middle, parts };
+            let far = |(at, v): &Seen| distance(*v, shift.at(*at));
+            let typical = median(&mut seen.iter().map(far).collect::<Vec<_>>());
+            let all = seen.len();
+            seen.retain(|one| far(one) <= APART * typical);
+            if seen.len() == all {
+                return Some(shift);
+            }
+        }
+    }
+
+    /// Whether stars told how it changes across the image.
+    pub fn is_sloped(&self) -> bool {
+        self.parts
+            .iter()
+            .any(|[_, dy, dx]| *dy != 0.0 || *dx != 0.0)
+    }
+
+    pub fn at(&self, at: [f64; 2]) -> [f64; 2] {
+        let from = difference(at, self.middle);
+        self.parts
+            .map(|[v, dy, dx]| v + dy * from[0] + dx * from[1])
+    }
+
+    /// Where the sky is that the coordinates place here.
+    pub fn there(&self, at: [f64; 2]) -> [f64; 2] {
+        let shift = self.at(at);
+        [at[0] + shift[0], at[1] + shift[1]]
+    }
+
+    /// Where the coordinates place the sky that is here. The shift hardly changes on the way.
+    pub fn back(&self, at: [f64; 2]) -> [f64; 2] {
+        difference(at, self.at(at))
+    }
+}
 
 /// How the stars of one image compare with those of another.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -25,9 +101,8 @@ pub struct Tie {
     /// How many of the brightest sources would be found in any other place, if those were
     /// compared; many of them can be cosmic rays.
     pub chance: Option<f64>,
-    /// Where the second image has them, less where its coordinates place them,
-    /// in pixels `[y, x]`.
-    pub shift: [f64; 2],
+    /// Where the second image has them, less where its coordinates place them.
+    pub shift: Shift,
     /// Their flux in the second image over that in the first, and the number of
     /// stars that tell: those fit to be measured in both.
     pub ratio: Option<(f64, usize)>,
@@ -106,20 +181,36 @@ impl Tie {
             let pts = near_votes(shift);
             shift = middle(&pts);
         }
-        let found = near_votes(shift).len();
+        let mut found = near_votes(shift).len();
 
-        let (shifts, mut ratios): (Vec<[f64; 2]>, Vec<f64>) = stars
-            .iter()
-            .flat_map(|(at, flux)| {
-                second
-                    .stars
-                    .iter()
-                    .map(move |star| (difference(star.at, *at), star.flux / flux))
-            })
-            .filter(|(v, _)| distance(*v, shift) < SAME)
-            .unzip();
-        if shifts.len() >= PRECISE {
-            shift = middle(&shifts);
+        let same = |shift: Shift| -> (Vec<Seen>, Vec<f64>) {
+            let pairs = stars.iter().flat_map(|(at, flux)| {
+                let there = second.stars.iter();
+                there.map(move |star| ((*at, difference(star.at, *at)), star.flux / flux))
+            });
+            let pairs = pairs.filter(|((at, v), _)| distance(*v, shift.at(*at)) < SAME);
+            pairs.unzip()
+        };
+        let (mut seen, mut ratios) = same(Shift::even(shift));
+        if seen.len() >= PRECISE {
+            shift = middle(&seen.iter().map(|one| one.1).collect::<Vec<_>>());
+        }
+        let mut shift = Shift::even(shift);
+        let size = [second.shape.0, second.shape.1].map(|n| (n as f64 - 1.0) / 2.0);
+        for _ in 0..3 {
+            let Some(better) = Shift::through(seen.clone(), size) else {
+                break;
+            };
+            shift = better;
+            (seen, ratios) = same(shift);
+            let here = |at: &[f64; 2]| {
+                let there = shift.there(*at);
+                let first = sorted_sources.partition_point(|s| s[0] <= there[0] - SAME);
+                let near = sorted_sources[first..].iter();
+                let near = near.take_while(|s| s[0] < there[0] + SAME);
+                near.filter(|s| distance(**s, there) < SAME).count()
+            };
+            found = placed.iter().map(here).sum();
         }
         let typical = median(&mut ratios);
         ratios.retain(|r| (r / typical).ln().abs() < STEADY);
@@ -182,6 +273,33 @@ fn best_shift(votes: &mut [[f64; 2]]) -> Option<[f64; 2]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stars_tell_how_a_shift_changes_across_an_image() {
+        let truth = Shift {
+            middle: [500.0; 2],
+            parts: [[0.9, 2e-4, -1e-4], [-0.3, 0.0, 3e-4]],
+        };
+        let place = |i: usize| [(i % 10) as f64 * 100.0, (i / 10) as f64 * 100.0];
+        let seen = |i: usize| {
+            let mut v = truth.at(place(i));
+            v[0] += if i.is_multiple_of(9) {
+                0.4
+            } else {
+                0.01 * (i as f64).sin()
+            };
+            (place(i), v)
+        };
+        let found = Shift::through((0..100).map(seen).collect(), [500.0; 2]).unwrap();
+        for at in [[0.0, 0.0], [1000.0, 0.0], [300.0, 900.0]] {
+            assert!(distance(found.at(at), truth.at(at)) < 0.01, "{found:?}");
+            assert!(distance(found.back(found.there(at)), at) < 1e-3);
+        }
+        assert_eq!(
+            Shift::through((0..20).map(seen).collect(), [500.0; 2]),
+            None
+        );
+    }
 
     #[test]
     fn equal_vote_clusters_pick_smallest_shift() {
