@@ -14,8 +14,6 @@ const LEAST: usize = 20;
 const STEP: usize = 16;
 /// Where the first of them starts, in pixels from the star.
 const START: usize = 16;
-/// Where the light along a spike is measured, each time to twice as far.
-const STARTS: [usize; 3] = [START, 2 * START, 4 * START];
 /// How far to the sides of a spike to look, and which part of that has none of its light.
 const ACROSS: isize = 24;
 const BESIDE: isize = 16;
@@ -61,9 +59,15 @@ pub fn find(image: ArrayView2<f32>, noise: f64, spikes: &Spikes) -> Array2<bool>
         .filter_map(|star| {
             let near = (-TRIES..=TRIES).flat_map(|y| (-TRIES..=TRIES).map(move |x| [y, x]));
             let near = near.map(|d| [star[0] + 2.0 * d[0] as f64, star[1] + 2.0 * d[1] as f64]);
-            let seen = near.map(|at| (contrast(image, noise, at, spikes), at));
-            let (light, at) = seen.max_by(|a, b| a.0.total_cmp(&b.0))?;
-            (light > 0.0).then(|| {
+            let most = |loose: f64| {
+                let seen = near
+                    .clone()
+                    .map(|at| (contrast(image, noise, at, spikes, loose), at));
+                let best = seen.max_by(|a, b| a.0.total_cmp(&b.0));
+                best.filter(|(light, _)| *light > 0.0)
+            };
+            // Turned spikes tell less well where the star is.
+            most(0.0).or_else(|| most(spikes.loose)).map(|(_, at)| {
                 let directions = spikes.directions.iter();
                 let angles = directions.map(|d| brightest(image, at, *d, spikes.loose));
                 let marks = angles.map(|angle| spike(image, noise, at, angle, spikes.fades));
@@ -104,7 +108,8 @@ fn angles(direction: f64, loose: f64) -> impl Iterator<Item = f64> {
 /// The angle near a direction with the most light.
 fn brightest(image: ArrayView2<f32>, from: [f64; 2], direction: f64, loose: f64) -> f64 {
     let light = |angle: f64| -> f64 {
-        let levels = STARTS.map(|start| level(image, from, angle, start));
+        // Nearer to the star all these angles are on the spike.
+        let levels = [2 * START, 4 * START].map(|start| level(image, from, angle, start));
         levels.iter().filter(|v| !v.is_nan()).sum()
     };
     let lit = angles(direction, loose).map(|angle| (light(angle), angle));
@@ -114,11 +119,17 @@ fn brightest(image: ArrayView2<f32>, from: [f64; 2], direction: f64, loose: f64)
 
 /// How much brighter the light around a position is along the spikes than between them, if
 /// it is in enough of them, as it is around a star but not in a galaxy.
-fn contrast(image: ArrayView2<f32>, noise: f64, from: [f64; 2], spikes: &Spikes) -> f64 {
+fn contrast(
+    image: ArrayView2<f32>,
+    noise: f64,
+    from: [f64; 2],
+    spikes: &Spikes,
+    loose: f64,
+) -> f64 {
     let at = |start: usize| {
         let level = |angle: f64| level(image, from, angle, start);
         let more = spikes.directions.iter().filter_map(|d| {
-            let light = angles(*d, spikes.loose).map(level).fold(f64::NAN, f64::max);
+            let light = angles(*d, loose).map(level).fold(f64::NAN, f64::max);
             let between = level(d - spikes.between).max(level(d + spikes.between));
             (light > FAINT * noise + MORE * between.max(0.0)).then_some(light - between)
         });
@@ -128,7 +139,10 @@ fn contrast(image: ArrayView2<f32>, noise: f64, from: [f64; 2], spikes: &Spikes)
         }
         more.iter().sum()
     };
-    STARTS.map(at).into_iter().fold(0.0, f64::max)
+    [START, 2 * START, 4 * START]
+        .map(at)
+        .into_iter()
+        .fold(0.0, f64::max)
 }
 
 /// The middles of groups of bright pixels, with the saturated ones inside.
