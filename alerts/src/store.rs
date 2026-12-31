@@ -425,7 +425,9 @@ impl Store {
         drop(shown);
         let objects = places(&work, &sources)?;
         let names: HashMap<&str, i64> = images.iter().map(|i| (&*i.name, i.id)).collect();
-        // The flux of each object, by its place in the list, in each image.
+        // Pass 1: measure ONLY compact forced fluxes (16 bytes/entry, no `pack.shares()` or
+        // heap-allocated `Past` vectors) for all objects. `Past` is only needed for the small
+        // fraction of `kept` objects after `conclude`.
         let fluxes = |(k, image): (usize, &Stored)| {
             let here = |spot: &Spot| separation(spot.at, image.middle) < REACH;
             let own = objects.iter().enumerate().filter(|(_, spot)| here(spot));
@@ -433,29 +435,34 @@ impl Store {
             if own.is_empty() {
                 return Ok(Vec::new());
             }
-            let measured = measure(image, &spots, &names)?;
-            let of = |(o, measured): (usize, Option<Measured>)| {
-                let Measured { forced, past } = measured?;
+            let measured = measure_fluxes(image, &spots)?;
+            let of = |(o, forced): (usize, Option<Forced>)| {
+                let forced = forced?;
                 let flux = [forced.flux, forced.error].map(|v| v as f32);
-                Some((o as u32, k as u32, flux, past))
+                Some((o as u32, k as u32, flux))
             };
             Ok(own.into_iter().zip(measured).filter_map(of).collect())
         };
-        let fluxes = images.par_iter().enumerate().map(fluxes);
-        let fluxes =
-            fluxes.collect::<Result<Vec<Vec<(u32, u32, [f32; 2], Option<Past>)>>, Error>>()?;
-        let mut fluxes: Vec<_> = fluxes.into_iter().flatten().collect();
-        fluxes.par_sort_unstable_by_key(|(object, image, ..)| (*object, *image));
+        let per_image = images.par_iter().enumerate().map(fluxes);
+        let per_image = per_image.collect::<Result<Vec<Vec<(u32, u32, [f32; 2])>>, Error>>()?;
+        let total_fluxes: usize = per_image.iter().map(Vec::len).sum();
+        let mut fluxes = Vec::with_capacity(total_fluxes);
+        for chunk in per_image {
+            fluxes.extend(chunk);
+        }
+        fluxes.par_sort_unstable_by_key(|&(object, image, _)| (object, image));
         sources.sort_unstable_by_key(|(id, object)| (*object, *id));
         let mut here = 0;
+        let mut kept_objects: Vec<(i64, u32, usize, usize)> = Vec::new();
         for of_object in sources.chunk_by(|a, b| a.1 == b.1) {
             let id = of_object[0].1;
             let o = objects.partition_point(|spot| spot.id < id) as u32;
             let first = fluxes.partition_point(|f| f.0 < o);
             let number = fluxes[first..].partition_point(|f| f.0 == o);
-            let fluxes = &fluxes[first..first + number];
-            let points = fluxes.iter();
-            let points = points.map(|(_, k, flux, _)| (&images[*k as usize], flux.map(f64::from)));
+            let obj_fluxes = &fluxes[first..first + number];
+            let points = obj_fluxes
+                .iter()
+                .map(|&(_, k, flux)| (&images[k as usize], flux.map(f64::from)));
             let mut kept = false;
             for (id, _) in of_object {
                 let source = source(&work, *id)?;
@@ -468,11 +475,54 @@ impl Store {
                 }
             }
             if kept {
-                let mut put = work.prepare_cached(FLUX)?;
+                kept_objects.push((id, o, first, number));
+            }
+        }
+        // Pass 2: compute `pack.shares()` / `Past` ONLY for `kept` objects on images where
+        // `spot.first <= image.mjd`, avoiding both OOM (~50x less RAM) and unnecessary disk I/O.
+        if !kept_objects.is_empty() {
+            let mut per_image_queries: Vec<Vec<(u32, Spot)>> = vec![Vec::new(); images.len()];
+            for &(_, o, first, number) in &kept_objects {
+                let spot = objects[o as usize];
+                for &(_, k, _) in &fluxes[first..first + number] {
+                    if spot.first <= images[k as usize].mjd {
+                        per_image_queries[k as usize].push((o, spot));
+                    }
+                }
+            }
+            let past_per_image: Vec<Vec<((u32, u32), Past)>> = per_image_queries
+                .into_par_iter()
+                .enumerate()
+                .map(|(k, queries)| {
+                    if queries.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    let image = &images[k];
+                    let back = image.offset.map(|v| -v);
+                    let places: Vec<[f64; 2]> =
+                        queries.iter().map(|(_, s)| moved(s.at, back)).collect();
+                    let pack = Packed::open(&image.pack)?;
+                    let shares = pack.shares(&places)?;
+                    let mut out = Vec::with_capacity(queries.len());
+                    for ((o, spot), share) in queries.into_iter().zip(shares) {
+                        if let Some(share) = share {
+                            let past = Past::new(pack.references(), &share, spot.first, &names);
+                            out.push(((o, k as u32), past));
+                        }
+                    }
+                    Ok(out)
+                })
+                .collect::<Result<Vec<_>, Error>>()?;
+            let past_map: HashMap<(u32, u32), Past> =
+                past_per_image.into_iter().flatten().collect();
+            let mut put = work.prepare_cached(FLUX)?;
+            for (id, o, first, number) in kept_objects {
                 let mut known = HashMap::new();
-                for ((image, [flux, error]), (.., past)) in points.zip(fluxes) {
-                    let held = match past {
-                        Some(past) => past.held(error, |id| Ok(known.get(&id).copied()))?,
+                for &(_, k, flux) in &fluxes[first..first + number] {
+                    let image = &images[k as usize];
+                    let [flux, error] = flux.map(f64::from);
+                    let held = match past_map.get(&(o, k)) {
+                        Some(past) => past.held(error, |img_id| Ok(known.get(&img_id).copied()))?,
                         None => None,
                     };
                     if let Some(held) = &held {
@@ -907,6 +957,14 @@ struct Held {
     /// The error of the object's whole flux, and the part of it from the references.
     error: f64,
     base: f64,
+}
+
+/// Measures only forced fluxes of objects in an image, without loading reference shares.
+fn measure_fluxes(image: &Stored, spots: &[Spot]) -> Result<Vec<Option<Forced>>, Error> {
+    let back = image.offset.map(|v| -v);
+    let places: Vec<[f64; 2]> = spots.iter().map(|spot| moved(spot.at, back)).collect();
+    let pack = Packed::open(&image.pack)?;
+    pack.fluxes(&places)
 }
 
 /// Measures objects in an image. `images` has the numbers of the others.
