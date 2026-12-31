@@ -17,6 +17,9 @@ const COVERED: f64 = 0.5;
 pub struct Shape {
     /// For each position within a pixel, in units of `PHASE`.
     stamps: Array2<Array2<f64>>,
+    /// The same stamps pre-multiplied by the radial smoothstep taper, in `f32`,
+    /// for fast rendering in [`add`](Self::add).
+    tapered: Array2<Array2<f32>>,
     /// How many pixels a stamp reaches from its middle.
     reach: usize,
     pub scale: f64,
@@ -50,13 +53,28 @@ impl Shape {
     pub fn new(psf: &Psf) -> Shape {
         let side = 2 * PHASES + 1;
         let phase = |i: usize| (i as f64 - PHASES as f64) * PHASE;
-        let stamps: Vec<Array2<f64>> = (0..side * side)
+        let reach = psf.reach();
+        let end = reach as f64;
+        let (stamps, tapered): (Vec<Array2<f64>>, Vec<Array2<f32>>) = (0..side * side)
             .into_par_iter()
-            .map(|i| psf.stamp([phase(i / side), phase(i % side)]))
-            .collect();
+            .map(|i| {
+                let off = [phase(i / side), phase(i % side)];
+                let stamp = psf.stamp(off);
+                let tap = Array2::from_shape_fn(stamp.dim(), |(y, x)| {
+                    let dy = y as f64 - end - off[0];
+                    let dx = x as f64 - end - off[1];
+                    let share = (2.0 * (1.0 - (dy * dy + dx * dx).sqrt() / end)).clamp(0.0, 1.0);
+                    let share = share * share * (3.0 - 2.0 * share);
+                    (share * stamp[[y, x]]) as f32
+                });
+                (stamp, tap)
+            })
+            .unzip();
         Shape {
             stamps: Array2::from_shape_vec((side, side), stamps).expect("one stamp for each phase"),
-            reach: psf.reach(),
+            tapered: Array2::from_shape_vec((side, side), tapered)
+                .expect("one tapered stamp for each phase"),
+            reach,
             scale: psf.scale(),
         }
     }
@@ -126,34 +144,66 @@ impl Shape {
         let near = at.map(|v| v.round() as isize);
         let offset = [at[0] - near[0] as f64, at[1] - near[1] as f64];
         let reach = self.reach as isize;
-        let end = self.reach as f64;
         let (ny, nx) = image.dim();
         let on = |middle: isize, n: usize| {
             let clamp = |v: isize| v.clamp(0, n as isize) as usize;
             clamp(middle - reach)..clamp(middle + reach + 1)
         };
         let columns = on(near[1], nx);
+        if columns.is_empty() {
+            return;
+        }
+        let rows = on(near[0], ny);
+        if rows.is_empty() {
+            return;
+        }
         let on_stamp = |v: usize, middle: isize| (v as isize - middle + reach) as usize;
         let first = on_stamp(columns.start, near[1]);
-        let parts = self.around(offset).0;
-        for y in on(near[0], ny) {
-            let row = on_stamp(y, near[0]);
-            let part = s![row, first..first + columns.len()];
-            let [a, b, c, d] = parts.map(|(stamp, _)| stamp.slice(part));
-            let shares = parts.map(|(_, share)| share);
-            let dy = row as f64 - end - offset[0];
-            let left = first as f64 - end - offset[1];
-            let mut out = image.slice_mut(s![y, columns.clone()]);
-            let out = out.as_slice_mut().expect("a row is in one piece");
-            let [a, b, c, d] =
-                [&a, &b, &c, &d].map(|v| v.as_slice().expect("a row is in one piece"));
-            for (k, out) in out.iter_mut().enumerate() {
-                let dx = left + k as f64;
-                let share = (2.0 * (1.0 - (dy * dy + dx * dx).sqrt() / end)).clamp(0.0, 1.0);
-                let share = share * share * (3.0 - 2.0 * share);
-                let light =
-                    shares[0] * a[k] + shares[1] * b[k] + shares[2] * c[k] + shares[3] * d[k];
-                *out += (flux * share * light) as f32;
+        let part = |v: f64| {
+            let v = (v / PHASE + PHASES as f64).clamp(0.0, 2.0 * PHASES as f64);
+            let first = (v as usize).min(2 * PHASES - 1);
+            (first, v - first as f64)
+        };
+        let ((i, v), (j, u)) = (part(offset[0]), part(offset[1]));
+        let w00 = (flux * (1.0 - v) * (1.0 - u)) as f32;
+        let w01 = (flux * (1.0 - v) * u) as f32;
+        let w10 = (flux * v * (1.0 - u)) as f32;
+        let w11 = (flux * v * u) as f32;
+        let s00 = &self.tapered[[i, j]];
+        let s01 = &self.tapered[[i, j + 1]];
+        let s10 = &self.tapered[[i + 1, j]];
+        let s11 = &self.tapered[[i + 1, j + 1]];
+        let stamp_stride = s00.ncols();
+        let img_stride = nx;
+        let len = columns.len();
+        let a_all = s00.as_slice().expect("a stamp is contiguous");
+        let b_all = s01.as_slice().expect("a stamp is contiguous");
+        let c_all = s10.as_slice().expect("a stamp is contiguous");
+        let d_all = s11.as_slice().expect("a stamp is contiguous");
+        if let Some(img_all) = image.as_slice_mut() {
+            for y in rows {
+                let s_off = on_stamp(y, near[0]) * stamp_stride + first;
+                let i_off = y * img_stride + columns.start;
+                let a = &a_all[s_off..s_off + len];
+                let b = &b_all[s_off..s_off + len];
+                let c = &c_all[s_off..s_off + len];
+                let d = &d_all[s_off..s_off + len];
+                let out = &mut img_all[i_off..i_off + len];
+                for k in 0..len {
+                    out[k] += w00 * a[k] + w01 * b[k] + w10 * c[k] + w11 * d[k];
+                }
+            }
+        } else {
+            for y in rows {
+                let s_off = on_stamp(y, near[0]) * stamp_stride + first;
+                let a = &a_all[s_off..s_off + len];
+                let b = &b_all[s_off..s_off + len];
+                let c = &c_all[s_off..s_off + len];
+                let d = &d_all[s_off..s_off + len];
+                let mut out = image.slice_mut(s![y, columns.clone()]);
+                for (k, out) in out.iter_mut().enumerate() {
+                    *out += w00 * a[k] + w01 * b[k] + w10 * c[k] + w11 * d[k];
+                }
             }
         }
     }
@@ -262,20 +312,76 @@ impl Shape {
         last
     }
 
+    /// Fits flux at a fixed position against two variance maps in a single pass
+    /// (reusing sky and PSF evaluation), returning `(flux, error_a, error_b)`.
+    pub(crate) fn fit_pair_errors(
+        &self,
+        image: ArrayView2<f32>,
+        var_a: ArrayView2<f32>,
+        var_b: ArrayView2<f32>,
+        at: [f64; 2],
+    ) -> Option<(f64, f64, f64)> {
+        let sky = self.sky(image, at);
+        let half = (FIT * self.scale).round() as isize;
+        let pixel = at.map(f64::round);
+        let offset = [at[0] - pixel[0], at[1] - pixel[1]];
+        let here = self.around(offset);
+        let (mut b0_a, mut cov_a, mut noise_a) = (0.0, 0.0, 0.0);
+        let (mut cov_b, mut noise_b, mut all) = (0.0, 0.0, 0.0);
+        for sy in -half..=half {
+            let py = usize::try_from(pixel[0] as isize + sy).ok();
+            let stamp_y = self.reach.wrapping_add_signed(sy);
+            for sx in -half..=half {
+                let stamp_x = self.reach.wrapping_add_signed(sx);
+                let light = here.light((stamp_y, stamp_x));
+                let l2 = light * light;
+                all += l2;
+                let Some(p) = py.zip(usize::try_from(pixel[1] as isize + sx).ok()) else {
+                    continue;
+                };
+                let Some(&v) = image.get(p) else { continue };
+                if !v.is_finite() {
+                    continue;
+                }
+                let va = var_a[p];
+                if va > 0.0 {
+                    b0_a += light * (f64::from(v) - sky);
+                    cov_a += l2;
+                    noise_a += l2 * f64::from(va);
+                }
+                let vb = var_b[p];
+                if vb > 0.0 {
+                    cov_b += l2;
+                    noise_b += l2 * f64::from(vb);
+                }
+            }
+        }
+        if cov_a < COVERED * all || cov_b < COVERED * all {
+            return None;
+        }
+        Some((b0_a / cov_a, noise_a.sqrt() / cov_a, noise_b.sqrt() / cov_b))
+    }
+
     /// The level between two distances from a position.
     fn sky(&self, image: ArrayView2<f32>, at: [f64; 2]) -> f64 {
         let [inner, outer] = SKY.map(|r| r * self.scale);
+        let (inner2, outer2) = (inner * inner, outer * outer);
         let ends = |i: usize, n: usize| {
             let on = |v: f64| v.clamp(0.0, n as f64) as usize;
             on(at[i] - outer)..on(at[i] + outer + 1.0)
         };
         let mut values = Vec::new();
         for y in ends(0, image.nrows()) {
+            let dy = y as f64 - at[0];
+            let dy2 = dy * dy;
             for x in ends(1, image.ncols()) {
-                let r = (y as f64 - at[0]).hypot(x as f64 - at[1]);
-                let v = image[[y, x]];
-                if (inner..outer).contains(&r) && v.is_finite() {
-                    values.push(v);
+                let dx = x as f64 - at[1];
+                let r2 = dy2 + dx * dx;
+                if r2 >= inner2 && r2 < outer2 {
+                    let v = image[[y, x]];
+                    if v.is_finite() {
+                        values.push(v);
+                    }
                 }
             }
         }
