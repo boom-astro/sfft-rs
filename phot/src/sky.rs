@@ -3,6 +3,8 @@ use rayon::prelude::*;
 
 const CLIP: f64 = 3.0;
 const CLIPS: usize = 10;
+/// The most that the sky's noise is above that of its electrons.
+const ABOVE: f64 = 1.1;
 
 /// The brightness of the sky and its noise, measured in cells of the image.
 pub struct Sky {
@@ -84,6 +86,20 @@ impl Sky {
                     }
                 },
             );
+    }
+
+    /// Limits the noise to what the electrons of the sky explain, at `gain` of them per
+    /// unit and with `read` more from reading a pixel. Faint stars that nobody sees
+    /// scatter a crowded sky more, but a subtraction takes them away. A sky below its
+    /// scatter was subtracted before, and its electrons are not known.
+    pub fn limit_noise(&mut self, gain: f64, read: f64) {
+        for ((y, x), noise) in self.noise.indexed_iter_mut() {
+            // The level has two more cells on every side.
+            let level = self.level[[y + 2, x + 2]];
+            if level > *noise {
+                *noise = noise.min(ABOVE * (gain * level + read * read).sqrt() / gain);
+            }
+        }
     }
 
     /// The error of every pixel of an image without its sky: that of the sky, and of
@@ -246,6 +262,37 @@ mod tests {
             let mean = left.iter().sum::<f64>() / left.len() as f64;
             assert!(mean.abs() < 0.015, "{mean} left at {y}, {x}");
         }
+    }
+
+    #[test]
+    fn unseen_stars_do_not_count_as_noise() {
+        // Four electrons per unit, so that the noise of the sky is 10.
+        let (gain, sky) = (4.0, 400.0);
+        let mut image = Array2::from_shape_fn((256, 256), |(y, x)| {
+            let noise = ((y * 7919 + x * 104_729) % 1000) as f32 / 1000.0 - 0.5;
+            sky + 10.0 * 12_f32.sqrt() * noise
+        });
+        let mut quiet = Sky::measure(image.view(), 128);
+        let before = quiet.noise([0, 0], (256, 256));
+        quiet.limit_noise(gain, 0.0);
+        assert_eq!(quiet.noise([0, 0], (256, 256)), before);
+        let mut without_sky = Sky::measure(image.mapv(|v| v - sky).view(), 128);
+        without_sky.limit_noise(gain, 0.0);
+        let after = without_sky.noise([0, 0], (256, 256));
+        assert!((after / before - 1.0).abs() < 1e-3, "{after}, {before}");
+        for i in 0..6000 {
+            let (y, x) = (i * 7919 % 255, i * 104_729 % 253);
+            let mut star = image.slice_mut(ndarray::s![y..y + 2, x..x + 2]);
+            star += (i % 7) as f32 * 8.0;
+        }
+        let mut crowded = Sky::measure(image.view(), 128);
+        let before = crowded.noise([0, 0], (256, 256));
+        crowded.limit_noise(gain, 0.0);
+        let after = crowded.noise([0, 0], (256, 256));
+        assert!(
+            before > 15.0 && (10.0..12.0).contains(&after),
+            "{before}, {after}"
+        );
     }
 
     #[test]
