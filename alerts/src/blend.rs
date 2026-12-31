@@ -43,9 +43,19 @@ impl Blend {
                 });
                 let v = new([y as f64 * part, x as f64 * part]);
                 for i in 0..TAPS {
-                    b[i] += taps[i] * v;
-                    (0..TAPS).for_each(|j| a[i][j] += taps[i] * taps[j]);
+                    let ti = taps[i];
+                    b[i] += ti * v;
+                    for j in i..TAPS {
+                        a[i][j] += ti * taps[j];
+                    }
                 }
+            }
+        }
+        for i in 0..TAPS {
+            let (before, after) = a.split_at_mut(i + 1);
+            let row = &before[i];
+            for (offset, dst) in after.iter_mut().enumerate() {
+                dst[i] = row[i + 1 + offset];
             }
         }
         let hold = HOLD * a[TAPS / 2][TAPS / 2];
@@ -62,26 +72,82 @@ impl Blend {
         let edge = HALF.div_ceil(FINE);
         let (ny, nx) = scene.depth.dim();
         let mut out = Array2::from_elem((ny, nx), f32::NAN);
-        let kernel = self.0.map(|v| v as f32);
+        if ny <= 2 * edge || nx <= 2 * edge {
+            return out;
+        }
+        let kernel: [[f32; ACROSS]; ACROSS] =
+            std::array::from_fn(|j| std::array::from_fn(|k| self.0[j * ACROSS + k] as f32));
+        let depth_slice = scene.depth.as_slice().expect("depth is contiguous");
+        let light_slice = scene.light.as_slice().expect("light is contiguous");
+        let l_nx = scene.light.ncols();
         let rows = out.axis_iter_mut(ndarray::Axis(0)).into_par_iter();
         rows.enumerate()
             .filter(|(y, _)| (edge..ny - edge).contains(y))
             .for_each(|(y, mut row)| {
-                for x in edge..nx - edge {
-                    if scene.depth[[y, x]] > 0.5 {
-                        let taps = kernel.as_chunks::<ACROSS>().0.iter().enumerate();
-                        let along = |(j, taps): (usize, &[f32; ACROSS])| -> f32 {
-                            let taps = taps.iter().enumerate();
-                            taps.map(|(k, v)| {
-                                v * scene.light[[FINE * y + j - HALF, FINE * x + k - HALF]]
-                            })
-                            .sum()
-                        };
-                        row[x] = taps.map(along).sum();
-                    }
-                }
+                let d_row = &depth_slice[y * nx..(y + 1) * nx];
+                let fy = FINE * y - HALF;
+                let l_rows: [&[f32]; ACROSS] =
+                    std::array::from_fn(|j| &light_slice[(fy + j) * l_nx..(fy + j + 1) * l_nx]);
+                let out_slice = row.as_slice_mut().expect("row is contiguous");
+                apply_row(out_slice, d_row, l_rows, &kernel, edge, nx - edge);
             });
         out
+    }
+}
+
+fn apply_row(
+    out_slice: &mut [f32],
+    d_row: &[f32],
+    l_rows: [&[f32]; ACROSS],
+    kernel: &[[f32; ACROSS]; ACROSS],
+    x_start: usize,
+    x_end: usize,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        #[target_feature(enable = "avx2,fma")]
+        fn wide(
+            out_slice: &mut [f32],
+            d_row: &[f32],
+            l_rows: [&[f32]; ACROSS],
+            kernel: &[[f32; ACROSS]; ACROSS],
+            x_start: usize,
+            x_end: usize,
+        ) {
+            apply_row_inner(out_slice, d_row, l_rows, kernel, x_start, x_end);
+        }
+        // SAFETY: the processor has these instructions.
+        return unsafe { wide(out_slice, d_row, l_rows, kernel, x_start, x_end) };
+    }
+    apply_row_inner(out_slice, d_row, l_rows, kernel, x_start, x_end);
+}
+
+#[inline(always)]
+fn apply_row_inner(
+    out_slice: &mut [f32],
+    d_row: &[f32],
+    l_rows: [&[f32]; ACROSS],
+    kernel: &[[f32; ACROSS]; ACROSS],
+    x_start: usize,
+    x_end: usize,
+) {
+    for x in x_start..x_end {
+        if d_row[x] > 0.5 {
+            let lx = FINE * x - HALF;
+            let mut sum = 0.0f32;
+            for j in 0..ACROSS {
+                let lr = &l_rows[j][lx..lx + ACROSS];
+                let kr = &kernel[j];
+                sum += kr[0] * lr[0]
+                    + kr[1] * lr[1]
+                    + kr[2] * lr[2]
+                    + kr[3] * lr[3]
+                    + kr[4] * lr[4]
+                    + kr[5] * lr[5]
+                    + kr[6] * lr[6];
+            }
+            out_slice[x] = sum;
+        }
     }
 }
 
