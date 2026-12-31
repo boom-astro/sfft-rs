@@ -226,7 +226,7 @@ fn shape(detector: &str, band: &str, width: f64) -> Result<Option<Psf>, Error> {
 mod tests {
     use super::*;
     use crate::common::Random;
-    use crate::{Exposure, light_curve};
+    use crate::{Aim, Exposure, light_curve};
 
     #[test]
     fn stripes_go_and_sources_stay() {
@@ -311,7 +311,7 @@ mod tests {
         let old = old.map(|(shift, seed)| Exposure::new(field(None, shift, seed), asked));
         let new = Exposure::new(new, asked).unwrap();
         assert!(new.stars.len() < 5, "{} stars", new.stars.len());
-        let curve = light_curve(&[new], &old.map(Result::unwrap), asked, false);
+        let curve = light_curve(&[new], &old.map(Result::unwrap), asked, Aim::Near);
         let point = curve.points[0].as_ref().unwrap();
         assert!(curve.detected && curve.offset.unwrap() < 0.01, "{curve:?}");
         assert!((point.flux - 200.0).abs() < 3.0 * point.error, "{point:?}");
