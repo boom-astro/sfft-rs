@@ -29,7 +29,7 @@ mod ztf;
 pub use coordinates::{Wcs, separation, unit_vector};
 pub use error::Error;
 pub use exposure::{CatalogStar, Exposure};
-pub use forced::{LeftOut, LightCurve, Point, light_curve};
+pub use forced::{Aim, LeftOut, LightCurve, Point, light_curve};
 pub use image::{Camera, Image, Light, Noise};
 pub use mask::fit_pixels;
 pub use psf::{Psf, solve3};
