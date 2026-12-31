@@ -2,6 +2,7 @@ use std::ops::Range;
 
 use ndarray::parallel::prelude::*;
 use ndarray::{Array2, ArrayView2, Axis, CowArray, Ix2, Zip, s};
+use rayon::prelude::ParallelSlice;
 
 use crate::align::{Interpolation, Mapping};
 use crate::decorrelate::{
@@ -229,8 +230,112 @@ fn shares_left<P: Pixel>(
 }
 
 pub(crate) fn median(values: &mut [f64]) -> Option<f64> {
-    let middle = values.len() / 2;
-    (!values.is_empty()).then(|| *values.select_nth_unstable_by(middle, f64::total_cmp).1)
+    if values.is_empty() {
+        return None;
+    }
+    if values.len() < 32_768 {
+        let middle = values.len() / 2;
+        return Some(*values.select_nth_unstable_by(middle, f64::total_cmp).1);
+    }
+    median_slice(values)
+}
+
+#[inline(always)]
+fn total_order_key(x: f64) -> u64 {
+    let bits = x.to_bits();
+    let mask = ((bits as i64) >> 63) as u64;
+    bits ^ (mask | (1u64 << 63))
+}
+
+/// Exact `f64::total_cmp` median of a read-only slice via parallel 2-stage 11-bit radix
+/// bucketing (avoids copying and single-threaded `select_nth` on large arrays).
+pub(crate) fn median_slice(values: &[f64]) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    let target = values.len() / 2;
+    if values.len() < 32_768 {
+        let mut copy = values.to_vec();
+        return Some(*copy.select_nth_unstable_by(target, f64::total_cmp).1);
+    }
+    const BITS: usize = 11;
+    const BUCKETS: usize = 1 << BITS;
+    const MASK: u64 = (BUCKETS as u64) - 1;
+    const CHUNK: usize = 16_384;
+
+    let hists: Vec<Vec<u32>> = values
+        .par_chunks(CHUNK)
+        .map(|chunk| {
+            let mut h = vec![0u32; BUCKETS];
+            for &v in chunk {
+                h[(total_order_key(v) >> (64 - BITS)) as usize] += 1;
+            }
+            h
+        })
+        .collect();
+    let mut total = [0usize; BUCKETS];
+    for h in hists {
+        for (dst, src) in total.iter_mut().zip(h) {
+            *dst += src as usize;
+        }
+    }
+    let mut prefix = 0usize;
+    let mut b1 = 0usize;
+    for (i, &c) in total.iter().enumerate() {
+        if prefix + c > target {
+            b1 = i;
+            break;
+        }
+        prefix += c;
+    }
+    let rem1 = target - prefix;
+    let b1_u64 = b1 as u64;
+    if total[b1] <= 32_768 {
+        let mut buf: Vec<f64> = values
+            .par_iter()
+            .copied()
+            .filter(|&v| (total_order_key(v) >> (64 - BITS)) == b1_u64)
+            .collect();
+        return Some(*buf.select_nth_unstable_by(rem1, f64::total_cmp).1);
+    }
+
+    let shift2 = 64 - 2 * BITS;
+    let hists2: Vec<Vec<u32>> = values
+        .par_chunks(CHUNK)
+        .map(|chunk| {
+            let mut h = vec![0u32; BUCKETS];
+            for &v in chunk {
+                let k = total_order_key(v);
+                if (k >> (64 - BITS)) == b1_u64 {
+                    h[((k >> shift2) & MASK) as usize] += 1;
+                }
+            }
+            h
+        })
+        .collect();
+    let mut total2 = [0usize; BUCKETS];
+    for h in hists2 {
+        for (dst, src) in total2.iter_mut().zip(h) {
+            *dst += src as usize;
+        }
+    }
+    let mut prefix2 = 0usize;
+    let mut b2 = 0usize;
+    for (i, &c) in total2.iter().enumerate() {
+        if prefix2 + c > rem1 {
+            b2 = i;
+            break;
+        }
+        prefix2 += c;
+    }
+    let rem2 = rem1 - prefix2;
+    let prefix_key = (b1_u64 << BITS) | (b2 as u64);
+    let mut buf: Vec<f64> = values
+        .par_iter()
+        .copied()
+        .filter(|&v| (total_order_key(v) >> shift2) == prefix_key)
+        .collect();
+    Some(*buf.select_nth_unstable_by(rem2, f64::total_cmp).1)
 }
 
 /// The steps of [`subtract_pair`] up to the fit and the subtraction. The noise
