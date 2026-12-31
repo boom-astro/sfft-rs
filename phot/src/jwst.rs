@@ -11,7 +11,7 @@ use skydiff::{Fits, Interpolation};
 
 use crate::psf::scale;
 use crate::sky::median;
-use crate::{Camera, Error, Image, Light, Noise, Psf, Sky, Wcs, spikes};
+use crate::{Camera, Error, Image, Light, Noise, Psf, Sky, Spikes, Wcs, spikes};
 
 /// The flag of pixels that must not be used, and those of pixels hit by a cosmic ray or
 /// saturated during a part of the exposure, whose value comes from the rest.
@@ -31,11 +31,15 @@ const READ: usize = 512;
 const SOURCE: f64 = 2.5;
 /// Nothing is this many times the noise darker than the sky.
 const DARK: f64 = 5.0;
-/// The directions of the spikes of a star, in degrees from the x axis towards the y axis:
-/// six from the edges of the mirrors, and two from a strut of the secondary mirror.
-const SPIKES: [f64; 8] = [30.0, 90.0, 150.0, 210.0, 270.0, 330.0, 0.0, 180.0];
-/// Fewer spikes do not make a star.
-const FEW_SPIKES: usize = 4;
+/// Six from the edges of the mirrors, and two from a strut of the secondary mirror.
+const SPIKES: Spikes = Spikes {
+    directions: &[30.0, 90.0, 150.0, 210.0, 270.0, 330.0, 0.0, 180.0],
+    loose: 0.0,
+    between: 20.0,
+    least: 4,
+    fades: false,
+    halo: true,
+};
 
 /// The shapes of stars that `phot/psf/jwst.py` makes with STPSF.
 static SHAPES: &[u8] = include_bytes!("../psf/jwst.gz");
@@ -87,7 +91,7 @@ pub fn open(mut fits: Fits) -> Result<Image, Error> {
     let mut flat = data.clone();
     sky.subtract(&mut flat);
     level_rows(&mut data, &mut flat, noise);
-    let spikes = spikes::find(flat.view(), noise, &SPIKES.map(f64::to_radians), FEW_SPIKES);
+    let spikes = spikes::find(flat.view(), noise, &SPIKES);
     let least = -(DARK * noise) as f32;
     ndarray::Zip::from(&mut data)
         .and(&flat)
@@ -132,6 +136,8 @@ fn camera(width: f64, pixel: f64) -> Camera {
         interpolation: Interpolation::Bilinear,
         sharp: true,
         dark_defects: true,
+        // They are hidden already.
+        spikes: None,
         farthest: FARTHEST / pixel,
     }
 }
@@ -226,7 +232,7 @@ fn shape(detector: &str, band: &str, width: f64) -> Result<Option<Psf>, Error> {
 mod tests {
     use super::*;
     use crate::common::Random;
-    use crate::{Aim, Exposure, light_curve};
+    use crate::{Aim, Exposure, LeftOut, light_curve};
 
     #[test]
     fn stripes_go_and_sources_stay() {
@@ -316,6 +322,22 @@ mod tests {
         assert!(curve.detected && curve.offset.unwrap() < 0.01, "{curve:?}");
         assert!((point.flux - 200.0).abs() < 3.0 * point.error, "{point:?}");
         assert!(point.error < 14.0 && point.templates == [0, 1], "{point:?}");
+    }
+
+    #[test]
+    fn an_image_without_the_light_of_the_template_does_not_match() {
+        let old = field(None, [0.0; 2], 21);
+        let asked = old.wcs.sky([262.2, 247.6]);
+        let old = Exposure::new(old, asked).unwrap();
+        for (seed, left) in (22..).zip([0.0, -0.1, 0.5]) {
+            let mut new = field(None, [0.0; 2], seed);
+            let noise = field(None, [0.0; 2], seed + 10).data;
+            // What is left of the sources, and the noise of one image.
+            new.data = &new.data * left + (&noise - &field(None, [0.0; 2], 31).data);
+            let new = Exposure::new(new, asked).unwrap();
+            let curve = light_curve(&[new], std::slice::from_ref(&old), asked, Aim::Near);
+            assert_eq!(curve.points[0], Err(LeftOut::NoMatch), "{left}");
+        }
     }
 
     #[test]

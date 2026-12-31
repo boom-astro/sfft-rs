@@ -12,7 +12,7 @@ use skydiff::Interpolation;
 pub use asdf::{Element, File, Node};
 pub use gwcs::Gwcs;
 
-use crate::{Camera, Error, Image, Noise, Wcs};
+use crate::{Camera, Error, Image, Noise, Spikes, Wcs};
 
 /// Flags that leave a pixel usable: persistence, a detected jump, a warm pixel,
 /// low quantum efficiency and an unreliable slope.
@@ -20,6 +20,18 @@ const HARMLESS: u32 = 1 << 5 | JUMP | 1 << 12 | 1 << 13 | 1 << 24;
 const JUMP: u32 = 1 << 2;
 /// Janskys per steradian to nanojanskys per steradian, from megajanskys.
 const NJY_PER_MJY: f64 = 1e15;
+
+/// Two from each of the six struts of the secondary mirror, the same on all detectors.
+const SPIKES: Spikes = Spikes {
+    directions: &[
+        13.3, 47.5, 71.3, 107.4, 131.7, 166.7, 192.9, 227.6, 252.1, 289.0, 313.1, 347.4,
+    ],
+    loose: 3.0,
+    between: 12.0,
+    least: 6,
+    fades: true,
+    halo: false,
+};
 
 const CAMERA: Camera = Camera {
     // Good enough in every filter.
@@ -34,6 +46,7 @@ const CAMERA: Camera = Camera {
     interpolation: Interpolation::Bilinear,
     sharp: true,
     dark_defects: false,
+    spikes: Some(SPIKES),
     // 0.6 arcseconds.
     farthest: 5.5,
 };

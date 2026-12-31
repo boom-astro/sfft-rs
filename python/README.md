@@ -37,6 +37,29 @@ skydiff.find_transients(d, psf)  # also works with this difference
 
 `psfs` takes PSFs that vary over the images, as a grid of stamps for each.
 
+## A reference from another telescope
+
+A deeper survey with finer pixels makes a good reference, such as the DECam coadds of the [Legacy Surveys](https://www.legacysurvey.org/dr10/) for a camera with pixels of 1". `mosaic` puts its tiles on the pixels of the science image:
+
+```python
+import numpy as np
+from astropy.io import fits
+
+
+def tiles():
+    for name in names:  # of the bricks that touch the image
+        image, header = fits.getdata(f"legacysurvey-{name}-image-g.fits.fz", header=True)
+        weight = fits.getdata(f"legacysurvey-{name}-invvar-g.fits.fz")
+        weight = np.where(weight > 0, weight, np.nan)
+        yield np.where(weight > 0, image, np.nan), 1 / weight, header
+
+
+image, variance = skydiff.mosaic(tiles(), science.header, science.image.shape)
+sky_sigma = np.sqrt(np.nanmedian(variance))
+```
+
+The reference then has the pixels of the science image. Subtract what sky is left and measure its PSF, which `mosaic` made wider. The files hold fluxes for a zero point of 22.5, and so does the mosaic. Stars that moved between the two surveys, and very red ones, for which the filters differ, leave light in the difference.
+
 ## Images with few sources
 
 With a few dozen sources or fewer, as in small fields away from the Milky Way, one that changed can pull the fit even though it is repeated. A transient on a galaxy a few times brighter than itself then loses light. When the position is known, leave it out, and compare with a fit that has it:
