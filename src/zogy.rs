@@ -12,7 +12,7 @@ use crate::align::{Interpolation, Mapping};
 use crate::blocks::Blocks;
 use crate::decorrelate::{PROBE, check_kernel, compose, stamp};
 use crate::fourier::{Fft2, Spectrum, Work};
-use crate::pair::{SOURCE_SHARE, check_pair, median};
+use crate::pair::{SOURCE_SHARE, check_pair, median, median_slice};
 use crate::subtract::fill_in_place;
 use crate::system::Factor;
 use crate::{Error, Exposure, Pixel};
@@ -292,8 +292,13 @@ pub fn subtract_zogy<P: Pixel>(
         }
     }
 
-    let mut images: [Array2<P>; 6] =
-        std::array::from_fn(|_| Array2::from_elem(shape, P::from_value(f64::NAN)));
+    let mut images: [Array2<P>; 6] = [0, 1, 2, 3, 4, 5]
+        .into_par_iter()
+        .map(|_| Array2::from_elem(shape, P::from_value(f64::NAN)))
+        .collect::<Vec<_>>()
+        .try_into()
+        .ok()
+        .expect("six output images");
     let mut covered = Array2::<f32>::zeros(shape);
     let [image, variance, seen, flux, error, score] = images.each_mut().map(|v| blocks.cut(v));
     let tiles = (image, variance, seen, flux, error, score);
@@ -1120,37 +1125,46 @@ fn solve(samples: &[Sample]) -> Result<([f64; 4], usize), Error> {
         })
         .collect();
     let scale = median(&mut ratios).unwrap_or(about);
-    let mut scratch: Vec<f64> = samples
+    let diff: Vec<f64> = samples
         .par_iter()
         .map(|s| s.science - scale * s.reference)
         .collect();
-    let background = median(&mut scratch).unwrap_or(0.0);
+    let background = median_slice(&diff).unwrap_or(0.0);
+    drop(diff);
     let mut x = [scale, background, 0.0, 0.0];
     let mut kept = 0;
     let mut off = vec![0.0; samples.len()];
+    let mut weights = vec![0.0; samples.len()];
     for _ in 0..CLIPS {
         let x_cur = x;
-        off.par_iter_mut().zip(samples).for_each(|(o, s)| {
-            let model =
-                s.reference * x_cur[0] + x_cur[1] + s.slope[0] * x_cur[2] + s.slope[1] * x_cur[3];
-            *o = (s.science - model).abs() * s.weight(x_cur[0]).sqrt();
-        });
-        scratch.copy_from_slice(&off);
-        let usual = median(&mut scratch).unwrap_or(0.0);
+        off.par_iter_mut()
+            .zip(weights.par_iter_mut())
+            .zip(samples)
+            .for_each(|((o, w), s)| {
+                let model = s.reference * x_cur[0]
+                    + x_cur[1]
+                    + s.slope[0] * x_cur[2]
+                    + s.slope[1] * x_cur[3];
+                let wt = s.weight(x_cur[0]);
+                *w = wt;
+                *o = (s.science - model).abs() * wt.sqrt();
+            });
+        let usual = median_slice(&off).unwrap_or(0.0);
         let most = (CLIP * 1.4826 * usual).max(f64::MIN_POSITIVE);
         let inv_most = 1.0 / most;
         let partials: Vec<([f64; 16], [f64; 4], usize)> = samples
             .par_chunks(8192)
             .zip(off.par_chunks(8192))
-            .map(|(s_chunk, o_chunk)| {
+            .zip(weights.par_chunks(8192))
+            .map(|((s_chunk, o_chunk), w_chunk)| {
                 let mut m = [0.0; 16];
                 let mut b = [0.0; 4];
                 let mut k = 0usize;
-                for (s, &ov) in s_chunk.iter().zip(o_chunk) {
+                for ((s, &ov), &base_w) in s_chunk.iter().zip(o_chunk).zip(w_chunk) {
                     if ov <= most {
                         let t = ov * inv_most;
                         let u = 1.0 - t * t;
-                        let weight = u * u * s.weight(x_cur[0]);
+                        let weight = u * u * base_w;
                         let row = s.row();
                         let ws = weight * s.science;
                         for i in 0..4 {
@@ -1214,5 +1228,29 @@ mod tests {
         for _ in 0..4 {
             assert_eq!(solve(&samples).unwrap(), first);
         }
+    }
+
+    #[test]
+    fn median_slice_matches_select_nth_for_large_inputs_and_edge_values() {
+        let mut vals: Vec<f64> = (0..100_000usize)
+            .map(|i| {
+                let u = ((i.wrapping_mul(2_654_435_761)) % 10_000) as f64;
+                if i % 7 == 0 {
+                    -u * 1e-3
+                } else if i % 11 == 0 {
+                    0.5 + (i % 1000) as f64 * 1e-6
+                } else {
+                    u * 0.01
+                }
+            })
+            .collect();
+        vals[0] = -0.0;
+        vals[1] = 0.0;
+        vals[2] = f64::NEG_INFINITY;
+        vals[3] = f64::INFINITY;
+        let got = median_slice(&vals).unwrap();
+        let mid = vals.len() / 2;
+        let expected = *vals.select_nth_unstable_by(mid, f64::total_cmp).1;
+        assert_eq!(got.to_bits(), expected.to_bits());
     }
 }

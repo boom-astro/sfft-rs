@@ -349,18 +349,30 @@ impl System {
             return state.sums;
         }
 
+        // Fixed deterministic partition count (independent of thread count) avoids
+        // cloning `columns x columns` per 4096-pixel chunk while keeping bit-exactness.
+        const MAX_PARTS: usize = 32;
+        let n_parts = pixels.len().div_ceil(CHUNK).min(MAX_PARTS);
+        let part_len = pixels.len().div_ceil(n_parts);
         let partials: Vec<Vec<f64>> = pixels
-            .par_chunks(CHUNK)
-            .map_init(init, |state, chunk| {
-                state.sums.fill(0.0);
-                process_chunk(state, chunk);
-                state.sums.clone()
+            .par_chunks(part_len)
+            .map(|part| {
+                let mut state = init();
+                for chunk in part.chunks(CHUNK) {
+                    process_chunk(&mut state, chunk);
+                }
+                state.sums
             })
             .collect();
         let mut sums = vec![0.0; columns * columns];
         for partial in partials {
-            for (a, b) in sums.iter_mut().zip(partial) {
-                *a += b;
+            for col in 0..columns {
+                let base = col * columns;
+                let dst = &mut sums[base + col..base + columns];
+                let src = &partial[base + col..base + columns];
+                for (a, &b) in dst.iter_mut().zip(src) {
+                    *a += b;
+                }
             }
         }
         sums
@@ -1046,5 +1058,14 @@ mod tests {
             let again = system.normal_sums(science.view(), reference.view(), &pixels);
             assert_eq!(first, again);
         }
+        // Independent of Rayon thread count.
+        let run = |threads: usize| {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            pool.install(|| system.normal_sums(science.view(), reference.view(), &pixels))
+        };
+        assert_eq!(run(2), run(6));
     }
 }

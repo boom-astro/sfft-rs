@@ -118,6 +118,45 @@ impl Blocks {
             return self.convolve_at_once(parts);
         }
         let mut out = Array2::from_elem((self.shape[0], self.shape[1]), Q::from_value(0.0));
+        if parts.len() == 1 {
+            let (image, filter) = parts[0];
+            self.cut(&mut out).into_par_iter().for_each_init(
+                || (self.fft.work(), Vec::new()),
+                |(work, spec), (start, mut out)| {
+                    let (out_ny, out_nx) = out.dim();
+                    let ((rows, top), (columns, left)) = self.block_ranges(start);
+                    let sub = image.slice_move(s![rows, columns]);
+                    if sub.iter().all(|v| v.value() == 0.0) {
+                        return;
+                    }
+                    let first = self.lead;
+                    self.fft.convolve_rows_range(
+                        spec,
+                        filter,
+                        work,
+                        top..top + sub.nrows(),
+                        first..first + out_ny,
+                        |y, row| {
+                            let sy = y - top;
+                            row[..left].fill(0.0);
+                            row[left + sub.ncols()..].fill(0.0);
+                            row[left..]
+                                .iter_mut()
+                                .zip(sub.row(sy))
+                                .for_each(|(r, v)| *r = v.value());
+                            true
+                        },
+                        |y, row| {
+                            out.row_mut(y - first)
+                                .iter_mut()
+                                .zip(&row[first..first + out_nx])
+                                .for_each(|(o, v)| *o = Q::from_value(*v));
+                        },
+                    );
+                },
+            );
+            return out;
+        }
         self.cut(&mut out).into_par_iter().for_each_init(
             || (self.fft.work(), Vec::new(), Vec::new()),
             |(work, sum, part), (start, mut out)| {
@@ -219,11 +258,27 @@ impl Blocks {
         mut take: impl FnMut(usize, &[f64]),
     ) {
         let first = self.lead - margin;
-        self.fft.inverse_rows(spectrum, work, |y, row| {
-            if let Some(y) = y.checked_sub(first).filter(|y| *y < ny + 2 * margin) {
-                take(y, &row[first..first + nx + 2 * margin]);
-            }
-        });
+        let out_rows = first..first + ny + 2 * margin;
+        self.fft
+            .inverse_rows_range(spectrum, work, out_rows, |y, row| {
+                take(y - first, &row[first..first + nx + 2 * margin]);
+            });
+    }
+
+    fn block_ranges(
+        &self,
+        start: [usize; 2],
+    ) -> (
+        (std::ops::Range<usize>, usize),
+        (std::ops::Range<usize>, usize),
+    ) {
+        let range = |axis: usize| {
+            let first = start[axis].saturating_sub(self.lead);
+            let last =
+                (start[axis] + [self.fft.n0, self.fft.n1][axis] - self.lead).min(self.shape[axis]);
+            (first..last, first + self.lead - start[axis])
+        };
+        (range(0), range(1))
     }
 
     /// Transforms the block around the pixels from `start` on; false when the
@@ -235,30 +290,22 @@ impl Blocks {
         spectrum: &mut Vec<Complex64>,
         work: &mut Work,
     ) -> bool {
-        // The part of the image under the block, and where it begins there.
-        let range = |axis: usize| {
-            let first = start[axis].saturating_sub(self.lead);
-            let last =
-                (start[axis] + [self.fft.n0, self.fft.n1][axis] - self.lead).min(self.shape[axis]);
-            (first..last, first + self.lead - start[axis])
-        };
-        let ((rows, top), (columns, left)) = (range(0), range(1));
+        let ((rows, top), (columns, left)) = self.block_ranges(start);
         let image = image.slice_move(s![rows, columns]);
         if image.iter().all(|v| v.value() == 0.0) {
             return false;
         }
-        self.fft.forward_rows(spectrum, work, |y, row| {
-            let Some(y) = y.checked_sub(top).filter(|y| *y < image.nrows()) else {
-                return false;
-            };
-            row[..left].fill(0.0);
-            row[left + image.ncols()..].fill(0.0);
-            row[left..]
-                .iter_mut()
-                .zip(image.row(y))
-                .for_each(|(r, v)| *r = v.value());
-            true
-        });
+        self.fft
+            .forward_rows_range(spectrum, work, top..top + image.nrows(), |y, row| {
+                let sy = y - top;
+                row[..left].fill(0.0);
+                row[left + image.ncols()..].fill(0.0);
+                row[left..]
+                    .iter_mut()
+                    .zip(image.row(sy))
+                    .for_each(|(r, v)| *r = v.value());
+                true
+            });
         true
     }
 }
