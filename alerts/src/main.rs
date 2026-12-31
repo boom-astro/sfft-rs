@@ -1,13 +1,14 @@
 //! `skydiff-alerts`: see the README.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
 use alerts::{
-    Archive, Area, Error, Job, Known, Model, Pack, Packed, Packets, Rules, Shelf, Store, Survey,
-    Topic, append, choose, measure, open, plan, read, send, send_each, vary,
+    Archive, Area, Cell, Error, Job, Known, Model, Pack, Packed, Packets, Rules, Shelf, Store,
+    Stored, Survey, Topic, append, choose, measure, open, plan, read, send, send_each, stack, vary,
 };
 use phot::parse_mjd;
 use rayon::prelude::*;
@@ -36,11 +37,19 @@ or, one step at a time:
   skydiff-alerts link STORE PACK...              links what changed to objects
   skydiff-alerts follow STORE EARLIER            gives objects the numbers they have in the
                                               store of an earlier run
-  skydiff-alerts alerts STORE FOLDER [--each] [--kafka FILE] [--topic NAME]
+  skydiff-alerts alerts STORE FOLDER [--each] [--stacks] [--kafka FILE] [--topic NAME]
                                               writes, and sends, alerts for what is likely
                                               to be real: a file for each image, or for
                                               each alert, in a folder for each day, as BOOM
                                               reads them
+to find what is too faint for one image:
+  skydiff-alerts stack STORE FOLDER DAYS [--end MJD] [--within W,E,S,N] [--least N]
+                                              adds up the differences of the images of a
+                                              store over the days before a time, for each
+                                              band and 0.1 degree of the sky with enough
+                                              images, and measures what stands out in packs
+                                              that can be linked in a store of their own.
+                                              What alerts of its images show gets no score
 to link a large part of the sky on many computers:
   skydiff-alerts images STORE [--part N] PACK... adds images, but not what changed in them
   skydiff-alerts link STORE --part N --within W,E,S,N
@@ -64,6 +73,9 @@ and to look at the results:
 
 /// Candidates with a smaller score are not linked.
 const LEAST: f64 = 0.02;
+/// The fewest images of a stack, and the least significance of what is measured in it.
+const FEW: f64 = 3.0;
+const THRESHOLD: f64 = 5.0;
 /// Images measured before those that take too much space are removed.
 const AT_ONCE: usize = 54;
 const STACK: usize = 64 << 20;
@@ -161,20 +173,22 @@ fn run(arguments: &[&str]) -> Result<(), Error> {
             }
             let new = match options.get("--within") {
                 Some(area) => {
-                    let values = area.split(',').map(number).collect::<Result<Vec<_>, _>>()?;
-                    let [west, east, south, north] = values[..] else {
-                        return Err(Error::Input(format!("{area:?} is not W,E,S,N")));
-                    };
-                    let area = Area {
-                        ra: [west, east],
-                        dec: [south, north],
-                    };
                     store.register(&packs)?;
-                    store.link(&area, LEAST, Model::roman()?.threshold)?
+                    store.link(&within(area)?, LEAST, Model::roman()?.threshold)?
                 }
                 None => store.add(&packs, LEAST)?.len(),
             };
             say(format!("{new} detections"));
+        }
+        ["stack", store, folder, days, options @ ..] => {
+            let options = Options::read(options, &["--end", "--within", "--least"], &[])?;
+            stack_all(
+                Path::new(store),
+                Path::new(folder),
+                number(days)?,
+                &options,
+                &say,
+            )?;
         }
         ["follow", store, earlier] => {
             if !Path::new(earlier).exists() {
@@ -185,10 +199,14 @@ fn run(arguments: &[&str]) -> Result<(), Error> {
             say(format!("{kept} objects keep their numbers"));
         }
         ["alerts", store, folder, options @ ..] => {
-            let options = Options::read(options, &["--kafka", "--topic"], &["--each"])?;
+            let switches = ["--each", "--stacks"];
+            let options = Options::read(options, &["--kafka", "--topic"], &switches)?;
             let topic = topic(&options)?;
             let model = Model::roman()?;
-            let packets = Packets::new(model.threshold, &model.name)?;
+            let packets = match options.get("--stacks") {
+                Some(_) => Packets::stacked(model.threshold, "rule 1")?,
+                None => Packets::new(model.threshold, &model.name)?,
+            };
             std::fs::create_dir_all(folder)?;
             let mut store = Store::open(Path::new(store))?;
             let (folder, threshold) = (Path::new(folder), model.threshold);
@@ -284,6 +302,70 @@ fn run(arguments: &[&str]) -> Result<(), Error> {
             println!("{}", serde_json::to_string(&fakes)?);
         }
         _ => return Err(Error::Input(USAGE.into())),
+    }
+    Ok(())
+}
+
+fn within(area: &str) -> Result<Area, Error> {
+    let values = area.split(',').map(number).collect::<Result<Vec<_>, _>>()?;
+    let [west, east, south, north] = values[..] else {
+        return Err(Error::Input(format!("{area:?} is not W,E,S,N")));
+    };
+    Ok(Area {
+        ra: [west, east],
+        dec: [south, north],
+    })
+}
+
+/// Stacks the images of a store in each band and [`Cell`].
+fn stack_all(
+    store: &Path,
+    folder: &Path,
+    days: f64,
+    options: &Options,
+    say: &impl Fn(String),
+) -> Result<(), Error> {
+    if !store.exists() {
+        return Err(Error::Input(format!("no store {}", store.display())));
+    }
+    let store = Store::open(store)?;
+    let threshold = Model::roman()?.threshold;
+    std::fs::create_dir_all(folder)?;
+    let least = options.get("--least").map_or(Ok(FEW), number)? as usize;
+    let area = options.get("--within").map(within).transpose()?;
+    for band in store.bands()? {
+        let last = |images: Vec<Stored>| images.last().map_or(0.0, |image| image.mjd);
+        let end = match options.get("--end") {
+            Some(end) => number(end)?,
+            None => last(store.taken(&band, [f64::MIN, f64::MAX])?),
+        };
+        let times = [end - days, end];
+        let images = store.taken(&band, times)?;
+        let earlier = store.taken(&band, [f64::MIN, end - days])?;
+        let mut cells: BTreeMap<Cell, Vec<Stored>> = BTreeMap::new();
+        for image in &images {
+            for cell in Cell::around(image) {
+                if area.is_none_or(|area| area.holds(cell.middle(), 0.0)) {
+                    cells.entry(cell).or_default().push(image.clone());
+                }
+            }
+        }
+        for (cell, images) in cells {
+            let all = [&images[..], &earlier];
+            let Some(mut pack) = stack(all, cell, [end - days, days], (least, THRESHOLD))? else {
+                continue;
+            };
+            for one in &mut pack.header.candidates {
+                let known = store.known(one.sky, &band, times)?;
+                one.span.iter_mut().for_each(|span| span.known = known);
+                if known >= threshold {
+                    one.score = Some(0.0);
+                }
+            }
+            let name = &pack.header.name;
+            pack.write(&folder.join(format!("{name}.pack")))?;
+            say(pack.header.to_string());
+        }
     }
     Ok(())
 }

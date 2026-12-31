@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use skydiff::Stack;
 
 use crate::subtract::{Quality, Subtracted};
-use crate::{Candidate, Error, Plate, Shape};
+use crate::{Candidate, Error, Plate, Shape, Stacked};
 
 const MAGIC: &[u8; 8] = b"SFFTALR2";
 const OLD_MAGIC: &[u8; 8] = b"SFFTALR1";
@@ -29,7 +29,7 @@ const NONE: i16 = i16::MIN;
 const LOG_STEP: f32 = 0.02;
 /// The images are stored in squares with this side, so that a flux at one place takes
 /// only a small part of the file.
-const TILE: usize = 128;
+pub(crate) const TILE: usize = 128;
 /// The steps of a cutout's pixels near zero, for each unit of the noise.
 const FINE: f32 = 50.0;
 /// The offsets within a pixel that the response is stored at.
@@ -67,6 +67,9 @@ pub struct Header {
     /// within the pixel.
     pub(crate) response: Vec<f64>,
     pub candidates: Vec<Candidate>,
+    /// If it is not one image but many together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stacked: Option<Stacked>,
 }
 
 fn marked() -> bool {
@@ -146,14 +149,41 @@ impl Pack {
         cutouts: Vec<Cutouts>,
         subtracted: &Subtracted,
     ) -> Pack {
+        header.noise = science.noise;
+        let part = |i: usize| i as f64 / (ACROSS - 1) as f64 - 0.5;
+        let step = |i: usize| i as isize - HALF as isize;
+        let core = (0..ACROSS.pow(4)).map(|i| {
+            let [v, u, y, x] = [3, 2, 1, 0].map(|k| i / ACROSS.pow(k) % ACROSS);
+            let light = shape.light([step(y), step(x)], [part(v), part(u)]);
+            light.powi(2) as f32
+        });
+        let response = |offset| shape.response(offset);
+        Pack {
+            holes: subtracted.holes.clone(),
+            weights: subtracted.weights.clone(),
+            core: core.collect(),
+            ..Pack::of(header, response, &stack.flux, &stack.error, cutouts)
+        }
+    }
+
+    /// From the flux that a source would have at each pixel, and its error. `response` is
+    /// the part of it that is left this far from the middle of the pixel.
+    pub(crate) fn of(
+        mut header: Header,
+        response: impl Fn([f64; 2]) -> f64,
+        flux: &Array2<f32>,
+        error: &Array2<f32>,
+        cutouts: Vec<Cutouts>,
+    ) -> Pack {
         let phase = |i: usize| i as f64 / (PHASES - 1) as f64 - 0.5;
+        let least = smallest(error);
         header.response = (0..PHASES * PHASES)
-            .map(|i| shape.response([phase(i / PHASES), phase(i % PHASES)]))
+            .map(|i| response([phase(i / PHASES), phase(i % PHASES)]))
+            .chain([f64::from(least)])
             .collect();
-        let least = smallest(&stack.error);
-        header.depth = f64::from(median(&stack.error));
-        let ratio = ndarray::Zip::from(&stack.flux)
-            .and(&stack.error)
+        header.depth = f64::from(median(error));
+        let ratio = ndarray::Zip::from(flux)
+            .and(error)
             .par_map_collect(|flux, error| {
                 let ratio = flux / error;
                 if !ratio.is_finite() {
@@ -167,7 +197,7 @@ impl Pack {
                 };
                 code.round().copysign(ratio) as i16
             });
-        let error = stack.error.mapv(|error| {
+        let error = error.mapv(|error| {
             if error.is_finite() && error > 0.0 {
                 (1.0 + (error / least).ln() / LOG_STEP)
                     .round()
@@ -176,23 +206,14 @@ impl Pack {
                 0
             }
         });
-        header.noise = science.noise;
-        header.response.push(f64::from(least));
-        let part = |i: usize| i as f64 / (ACROSS - 1) as f64 - 0.5;
-        let step = |i: usize| i as isize - HALF as isize;
-        let core = (0..ACROSS.pow(4)).map(|i| {
-            let [v, u, y, x] = [3, 2, 1, 0].map(|k| i / ACROSS.pow(k) % ACROSS);
-            let light = shape.light([step(y), step(x)], [part(v), part(u)]);
-            light.powi(2) as f32
-        });
         Pack {
             header,
             ratio,
             error,
             cutouts,
-            holes: subtracted.holes.clone(),
-            weights: subtracted.weights.clone(),
-            core: core.collect(),
+            holes: Array2::zeros((0, 0)),
+            weights: Vec::new(),
+            core: Vec::new(),
         }
     }
 
@@ -449,6 +470,20 @@ impl Packed {
         Ok(fluxes)
     }
 
+    /// The references from before a time (MJD), and how much of all together each counts.
+    /// Files of before do not tell that, as if all counted the same.
+    pub(crate) fn older(&self, header: &Header, time: f64) -> Vec<(String, f64)> {
+        let weights = &self.front.weights;
+        let known = weights.len() == header.references.len();
+        let weight = |i: usize| if known { f64::from(weights[i]) } else { 1.0 };
+        let sum: f64 = (0..header.references.len()).map(weight).sum();
+        let references = header.references.iter().enumerate();
+        let older = references.filter(|(_, (_, mjd, _))| *mjd <= time);
+        older
+            .map(|(i, (name, ..))| (name.clone(), weight(i) / sum))
+            .collect()
+    }
+
     /// The references that it was compared with; none in files of before.
     pub fn references(&self) -> &[Reference] {
         &self.front.references
@@ -555,7 +590,7 @@ impl Packed {
     }
 
     /// The low and high bytes of the ratios and the errors of a square, one after another.
-    fn tile(&self, tile: usize) -> Result<Vec<u8>, Error> {
+    pub(crate) fn tile(&self, tile: usize) -> Result<Vec<u8>, Error> {
         let short = || Error::Input("an image is cut short".into());
         let length = *self.front.tiles.get(tile).ok_or_else(short)?;
         let before: usize = self.front.tiles[..tile].iter().sum();
@@ -586,20 +621,34 @@ impl Packed {
         if ratio == NONE || error == 0 {
             return None;
         }
-        let over = f32::from(ratio.abs()) - LIMIT / STEP;
-        let size = if over > 0.0 {
-            LIMIT * (over * FAR_STEP).exp()
-        } else {
-            f32::from(ratio.abs()) * STEP
-        };
+        let size = Packed::ratio(ratio.unsigned_abs());
         let ratio = f64::from(size.copysign(f32::from(ratio)));
-        let least = self.front.response[PHASES * PHASES];
-        let error = least * f64::from(f32::from(error - 1) * LOG_STEP).exp();
+        let error = f64::from(self.error(error));
         let response = self.response(offset);
         Some(Forced {
             flux: ratio * error / response,
             error: error / response,
         })
+    }
+
+    /// The signal-to-noise ratio of its stored steps.
+    pub(crate) fn ratio(steps: u16) -> f32 {
+        let over = f32::from(steps) - LIMIT / STEP;
+        if over > 0.0 {
+            LIMIT * (over * FAR_STEP).exp()
+        } else {
+            f32::from(steps) * STEP
+        }
+    }
+
+    /// The error of its stored steps, if they are not 0.
+    pub(crate) fn error(&self, steps: u8) -> f32 {
+        let least = self.front.response[PHASES * PHASES] as f32;
+        least * ((f32::from(steps) - 1.0) * LOG_STEP).exp()
+    }
+
+    pub(crate) fn plate(&self) -> &Plate {
+        &self.front.plate
     }
 
     /// The flux on the nearest pixel of a source of flux 1 this far from its middle.

@@ -3,7 +3,9 @@
 #[path = "../../phot/tests/common/mod.rs"]
 mod common;
 
-use alerts::{Area, FEATURES, Model, Pack, Packed, Packets, Store, Subtraction, examine};
+use alerts::{
+    Area, Cell, FEATURES, Model, Pack, Packed, Packets, Store, Subtraction, examine, stack,
+};
 use apache_avro::types::Value;
 use common::Random;
 use ndarray::Array2;
@@ -315,4 +317,96 @@ fn a_star_that_changes_is_found_where_it_is() {
         "{found:?} for {change}"
     );
     assert!(found.flux > 5.0 * found.error);
+}
+
+#[test]
+fn a_source_too_faint_for_an_image_becomes_an_alert_of_a_stack() {
+    let earlier = field();
+    // As far from others as it can be, and a quarter of a pixel off the middle of one.
+    let at = [7.0 * 48.0 + 5.25, 6.0 * 48.0 + 5.0];
+    let near = |s: &Source| (s.0[0] - at[0]).hypot(s.0[1] - at[1]) < 12.0;
+    assert!(!earlier.iter().any(near));
+    let flux = 75.0;
+    let now = [earlier.as_slice(), &[(at, flux, WIDTH)]].concat();
+    let folder = std::env::temp_dir().join(format!("skydiff-stacks-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let model = model();
+    let sky = exposure(&earlier, [0.0; 2], 61_375.0, 1).wcs.sky(at);
+    let far = |a: [f64; 2]| (a[0] - sky[0]).hypot(a[1] - sky[1]) / PIXEL;
+    let shifts = (0..8).map(|i| {
+        [
+            f64::from(i) * 5.37 - 14.0,
+            f64::from(i * 3 % 8) * 4.71 - 11.0,
+        ]
+    });
+    let packs = shifts.enumerate().map(|(i, shift)| {
+        let name = format!("r0104903003001002001_000{}_wfi07_f158", i + 1);
+        let science = exposure(&now, shift, 61_375.0 + i as f64, 70 + i as u64);
+        let pack = pack(&science, &earlier, &name, &model);
+        let there = pack.header.candidates.iter().filter(|c| far(c.sky) < 1.0);
+        assert!(there.count() == 0, "one image is enough");
+        let path = folder.join(format!("{name}.pack"));
+        pack.write(&path).unwrap();
+        path
+    });
+    let packs: Vec<_> = packs.collect();
+    let mut store = Store::open(&folder.join("store.sqlite")).unwrap();
+    store.add(&packs, 0.5).unwrap();
+
+    assert_eq!(store.taken("F158", [61_375.0, 61_380.0]).unwrap().len(), 5);
+    assert!(store.taken("F129", [0.0, 1e6]).unwrap().is_empty());
+    let images = store.taken("F158", [0.0, 1e6]).unwrap();
+    let cell = Cell::of(sky);
+    assert!(
+        stack([&images, &[]], cell, [61_374.0, 8.0], (9, 5.0))
+            .unwrap()
+            .is_none()
+    );
+    let stacked = stack([&images, &[]], cell, [61_374.0, 8.0], (3, 5.0))
+        .unwrap()
+        .unwrap();
+    let found = stacked
+        .header
+        .candidates
+        .iter()
+        .filter(|c| far(c.sky) < 0.5);
+    let found: Vec<_> = found.collect();
+    let [found] = found[..] else {
+        panic!("{found:?}")
+    };
+    assert!((found.flux - flux).abs() < 3.0 * found.error, "{found:?}");
+    // All have the noise of the same four references.
+    let best = (1.0_f64 / 8.0 + 1.0 / 4.0).sqrt() / (1.0_f64 + 1.0 / 4.0).sqrt();
+    let share = found.error / images[0].depth / best;
+    assert!((0.9..1.3).contains(&share), "{share}");
+    let span = found.span.as_ref().unwrap();
+    assert_eq!((span.images, span.places), (8, 8));
+    assert!(
+        span.single < 5.0 && span.rest > 4.0 && span.chi2 < 3.0,
+        "{span:?}"
+    );
+    assert!((span.middle - 61_378.5).abs() < 0.5, "{span:?}");
+    assert!(found.score >= Some(0.5), "{found:?}");
+
+    let path = folder.join(format!("{}.pack", stacked.header.name));
+    stacked.write(&path).unwrap();
+    let forced = Packed::open(&path).unwrap().fluxes(&[sky]).unwrap()[0].unwrap();
+    assert!((forced.flux / found.flux - 1.0).abs() < 0.1, "{forced:?}");
+    let mut stacks = Store::open(&folder.join("stacks.sqlite")).unwrap();
+    stacks.add(&[path], 0.3).unwrap();
+    let sources = stacks.unsent(0.3).unwrap();
+    let source = sources.iter().find(|s| far(s.sky) < 0.5).unwrap();
+    let packets = Packets::stacked(0.3, "test").unwrap();
+    let shown = Pack::shown(&source.image.pack, &[source.candidate]).unwrap();
+    let history = stacks.history(source.object).unwrap();
+    let alert = packets.alert(source, &history, &shown, 61_384.0).unwrap();
+    let about = field_of(&alert, "stack");
+    assert_eq!(field_of(about, "alertCadence"), &Value::Int(8 * 86_400));
+    assert_eq!(field_of(about, "nImages"), &Value::Int(8));
+    assert!(matches!(
+        field_of(&alert, "cutoutDifference"),
+        Value::Bytes(_)
+    ));
+    assert_eq!(field_of(&alert, "cutoutScience"), &Value::Null);
+    std::fs::remove_dir_all(&folder).unwrap();
 }
