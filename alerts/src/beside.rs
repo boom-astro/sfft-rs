@@ -38,27 +38,42 @@ impl Beside {
             light: f64::NAN,
         };
         for beside in all {
-            let near = |y: usize, x: usize| beside.image.get([y, x]).copied();
-            let ends = |c: usize| c.saturating_sub(1)..c + 2;
-            let around = ends(y).flat_map(|b| ends(x).map(move |a| (b, a)));
-            let values = around.filter_map(|(b, a)| Some(((b, a), near(b, a)?)));
-            let mut values: Vec<_> = values.filter(|(_, v)| v.is_finite()).collect();
-            if beside.before {
-                let light = values.iter().map(|(_, v)| *v).fold(0.0, f32::max);
-                fixed.light = fixed.light.max(f64::from(1.0 + light).log10());
+            let (ny, nx) = beside.image.dim();
+            let y0 = y.saturating_sub(1);
+            let y1 = (y + 2).min(ny);
+            let x0 = x.saturating_sub(1);
+            let x1 = (x + 2).min(nx);
+            let mut ring = [0.0_f32; 8];
+            let mut n = 0usize;
+            let mut max_light = 0.0_f32;
+            let mut here = None;
+            for b in y0..y1 {
+                for a in x0..x1 {
+                    let v = beside.image[[b, a]];
+                    if !v.is_finite() {
+                        continue;
+                    }
+                    if v > max_light {
+                        max_light = v;
+                    }
+                    if (b, a) == (y, x) {
+                        here = Some(v);
+                    } else {
+                        ring[n] = v;
+                        n += 1;
+                    }
+                }
             }
-            let Some(here) = near(y, x).filter(|v| v.is_finite()) else {
+            if beside.before {
+                fixed.light = fixed.light.max(f64::from(1.0 + max_light).log10());
+            }
+            let Some(here) = here else {
                 continue;
             };
-            values.retain(|(p, _)| *p != (y, x));
-            if values.is_empty() {
+            if n == 0 {
                 continue;
             }
-            let middle = values.len() / 2;
-            let around = values
-                .select_nth_unstable_by(middle, |a, b| a.1.total_cmp(&b.1))
-                .1
-                .1;
+            let around = *ring[..n].select_nth_unstable_by(n / 2, f32::total_cmp).1;
             let spike = f64::from(here - around);
             fixed.low = fixed.low.min(spike);
             fixed.high = fixed.high.max(spike);

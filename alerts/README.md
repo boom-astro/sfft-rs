@@ -90,6 +90,27 @@ skydiff-alerts alerts 1.sqlite alerts --each
 
 `--within` takes two right ascensions and two declinations. Each area needs a number of its own from 0 to 1999, so that no two objects or detections have the same.
 
+## Stacks
+
+`stack` adds up the differences of many images, to find sources that are too faint for each of them. It takes the packs of a store and subtracts nothing again, so that a stack of 30 images takes seconds:
+
+```
+skydiff-alerts stack store.sqlite stacks 7                     # the last 7 days of the store; --end takes other ones
+skydiff-alerts link stacks.sqlite stacks/*.pack                # a store of their own
+skydiff-alerts follow stacks.sqlite store.sqlite               # objects of single images keep their numbers
+skydiff-alerts alerts stacks.sqlite alerts --stacks --each
+```
+
+It makes one stack for each filter and 0.1° of the sky with at least three images (`--least`), and `--within` takes a part of the sky. A stack is a pack too, so `show`, `flux` and `maps` read it.
+
+- **Fluxes** are those of a source that was there in all images of the stack and in no reference from before them. References from within the time of the stack have the source too: what they take away is put back, and an image that has lost more than 70% is left out.
+- **Errors** of blank sky get smaller with more images, by as much as the sky of the stack shows. Those on stars and galaxies do not, as a subtraction leaves the same there each time.
+- **The same pixels.** Exposures of a visit, and often of the next visits, have a source on the same pixels of a detector, whose flaws add up like a source. `nPlaces` tells how many different places there are, and `restSnr` what is left without the best of them.
+- **The same references.** A flaw of the references is in all images of a stack. In the differences of the references themselves it has the other sign: `refDiffFlux`.
+- **Scores** are not from a model yet but from a rule with these numbers: 0.9 on blank sky, 0.5 on a star or galaxy, and 0.05 for what fails, such as what is more than 1.25 times as wide as a source. What alerts of single images already show gets 0.
+
+Alerts of stacks have a record `stack` in addition, with the names that the alerts of Argus have for the length of the stack (`alertCadence`), its start, end and mean time, and its exposure time. Their schema has the number 1000010 in Kafka, and they need a topic of their own. They only have a cutout of the difference.
+
 ## Difference images
 
 A pack holds a map of its image for searches that add up many exposures: at each pixel, the flux that a source would have there, and its error. `maps` writes both as images with sky coordinates, in nanojanskys:

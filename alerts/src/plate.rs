@@ -36,15 +36,9 @@ impl Plate {
         let middle = [ny, nx].map(|n| (n as f64 - 1.0) / 2.0);
         let missing = || Error::Input("the sky coordinates have no plane".into());
         let center = sky(middle).ok_or_else(missing)?;
-        let [ra, dec] = center.map(f64::to_radians);
-        let axes = [
-            unit_vector(center),
-            [-dec.sin() * ra.cos(), -dec.sin() * ra.sin(), dec.cos()],
-            [-ra.sin(), ra.cos(), 0.0],
-        ];
         let mut plate = Plate {
             shape: [ny, nx],
-            axes,
+            axes: axes(center),
             half: [middle[0].max(middle[1]), 1.0],
             to_plane: [Vec::new(), Vec::new()],
             to_pixel: [Vec::new(), Vec::new()],
@@ -79,6 +73,26 @@ impl Plate {
             }
         }
         Ok(plate)
+    }
+
+    /// A plane that touches the sky in its middle, with north along the columns and east
+    /// along the rows. `scale` is that of a pixel, in degrees.
+    pub(crate) fn flat(middle: [f64; 2], scale: f64, shape: [usize; 2]) -> Plate {
+        let half = shape.map(|n| (n as f64 - 1.0) / 2.0);
+        let half = half[0].max(half[1]);
+        let only = |term: usize| {
+            let terms = 0..(DEGREE + 1) * (DEGREE + 2) / 2;
+            terms.map(|i| f64::from(i == term)).collect::<Vec<f64>>()
+        };
+        // The terms are ordered by the power of y, then that of x.
+        let along = [only(DEGREE + 1), only(1)];
+        Plate {
+            shape,
+            axes: axes(middle),
+            half: [half, half * scale.to_radians()],
+            to_plane: along.clone(),
+            to_pixel: along,
+        }
     }
 
     /// Degrees per pixel, in the middle.
@@ -162,16 +176,31 @@ impl Plate {
     /// The position `[y, x]` of a right ascension and declination; `None` off the
     /// detector.
     pub fn pixel(&self, sky: [f64; 2]) -> Option<[f64; 2]> {
+        let at = self.around(sky)?;
+        let on = |i: usize| at[i] > -0.6 && at[i] < self.shape[i] as f64 - 0.4;
+        (on(0) && on(1)).then_some(at)
+    }
+
+    /// The same up to a small part of its width beyond the detector.
+    pub(crate) fn around(&self, sky: [f64; 2]) -> Option<[f64; 2]> {
         let plane = self.project(unit_vector(sky))?;
         let v = plane.map(|v| v / self.half[1]);
         if v.iter().any(|v| v.abs() > 1.1) {
             return None;
         }
         let middle = self.middle();
-        let at = [0, 1].map(|i| middle[i] + value(&self.to_pixel[i], v) * self.half[0]);
-        let on = |i: usize| at[i] > -0.6 && at[i] < self.shape[i] as f64 - 0.4;
-        (on(0) && on(1)).then_some(at)
+        Some([0, 1].map(|i| middle[i] + value(&self.to_pixel[i], v) * self.half[0]))
     }
+}
+
+/// A direction, and those of north and east there.
+fn axes(sky: [f64; 2]) -> [[f64; 3]; 3] {
+    let [ra, dec] = sky.map(f64::to_radians);
+    [
+        unit_vector(sky),
+        [-dec.sin() * ra.cos(), -dec.sin() * ra.sin(), dec.cos()],
+        [-ra.sin(), ra.cos(), 0.0],
+    ]
 }
 
 fn terms([y, x]: [f64; 2]) -> impl Iterator<Item = f64> {

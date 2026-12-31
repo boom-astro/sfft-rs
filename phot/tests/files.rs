@@ -11,7 +11,7 @@ fn open(name: &str, position: [f64; 2]) -> Result<Image, Error> {
 
 fn gain(image: &Image) -> f64 {
     match image.noise {
-        Noise::Gain(gain) => gain,
+        Noise::Gain(gain) | Noise::Counts { gain, .. } => gain,
         Noise::Error(_) => panic!("the noise is given"),
     }
 }

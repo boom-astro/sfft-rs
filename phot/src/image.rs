@@ -45,6 +45,9 @@ pub enum Noise {
     /// Electrons per unit of the image: the noise is that of the sky, which is
     /// measured, and of the light of the sources.
     Gain(f64),
+    /// The same for an image that still has its sky. The electrons of the sky and those
+    /// that reading a pixel adds limit its noise.
+    Counts { gain: f64, read: f64 },
 }
 
 /// The part of a star's light that its flux stands for.

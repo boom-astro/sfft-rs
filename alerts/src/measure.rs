@@ -218,6 +218,7 @@ pub fn examine(
         scatter,
         response: Vec::new(),
         candidates,
+        stacked: None,
     };
     Ok(Pack::new(
         header, &shape, &stack, science, cutouts, subtracted,
