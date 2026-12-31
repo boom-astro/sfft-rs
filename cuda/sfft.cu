@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -30,9 +31,11 @@ constexpr double FLOOR = 1e-5;
 // Pixels whose rows of the system are held at once, and how they are shared
 // among the blocks that multiply them.
 constexpr int CHUNK = 1 << 16;
-constexpr int SLICE = 2048;
+constexpr int SLICE = 8192;
 constexpr int DEPTH = 32;
 constexpr int TILE = 16;
+// Chunk size for double-buffered pinned H2D/D2H transfers (L3-resident).
+constexpr size_t TRANSFER_CHUNK = 4 << 20;
 
 static void check(cudaError_t status) {
   if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
@@ -60,6 +63,36 @@ class Buffer {
       size_ = 0;
       check(cudaMalloc(&data_, n * sizeof(T)));
       size_ = n;
+    }
+    return data_;
+  }
+  T* data() const { return data_; }
+
+ private:
+  T* data_ = nullptr;
+  size_t size_ = 0;
+};
+
+// Page-locked host memory for fast DMA transfers, kept from one pair to the next.
+template <class T>
+class PinnedBuffer {
+ public:
+  PinnedBuffer() = default;
+  PinnedBuffer(const PinnedBuffer&) = delete;
+  PinnedBuffer& operator=(const PinnedBuffer&) = delete;
+  ~PinnedBuffer() {
+    if (data_) cudaFreeHost(data_);
+  }
+
+  T* of(size_t n) {
+    if (n > size_) {
+      if (data_) cudaFreeHost(data_);
+      data_ = nullptr;
+      size_ = 0;
+      if (n > 0) {
+        check(cudaHostAlloc(&data_, n * sizeof(T), cudaHostAllocDefault));
+        size_ = n;
+      }
     }
     return data_;
   }
@@ -146,30 +179,37 @@ static __device__ double lanczos(const float* image, Shape shape, double y, doub
   return sum;
 }
 
-// Adds the products of every pair of columns, summed over the rows, to the
-// lower triangle of `sums`. A block takes TILE by TILE pairs and SLICE rows.
-static __global__ void add_products(const double* rows, int n, int columns, double* sums) {
-  __shared__ double left[DEPTH][TILE], right[DEPTH][TILE];
+// Adds `sign` times the products of every pair of columns, summed over the rows,
+// to the lower triangle of `sums`. A block takes TILE by TILE pairs and SLICE rows.
+// `rows` is stored column-major with stride CHUNK, so threads load along `row`
+// (`r = k % DEPTH`) for fully coalesced global reads, with padded shared memory
+// (`TILE + 1`) to avoid bank conflicts.
+static __global__ void add_products(const double* rows, int n, int columns, double sign,
+                                    double* sums) {
+  __shared__ double left[DEPTH][TILE + 1], right[DEPTH][TILE + 1];
   int thread = threadIdx.x, i = thread / TILE, j = thread % TILE;
   int p = int((sqrt(8.0 * blockIdx.x + 1) - 1) / 2);
   int q = blockIdx.x - p * (p + 1) / 2;
-  auto value = [=](int tile, int k, int first) {
-    int column = tile * TILE + k % TILE, row = first + k / TILE;
+  auto load = [=](int tile, int r, int c, int first) {
+    int column = tile * TILE + c, row = first + r;
     return column < columns && row < n ? rows[size_t(column) * CHUNK + row] : 0.0;
   };
   int end = min((int(blockIdx.y) + 1) * SLICE, n);
   double sum = 0;
   for (int first = blockIdx.y * SLICE; first < end; first += DEPTH) {
     for (int k = thread; k < DEPTH * TILE; k += TILE * TILE) {
-      left[k / TILE][k % TILE] = value(p, k, first);
-      right[k / TILE][k % TILE] = value(q, k, first);
+      int r = k % DEPTH, c = k / DEPTH;
+      double lv = load(p, r, c, first);
+      left[r][c] = lv;
+      right[r][c] = (p == q) ? lv : load(q, r, c, first);
     }
     __syncthreads();
     for (int row = 0; row < DEPTH; row++) sum += left[row][i] * right[row][j];
     __syncthreads();
   }
   int row = p * TILE + i, column = q * TILE + j;
-  if (row < columns && column <= row) atomicAdd(&sums[size_t(column) * columns + row], sum);
+  if (row < columns && column <= row)
+    atomicAdd(&sums[size_t(column) * columns + row], sign * sum);
 }
 
 struct Grid {
@@ -183,6 +223,10 @@ struct Grid {
 struct SfftGpu {
   int device;
   cudaStream_t stream = nullptr;
+  cudaStream_t copy_stream = nullptr;
+  cudaEvent_t ev_image = nullptr, ev_science = nullptr, ev_variance = nullptr;
+  cudaEvent_t ev_h2d[2] = {nullptr, nullptr};
+  cudaEvent_t ev_d2h[2] = {nullptr, nullptr};
   std::map<std::pair<int, int>, Grid> grids;
   Buffer<char> work;
 
@@ -190,10 +234,15 @@ struct SfftGpu {
   // `matched` are convolved with each other's PSF.
   Shape shape{0, 0};
   int half_width = 0, edge = 0, planes = 0, backgrounds = 0;
+  bool smooth_light_ready = false;
+  bool difference_ready = false;
+  bool terms_uploaded = false;
+  std::vector<double> last_kernels, last_background, init_diag;
+
   Buffer<float> science, science_variance, reference, reference_variance;
   Buffer<uint8_t> science_sources, reference_sources, science_missing, reference_missing;
   // The pixels of the last fit, and those that could enter one.
-  Buffer<uint8_t> fit, usable;
+  Buffer<uint8_t> fit, usable, delta_mask;
   Buffer<double> matched_science, matched_reference, difference;
   Buffer<double> plane_y, plane_x, background_y, background_x;
   // The reference on its own pixels.
@@ -203,18 +252,42 @@ struct SfftGpu {
   Buffer<double> grid, lattice, kernel, kernels, factors, means, rows, sums, filter;
   Buffer<int> holes, pixels, scaling;
   Buffer<Complex> spectrum, total, kernel_spectra[2];
-  Buffer<float> out, smooth_light, smooth_difference;
+  Buffer<float> out, out_science, out_variance, smooth_light, smooth_difference;
+
+  // Double-buffered L3-resident pinned staging slots (16 MB total) so H2D/D2H
+  // CPU memcpy overlaps PCIe DMA without thrashing L3 or pinning whole images.
+  PinnedBuffer<char> h2d_pin[2], d2h_pin[2];
+  int h2d_slot = 0;
 
   explicit SfftGpu(int device) : device(device) {
     check(cudaSetDevice(device));
     check(cudaStreamCreate(&stream));
+    check(cudaStreamCreate(&copy_stream));
+    check(cudaEventCreateWithFlags(&ev_image, cudaEventDisableTiming));
+    check(cudaEventCreateWithFlags(&ev_science, cudaEventDisableTiming));
+    check(cudaEventCreateWithFlags(&ev_variance, cudaEventDisableTiming));
+    for (int k = 0; k < 2; k++) {
+      check(cudaEventCreateWithFlags(&ev_h2d[k], cudaEventDisableTiming));
+      check(cudaEventCreateWithFlags(&ev_d2h[k], cudaEventDisableTiming));
+      h2d_pin[k].of(TRANSFER_CHUNK);
+      d2h_pin[k].of(TRANSFER_CHUNK);
+    }
   }
 
   ~SfftGpu() {
     cudaSetDevice(device);
-    cudaStreamSynchronize(stream);
+    if (stream) cudaStreamSynchronize(stream);
+    if (copy_stream) cudaStreamSynchronize(copy_stream);
     clear_grids();
-    cudaStreamDestroy(stream);
+    if (ev_image) cudaEventDestroy(ev_image);
+    if (ev_science) cudaEventDestroy(ev_science);
+    if (ev_variance) cudaEventDestroy(ev_variance);
+    for (int k = 0; k < 2; k++) {
+      if (ev_h2d[k]) cudaEventDestroy(ev_h2d[k]);
+      if (ev_d2h[k]) cudaEventDestroy(ev_d2h[k]);
+    }
+    if (copy_stream) cudaStreamDestroy(copy_stream);
+    if (stream) cudaStreamDestroy(stream);
   }
 
   void clear_grids() {
@@ -239,6 +312,53 @@ struct SfftGpu {
     T* data = to.of(n);
     check(cudaMemcpyAsync(data, from, n * sizeof(T), cudaMemcpyHostToDevice, stream));
     return data;
+  }
+
+  template <class T>
+  T* upload_chunked(Buffer<T>& to, const T* from, size_t n) {
+    T* data = to.of(n);
+    size_t total = n * sizeof(T);
+    const char* src = reinterpret_cast<const char*>(from);
+    char* dst = reinterpret_cast<char*>(data);
+    for (size_t off = 0; off < total; off += TRANSFER_CHUNK) {
+      size_t bytes = std::min(TRANSFER_CHUNK, total - off);
+      int slot = h2d_slot;
+      check(cudaEventSynchronize(ev_h2d[slot]));
+      std::memcpy(h2d_pin[slot].data(), src + off, bytes);
+      check(cudaMemcpyAsync(dst + off, h2d_pin[slot].data(), bytes, cudaMemcpyHostToDevice,
+                            stream));
+      check(cudaEventRecord(ev_h2d[slot], stream));
+      h2d_slot ^= 1;
+    }
+    return data;
+  }
+
+  template <class T>
+  void download_chunked(T* to, const T* from, size_t n, cudaEvent_t ready) {
+    size_t total = n * sizeof(T);
+    if (total == 0) return;
+    check(cudaStreamWaitEvent(copy_stream, ready, 0));
+    char* dst = reinterpret_cast<char*>(to);
+    const char* src = reinterpret_cast<const char*>(from);
+    size_t first_bytes = std::min(TRANSFER_CHUNK, total);
+    check(cudaMemcpyAsync(d2h_pin[0].data(), src, first_bytes, cudaMemcpyDeviceToHost,
+                          copy_stream));
+    check(cudaEventRecord(ev_d2h[0], copy_stream));
+    int slot = 0;
+    for (size_t off = 0; off < total; off += TRANSFER_CHUNK) {
+      size_t bytes = std::min(TRANSFER_CHUNK, total - off);
+      size_t next_off = off + TRANSFER_CHUNK;
+      int next_slot = slot ^ 1;
+      if (next_off < total) {
+        size_t next_bytes = std::min(TRANSFER_CHUNK, total - next_off);
+        check(cudaMemcpyAsync(d2h_pin[next_slot].data(), src + next_off, next_bytes,
+                              cudaMemcpyDeviceToHost, copy_stream));
+        check(cudaEventRecord(ev_d2h[next_slot], copy_stream));
+      }
+      check(cudaEventSynchronize(ev_d2h[slot]));
+      std::memcpy(dst + off, d2h_pin[slot].data(), bytes);
+      slot = next_slot;
+    }
   }
 
   template <class T>
@@ -348,9 +468,9 @@ struct SfftGpu {
 
   void align(const SfftMatch& m) {
     Shape from{int(m.reference.ny), int(m.reference.nx)}, to = shape;
-    const float* image = upload(given, m.reference.image, from.size());
-    const float* variance = upload(given_variance, m.reference.variance, from.size());
-    const uint8_t* sources = upload(given_sources, m.reference.sources, from.size());
+    const float* image = upload_chunked(given, m.reference.image, from.size());
+    const float* variance = upload_chunked(given_variance, m.reference.variance, from.size());
+    const uint8_t* sources = upload_chunked(given_sources, m.reference.sources, from.size());
     const double* nodes = upload(lattice, m.lattice, 2 * m.lattice_ny * m.lattice_nx);
     float* filled = nullptr;
     if (m.lanczos) {
@@ -443,23 +563,28 @@ struct SfftGpu {
     half_width = m.half_width;
     planes = m.planes.n;
     backgrounds = m.background.n;
-    float* science = upload(this->science, m.science.image, n);
-    upload(science_variance, m.science.variance, n);
-    uint8_t* sources = upload(science_sources, m.science.sources, n);
+    smooth_light_ready = false;
+    difference_ready = false;
+    terms_uploaded = false;
+    init_diag.clear();
+
+    float* science = upload_chunked(this->science, m.science.image, n);
+    upload_chunked(science_variance, m.science.variance, n);
+    uint8_t* sources = upload_chunked(science_sources, m.science.sources, n);
+    auto half = [](const SfftKernel& k) { return int(std::max(k.ny, k.nx) / 2); };
+    uint8_t* missing = science_missing.of(n);
+    size_t n_missing = fill(science, s, half(m.reference_psf), missing);
     if (m.lattice) {
       align(m);
     } else {
-      upload(reference, m.reference.image, n);
-      upload(reference_variance, m.reference.variance, n);
-      upload(reference_sources, m.reference.sources, n);
+      upload_chunked(reference, m.reference.image, n);
+      upload_chunked(reference_variance, m.reference.variance, n);
+      upload_chunked(reference_sources, m.reference.sources, n);
     }
     float* reference = this->reference.data();
     const uint8_t* also_sources = reference_sources.data();
 
-    auto half = [](const SfftKernel& k) { return int(std::max(k.ny, k.nx) / 2); };
-    uint8_t* missing = science_missing.of(n);
     uint8_t* also_missing = reference_missing.of(n);
-    size_t n_missing = fill(science, s, half(m.reference_psf), missing);
     size_t n_also = fill(reference, s, half(m.science_psf), also_missing);
     int border = half(m.science_psf) + half_width;
     edge = border + half(m.science_psf);
@@ -481,6 +606,11 @@ struct SfftGpu {
              to_reference);
     check(cudaMemcpyAsync(usable.of(n), fitted, n, cudaMemcpyDeviceToDevice, stream));
     *n_fitted = add_up(m, to_sums);
+    int side = 2 * half_width + 1;
+    int n_unknowns = int(m.n_kernel) * (side * side - 1) + int(m.n_scaling) + backgrounds;
+    int columns = n_unknowns + 1;
+    init_diag.resize(n_unknowns);
+    for (int i = 0; i < n_unknowns; i++) init_diag[i] = to_sums[size_t(i) * columns + i];
   }
 
   // An image convolved with a taper along both axes, without the pixels that
@@ -515,7 +645,10 @@ struct SfftGpu {
     Shape s = shape;
     size_t n = s.size();
     const double* taper = upload(kernel, c.taper, c.n_taper);
-    const float* light = smooth(matched_science.data(), taper, c.n_taper / 2, smooth_light);
+    const float* light = smooth_light_ready
+                             ? smooth_light.data()
+                             : smooth(matched_science.data(), taper, c.n_taper / 2, smooth_light);
+    smooth_light_ready = true;
     const float* d = smooth(difference.data(), taper, c.n_taper / 2, smooth_difference);
     const float *science = science_variance.data(), *reference = reference_variance.data();
     const uint8_t* usable = this->usable.data();
@@ -578,35 +711,83 @@ struct SfftGpu {
       *n_fitted = -1;
       return;
     }
-    check(cudaMemcpyAsync(fitted, kept, n, cudaMemcpyDeviceToDevice, stream));
-    *n_fitted = add_up(m, to_sums);
+
+    // Downdate/update the normal sums incrementally when few pixels changed.
+    bool downdated = false;
+    if (!init_diag.empty() && differ * 4 < left) {
+      uint8_t* delta = delta_mask.of(n);
+      run(n, [=] __device__(size_t i) { delta[i] = fitted[i] && !kept[i]; });
+      accumulate_mask(m, delta, -1.0);
+      run(n, [=] __device__(size_t i) { delta[i] = !fitted[i] && kept[i]; });
+      accumulate_mask(m, delta, 1.0);
+      int side = 2 * half_width + 1;
+      int n_unknowns = int(m.n_kernel) * (side * side - 1) + int(m.n_scaling) + backgrounds;
+      int columns = n_unknowns + 1;
+      download(to_sums, sums.data(), size_t(columns) * columns);
+      check(cudaStreamSynchronize(stream));
+      bool safe = true;
+      for (int i = 0; i < n_unknowns; i++) {
+        double diag = to_sums[size_t(i) * columns + i];
+        if (!(diag > 0.1 * init_diag[i] && diag > 0.0)) {
+          safe = false;
+          break;
+        }
+      }
+      if (safe) {
+        check(cudaMemcpyAsync(fitted, kept, n, cudaMemcpyDeviceToDevice, stream));
+        *n_fitted = int64_t(left);
+        downdated = true;
+      } else {
+        init_diag.clear();
+      }
+    } else {
+      init_diag.clear();
+    }
+    if (!downdated) {
+      check(cudaMemcpyAsync(fitted, kept, n, cudaMemcpyDeviceToDevice, stream));
+      *n_fitted = add_up(m, to_sums);
+    }
   }
 
-  size_t add_up(const SfftMatch& m, double* to_sums) {
+  void ensure_terms_uploaded(const SfftMatch& m) {
+    if (terms_uploaded) return;
+    Shape s = shape;
+    upload(this->plane_y, m.planes.y, m.planes.n * s.ny);
+    upload(this->plane_x, m.planes.x, m.planes.n * s.nx);
+    if (backgrounds > 0) {
+      upload(this->background_y, m.background.y, backgrounds * s.ny);
+      upload(this->background_x, m.background.x, backgrounds * s.nx);
+    }
+    std::vector<int> scale_planes(m.scaling, m.scaling + m.n_scaling);
+    upload(scaling, scale_planes.data(), m.n_scaling);
+    terms_uploaded = true;
+  }
+
+  size_t accumulate_mask(const SfftMatch& m, const uint8_t* mask, double sign) {
+    ensure_terms_uploaded(m);
     Shape s = shape;
     int side = 2 * half_width + 1, n_kernel = m.n_kernel, n_scaling = m.n_scaling;
     int n_background = backgrounds, hw = half_width;
     int columns = n_kernel * (side * side - 1) + n_scaling + n_background + 1;
-    const double* plane_y = upload(this->plane_y, m.planes.y, m.planes.n * s.ny);
-    const double* plane_x = upload(this->plane_x, m.planes.x, m.planes.n * s.nx);
-    const double* background_y = upload(this->background_y, m.background.y, n_background * s.ny);
-    const double* background_x = upload(this->background_x, m.background.x, n_background * s.nx);
-    std::vector<int> scale_planes(m.scaling, m.scaling + n_scaling);
-    const int* scale_plane = upload(scaling, scale_planes.data(), n_scaling);
+    const double* plane_y = this->plane_y.data();
+    const double* plane_x = this->plane_x.data();
+    const double* background_y = this->background_y.data();
+    const double* background_x = this->background_x.data();
+    const int* scale_plane = scaling.data();
 
     int* at = pixels.of(s.size());
     thrust::counting_iterator<int> all(0);
-    auto end = thrust::copy_if(thrust::cuda::par.on(stream), all, all + s.size(), fit.data(), at,
+    auto end = thrust::copy_if(thrust::cuda::par.on(stream), all, all + s.size(), mask, at,
                                thrust::identity<uint8_t>());
-    size_t n_fitted = end - at;
+    size_t n_pixels = end - at;
+    if (n_pixels == 0) return 0;
 
     const double* science = matched_science.data();
     const double* reference = matched_reference.data();
     double* row = rows.of(size_t(CHUNK) * columns);
-    double* sum = sums.of(size_t(columns) * columns);
-    check(cudaMemsetAsync(sum, 0, size_t(columns) * columns * sizeof(double), stream));
-    for (size_t first = 0; first < n_fitted; first += CHUNK) {
-      int n = std::min(n_fitted - first, size_t(CHUNK));
+    double* sum = sums.data();
+    for (size_t first = 0; first < n_pixels; first += CHUNK) {
+      int n = std::min(n_pixels - first, size_t(CHUNK));
       run(n, [=] __device__(size_t i) {
         int p = at[first + i], y = p / s.nx, x = p % s.nx;
         double here = reference[p];
@@ -635,16 +816,34 @@ struct SfftGpu {
       });
       int tiles = (columns + TILE - 1) / TILE;
       dim3 blocks(tiles * (tiles + 1) / 2, (n + SLICE - 1) / SLICE);
-      add_products<<<blocks, TILE * TILE, 0, stream>>>(row, n, columns, sum);
+      add_products<<<blocks, TILE * TILE, 0, stream>>>(row, n, columns, sign, sum);
       check(cudaGetLastError());
     }
+    return n_pixels;
+  }
+
+  size_t add_up(const SfftMatch& m, double* to_sums) {
+    int side = 2 * half_width + 1;
+    int columns = int(m.n_kernel) * (side * side - 1) + int(m.n_scaling) + backgrounds + 1;
+    double* sum = sums.of(size_t(columns) * columns);
+    check(cudaMemsetAsync(sum, 0, size_t(columns) * columns * sizeof(double), stream));
+    size_t n_fitted = accumulate_mask(m, fit.data(), 1.0);
     download(to_sums, sum, size_t(columns) * columns);
     check(cudaStreamSynchronize(stream));
     return n_fitted;
   }
 
   void subtract(const SfftSubtract& d, float* to_image, float* to_variance, float* to_science) {
-    subtract_reference(d.kernels, d.background);
+    int side = 2 * half_width + 1;
+    size_t n_k = size_t(planes) * side * side;
+    size_t n_bg = size_t(backgrounds);
+    bool same_diff = difference_ready && last_kernels.size() == n_k &&
+                     last_background.size() == n_bg &&
+                     (n_k == 0 || std::memcmp(last_kernels.data(), d.kernels, n_k * sizeof(double)) == 0) &&
+                     (n_bg == 0 || std::memcmp(last_background.data(), d.background, n_bg * sizeof(double)) == 0);
+    if (!same_diff) {
+      subtract_reference(d.kernels, d.background);
+    }
     Grid g = grid_of(d.grid);
     const double* filter = make_filter(g, d);
     size_t n = shape.size();
@@ -654,28 +853,43 @@ struct SfftGpu {
     const uint8_t* also_missing = reference_missing.data();
     Shape s = shape;
     int edge = this->edge;
-    float* image = out.of(n);
+
+    float* dev_image = out.of(n);
+    float* dev_science = out_science.of(n);
+    float* dev_variance = out_variance.of(n);
+
+    // Queue all three output kernels on `stream` first, recording an event after
+    // each so `copy_stream` + CPU chunked D2H overlap GPU compute.
+    // `fill` mutates `difference` in place, so clear `difference_ready`.
+    difference_ready = false;
     fill(difference, s, FILL_DEPTH, given_missing.of(n));
     decorrelate(g, difference, filter, [=] __device__(size_t i, double v) {
       int y = i / s.nx, x = i % s.nx;
       bool outside = min(y, x) < edge || y + edge >= s.ny || x + edge >= s.nx;
-      image[i] = outside || missing[i] || also_missing[i] ? NAN : v;
+      dev_image[i] = outside || missing[i] || also_missing[i] ? NAN : v;
     });
-    download(to_image, image, n);
+    check(cudaEventRecord(ev_image, stream));
+
     decorrelate(g, matched_science.data(), filter, [=] __device__(size_t i, double v) {
-      image[i] = missing[i] ? NAN : v;
+      dev_science[i] = missing[i] ? NAN : v;
     });
-    download(to_science, image, n);
-    propagate_variance(g, filter, image);
-    download(to_variance, image, n);
-    check(cudaStreamSynchronize(stream));
+    check(cudaEventRecord(ev_science, stream));
+
+    propagate_variance(g, filter, dev_variance);
+    check(cudaEventRecord(ev_variance, stream));
+
+    // Pipeline L3-resident 4 MB D2H DMA + host copy while GPU computes the rest.
+    download_chunked(to_image, dev_image, n, ev_image);
+    download_chunked(to_science, dev_science, n, ev_science);
+    download_chunked(to_variance, dev_variance, n, ev_variance);
   }
 
   void subtract_reference(const double* to_kernels, const double* to_factors) {
     Shape s = shape;
     int hw = half_width, side = 2 * hw + 1, n_planes = planes, n_background = backgrounds;
-    const double* kernel = upload(kernels, to_kernels, size_t(n_planes) * side * side);
-    const double* factor = upload(factors, to_factors, n_background);
+    size_t n_k = size_t(n_planes) * side * side;
+    const double* kernel = upload(kernels, to_kernels, n_k);
+    const double* factor = n_background > 0 ? upload(factors, to_factors, n_background) : nullptr;
     const double *plane_y = this->plane_y.data(), *plane_x = this->plane_x.data();
     const double *background_y = this->background_y.data(), *background_x = this->background_x.data();
     const double *science = matched_science.data(), *reference = matched_reference.data();
@@ -699,6 +913,17 @@ struct SfftGpu {
         sum += factor[k] * background_y[size_t(k) * s.ny + y] * background_x[size_t(k) * s.nx + x];
       to[i] = science[i] - sum;
     });
+    if (n_k > 0) {
+      last_kernels.assign(to_kernels, to_kernels + n_k);
+    } else {
+      last_kernels.clear();
+    }
+    if (n_background > 0) {
+      last_background.assign(to_factors, to_factors + n_background);
+    } else {
+      last_background.clear();
+    }
+    difference_ready = true;
   }
 
   // The filter that makes the noise independent from pixel to pixel again. The
@@ -778,7 +1003,10 @@ static int32_t attempt(const SfftGpu* gpu, F f) {
   } catch (const std::exception& e) {
     last_error = e.what();
     // The caller's images may go away once this returns.
-    if (gpu) cudaStreamSynchronize(gpu->stream);
+    if (gpu) {
+      cudaStreamSynchronize(gpu->stream);
+      cudaStreamSynchronize(gpu->copy_stream);
+    }
     return 1;
   }
 }
