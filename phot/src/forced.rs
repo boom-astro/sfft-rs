@@ -1,5 +1,5 @@
 use ndarray::{Array2, ArrayView2, s};
-use skydiff::{Basis, Mapping, Model, Scaling, match_calibrated_pair, match_pair};
+use skydiff::{Basis, Mapping, Model, Scaling, Solution, match_calibrated_pair, match_pair};
 
 use crate::psf::{Psf, solve3};
 use crate::sky::median;
@@ -11,6 +11,9 @@ use crate::{Error, Exposure, Tie, separation, unit_vector};
 const SOURCE: f64 = 10.0;
 /// Fewer pixels of sources do not tell the kernel.
 const FITTED: usize = 500;
+/// The light of a kernel in absolute value next to its sum, beyond which it is fitted to
+/// noise.
+const NOISY: f64 = 30.0;
 /// The flux is fitted in a box of this half-width, above the sky between these
 /// distances from the source.
 const FIT: f64 = 2.0;
@@ -431,10 +434,9 @@ impl<'a> Pair<'a> {
     ) -> Result<Pair<'a>, Error> {
         let shape = exposure.image.dim();
         let shift = tie.map_or([0.0; 2], |tie| tie.shift);
-        let ratio = tie
-            .and_then(|tie| tie.ratio)
-            .filter(|r| r.1 >= STARS)
-            .map_or(1.0, |r| r.0);
+        let ratio = tie.and_then(|tie| tie.ratio).filter(|r| r.1 >= STARS);
+        let is_calibrated = ratio.is_some();
+        let ratio = ratio.map_or(1.0, |r| r.0);
         // Resampling blurs a star by where it falls on the pixels, so the template's stars
         // are taken out of both images first.
         let mut rest = template.image.clone();
@@ -473,6 +475,7 @@ impl<'a> Pair<'a> {
                 *variance = (template.noise * template.noise) as f32;
             }
         }
+        let middle = [shape.0, shape.1].map(|n| (n as f64 - 1.0) / 2.0);
         let whole = there.map(|there| {
             let mut whole = rest.clone();
             for (star, flux) in taken {
@@ -497,8 +500,14 @@ impl<'a> Pair<'a> {
         let reference = reference.view(template, rest.view(), template.fit.view());
         let (map, interpolation) = (Some(&to_template), exposure.camera.interpolation);
         let matched = match_pair(&model, &science, &reference, map, interpolation, None);
+        let here = [at[0] - first[0], at[1] - first[1]];
+        // Without stars that tell the flux scale, one that is off shows that the images differ.
+        let is_usable = |solution: &Solution| {
+            let is_off = !is_calibrated && !is_same(solution.scale_at(middle));
+            is_off || !is_noise(solution, here)
+        };
         let matched = match matched {
-            Ok(matched) if matched.fitted >= FITTED => matched,
+            Ok(matched) if matched.fitted >= FITTED && is_usable(&matched.solution) => matched,
             Ok(_) | Err(skydiff::Error::Weights) => {
                 match_calibrated_pair(&science, &reference, map, interpolation)?
             }
@@ -509,10 +518,9 @@ impl<'a> Pair<'a> {
         let (rows, columns) = place.on(shape);
         let start = [rows.start, columns.start];
         let difference = matched.decorrelate_part(rows, columns)?;
-        let middle = exposure.psf.reach().max(template.psf.reach());
-        let mut point = Array2::zeros((2 * middle + 1, 2 * middle + 1));
-        point[[middle, middle]] = 1.0;
-        let middle = [shape.0, shape.1].map(|n| (n as f64 - 1.0) / 2.0);
+        let reach = exposure.psf.reach().max(template.psf.reach());
+        let mut point = Array2::zeros((2 * reach + 1, 2 * reach + 1));
+        point[[reach, reach]] = 1.0;
         Ok(Pair {
             template: j,
             reference: template,
@@ -535,7 +543,7 @@ impl<'a> Pair<'a> {
     }
 
     fn is_matching(&self) -> bool {
-        (self.scale - 1.0).abs() <= SCALE
+        is_same(self.scale)
     }
 
     /// The flux of a source at a position on the exposure and its error; `None`
@@ -560,6 +568,15 @@ impl<'a> Pair<'a> {
         let there = [there[0] + self.shift[0], there[1] + self.shift[1]];
         self.whole.as_ref()?.flux(&template.psf, there)
     }
+}
+
+fn is_same(scale: f64) -> bool {
+    (scale - 1.0).abs() <= SCALE
+}
+
+fn is_noise(solution: &Solution, at: [f64; 2]) -> bool {
+    let kernel = solution.kernel_at(at);
+    kernel.mapv(f64::abs).sum() > NOISY * kernel.sum()
 }
 
 /// Where the part of an image around a source is.
