@@ -225,7 +225,7 @@ fn shape(detector: &str, band: &str, width: f64) -> Result<Option<Psf>, Error> {
 mod tests {
     use super::*;
     use crate::common::Random;
-    use crate::{Exposure, light_curve};
+    use crate::{Exposure, LeftOut, light_curve};
 
     #[test]
     fn stripes_go_and_sources_stay() {
@@ -314,6 +314,22 @@ mod tests {
         assert!(curve.detected && curve.offset.unwrap() < 0.01, "{curve:?}");
         assert!((point.flux - 200.0).abs() < 3.0 * point.error, "{point:?}");
         assert!(point.error < 14.0 && point.templates == [0, 1], "{point:?}");
+    }
+
+    #[test]
+    fn an_image_without_the_light_of_the_template_does_not_match() {
+        let old = field(None, [0.0; 2], 21);
+        let asked = old.wcs.sky([262.2, 247.6]);
+        let old = Exposure::new(old, asked).unwrap();
+        for (seed, left) in (22..).zip([0.0, -0.1, 0.5]) {
+            let mut new = field(None, [0.0; 2], seed);
+            let noise = field(None, [0.0; 2], seed + 10).data;
+            // What is left of the sources, and the noise of one image.
+            new.data = &new.data * left + (&noise - &field(None, [0.0; 2], 31).data);
+            let new = Exposure::new(new, asked).unwrap();
+            let curve = light_curve(&[new], &[old.clone()], asked, false);
+            assert_eq!(curve.points[0], Err(LeftOut::NoMatch), "{left}");
+        }
     }
 
     #[test]

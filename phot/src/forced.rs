@@ -357,10 +357,9 @@ impl Pair {
     ) -> Result<Pair, Error> {
         let shape = exposure.image.dim();
         let shift = tie.map_or([0.0; 2], |tie| tie.shift);
-        let ratio = tie
-            .and_then(|tie| tie.ratio)
-            .filter(|r| r.1 >= STARS)
-            .map_or(1.0, |r| r.0);
+        let ratio = tie.and_then(|tie| tie.ratio).filter(|r| r.1 >= STARS);
+        let is_calibrated = ratio.is_some();
+        let ratio = ratio.map_or(1.0, |r| r.0);
         // Resampling blurs a star by where it falls on the pixels, so the template's stars
         // are taken out of both images first.
         let mut rest = template.image.clone();
@@ -412,10 +411,14 @@ impl Pair {
         let reference = reference.view(template, rest.view(), template.fit.view());
         let (map, interpolation) = (Some(&to_template), exposure.camera.interpolation);
         let matched = match_pair(&model, &science, &reference, map, interpolation, None);
+        let here = [at[0] - first[0], at[1] - first[1]];
+        // Without stars that tell the flux scale, one that is off shows that the images differ.
+        let is_usable = |solution: &Solution| {
+            let is_off = !is_calibrated && !is_same(solution.scale_at(middle));
+            is_off || !is_noise(solution, here)
+        };
         let matched = match matched {
-            Ok(matched) if matched.fitted >= FITTED && !is_noise(&matched.solution, middle) => {
-                matched
-            }
+            Ok(matched) if matched.fitted >= FITTED && is_usable(&matched.solution) => matched,
             Ok(_) | Err(skydiff::Error::Weights) => {
                 match_calibrated_pair(&science, &reference, map, interpolation)?
             }
@@ -445,7 +448,7 @@ impl Pair {
     }
 
     fn is_matching(&self) -> bool {
-        (self.scale - 1.0).abs() <= SCALE
+        is_same(self.scale)
     }
 
     /// The flux of a source at a position on the detector and its error; `None`
@@ -455,6 +458,10 @@ impl Pair {
         let steady = self.steady.flux(psf, at).map_or(0.0, |(flux, _)| flux);
         Some((flux, error.hypot(INEXACT * steady)))
     }
+}
+
+fn is_same(scale: f64) -> bool {
+    (scale - 1.0).abs() <= SCALE
 }
 
 fn is_noise(solution: &Solution, at: [f64; 2]) -> bool {
