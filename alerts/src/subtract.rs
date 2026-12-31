@@ -267,8 +267,7 @@ impl Subtraction<'_> {
         let (science, shape) = (self.science, &self.shape);
         let together = self.references.iter().zip(&self.shapes);
         let frames: Vec<Frame> = together.map(|(e, shape)| frame(e, shape)).collect();
-        let mut points = points::fit(&science.sources, &frames);
-        let stars = points::render(&points, &frames);
+        let (mut points, stars) = points::fit_and_render(&science.sources, &frames);
         let turns: Vec<[[f64; 2]; 2]> = {
             let middle = [science.image.nrows(), science.image.ncols()].map(|n| n as f64 / 2.0);
             let turns = self.references.iter().map(|e| e.back.jacobian(middle));
@@ -524,11 +523,9 @@ impl Alike {
             .par_iter()
             .step_by(bright.len().div_ceil(MOST).max(1))
             .filter_map(|&(at, own)| {
-                let fit =
-                    |variance: &Array2<f32>| shape.fit(image.view(), variance.view(), at, false);
-                let (known, more) = (fit(variance)?, fit(doubt)?);
-                let [flux, known, more] =
-                    [known.flux, known.error, more.error].map(|v| v.powi(2) as f32);
+                let (flux, known, more) =
+                    shape.fit_pair_errors(image.view(), variance.view(), doubt.view(), at)?;
+                let [flux, known, more] = [flux, known, more].map(|v| (v * v) as f32);
                 Some(Remainder {
                     at: own.ln(),
                     flux,
