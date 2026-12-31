@@ -210,39 +210,23 @@ impl Decorrelation {
             &own
         };
         let (parts, missing): (Vec<_>, Vec<_>) = parts.into_iter().map(filled).unzip();
-        let mut out = if std::mem::size_of::<P>() == 4 {
-            let fft32 = blocks.fft32();
-            let spectrum = |k: &Array2<f64>| {
-                if k.dim() == (fft32.n0, fft32.n1) {
-                    fft32.image(k.view())
-                } else {
-                    fft32.kernel(stamp(k, 2 * reach + 1).view())
-                }
-            };
-            let squared32: Vec<_> = squared.iter().map(spectrum).collect();
-            let pairs: Vec<_> = parts
-                .iter()
-                .zip(&squared32)
-                .map(|(v, k)| (v.view(), &k[..]))
-                .collect();
-            blocks.convolve_f32(&fft32, &pairs)
-        } else {
-            let fft = &blocks.fft;
-            let spectrum = |k: &Array2<f64>| {
-                if k.dim() == (fft.n0, fft.n1) {
-                    fft.image(k.view())
-                } else {
-                    fft.kernel(stamp(k, 2 * reach + 1).view())
-                }
-            };
-            let squared: Vec<Spectrum> = squared.iter().map(spectrum).collect();
-            let pairs: Vec<_> = parts
-                .iter()
-                .zip(&squared)
-                .map(|(v, k)| (v.view(), &k[..]))
-                .collect();
-            blocks.convolve(&pairs)
+        // Convolve variance in double precision so an isolated huge-variance pixel
+        // cannot spoil neighbouring variances through FFT cancellation.
+        let fft = &blocks.fft;
+        let spectrum = |k: &Array2<f64>| {
+            if k.dim() == (fft.n0, fft.n1) {
+                fft.image(k.view())
+            } else {
+                fft.kernel(stamp(k, 2 * reach + 1).view())
+            }
         };
+        let squared: Vec<Spectrum> = squared.iter().map(spectrum).collect();
+        let pairs: Vec<_> = parts
+            .iter()
+            .zip(&squared)
+            .map(|(v, k)| (v.view(), &k[..]))
+            .collect();
+        let mut out = blocks.convolve(&pairs);
         for missing in missing.iter().flatten() {
             keep_missing(&mut out, missing);
         }
@@ -488,34 +472,101 @@ pub fn psf_flux<P: Pixel>(
     let parts_f = blocks.cut(&mut flux);
     let parts_e = blocks.cut(&mut error);
 
-    if std::mem::size_of::<P>() == 4 {
-        let fft = blocks.fft32();
-        let flipped_spec = fft.kernel(flipped);
-        let squared_spec = fft.kernel(squared.view());
-        let total_sq_f32 = total_sq as f32;
-        parts_f
-            .into_par_iter()
-            .zip(parts_e.into_par_iter())
-            .for_each_init(
-                || (fft.work(), Vec::new(), Vec::new()),
-                |(work, spec, norm_buf), ((start, mut out_f), (_, mut out_e))| {
-                    let (out_ny, out_nx) = out_f.dim();
-                    let top_first = start[0].saturating_sub(lead);
-                    let top_last = (start[0] + fft.n0 - lead).min(ny);
-                    let top = top_first + lead - start[0];
-                    let left_first = start[1].saturating_sub(lead);
-                    let left_last = (start[1] + fft.n1 - lead).min(nx);
-                    let left = left_first + lead - start[1];
-                    let img_sub = image.slice(s![top_first..top_last, left_first..left_last]);
-                    let var_sub = variance.slice(s![top_first..top_last, left_first..left_last]);
-                    let interior = start[0] >= half
-                        && start[0] + out_ny + half <= ny
-                        && start[1] >= half
-                        && start[1] + out_nx + half <= nx;
-                    let all_valid = Zip::from(img_sub)
-                        .and(var_sub)
-                        .all(|v, n| v.value().is_finite() && n.value().is_finite());
+    let fft = &blocks.fft;
+    let flipped_spec = fft.kernel(flipped);
+    let squared_spec = fft.kernel(squared.view());
+    parts_f
+        .into_par_iter()
+        .zip(parts_e.into_par_iter())
+        .for_each_init(
+            || (fft.work(), Vec::new(), Vec::new()),
+            |(work, spec, norm_buf), ((start, mut out_f), (_, mut out_e))| {
+                let (out_ny, out_nx) = out_f.dim();
+                let top_first = start[0].saturating_sub(lead);
+                let top_last = (start[0] + fft.n0 - lead).min(ny);
+                let top = top_first + lead - start[0];
+                let left_first = start[1].saturating_sub(lead);
+                let left_last = (start[1] + fft.n1 - lead).min(nx);
+                let left = left_first + lead - start[1];
+                let img_sub = image.slice(s![top_first..top_last, left_first..left_last]);
+                let var_sub = variance.slice(s![top_first..top_last, left_first..left_last]);
+                let interior = start[0] >= half
+                    && start[0] + out_ny + half <= ny
+                    && start[1] >= half
+                    && start[1] + out_nx + half <= nx;
+                let all_valid = Zip::from(img_sub)
+                    .and(var_sub)
+                    .all(|v, n| v.value().is_finite() && n.value().is_finite());
 
+                fft.forward_rows(spec, work, |y, row| {
+                    let Some(y) = y.checked_sub(top).filter(|y| *y < img_sub.nrows()) else {
+                        return false;
+                    };
+                    row[..left].fill(0.0);
+                    row[left + img_sub.ncols()..].fill(0.0);
+                    for ((r, v), n) in row[left..left + img_sub.ncols()]
+                        .iter_mut()
+                        .zip(img_sub.row(y))
+                        .zip(var_sub.row(y))
+                    {
+                        let (vv, nn) = (v.value(), n.value());
+                        *r = if vv.is_finite() && nn.is_finite() {
+                            vv
+                        } else {
+                            0.0
+                        };
+                    }
+                    true
+                });
+                spec.iter_mut()
+                    .zip(&flipped_spec)
+                    .for_each(|(s, f)| *s *= *f);
+                blocks.rows(spec, work, (out_ny, out_nx), 0, |y, row| {
+                    out_f
+                        .row_mut(y)
+                        .iter_mut()
+                        .zip(row)
+                        .for_each(|(o, v)| *o = P::from_value(*v));
+                });
+
+                fft.forward_rows(spec, work, |y, row| {
+                    let Some(y) = y.checked_sub(top).filter(|y| *y < var_sub.nrows()) else {
+                        return false;
+                    };
+                    row[..left].fill(0.0);
+                    row[left + var_sub.ncols()..].fill(0.0);
+                    for ((r, v), n) in row[left..left + var_sub.ncols()]
+                        .iter_mut()
+                        .zip(img_sub.row(y))
+                        .zip(var_sub.row(y))
+                    {
+                        let (vv, nn) = (v.value(), n.value());
+                        *r = if vv.is_finite() && nn.is_finite() {
+                            nn
+                        } else {
+                            0.0
+                        };
+                    }
+                    true
+                });
+                spec.iter_mut()
+                    .zip(&squared_spec)
+                    .for_each(|(s, f)| *s *= *f);
+                blocks.rows(spec, work, (out_ny, out_nx), 0, |y, row| {
+                    out_e
+                        .row_mut(y)
+                        .iter_mut()
+                        .zip(row)
+                        .for_each(|(o, v)| *o = P::from_value(*v));
+                });
+
+                if interior && all_valid {
+                    let inv_norm = 1.0 / total_sq;
+                    Zip::from(&mut out_f).and(&mut out_e).for_each(|f, e| {
+                        *f = P::from_value(f.value() * inv_norm);
+                        *e = P::from_value(e.value().max(0.0).sqrt() * inv_norm);
+                    });
+                } else {
                     fft.forward_rows(spec, work, |y, row| {
                         let Some(y) = y.checked_sub(top).filter(|y| *y < img_sub.nrows()) else {
                             return false;
@@ -527,40 +578,8 @@ pub fn psf_flux<P: Pixel>(
                             .zip(img_sub.row(y))
                             .zip(var_sub.row(y))
                         {
-                            let (vv, nn) = (v.value(), n.value());
-                            *r = if vv.is_finite() && nn.is_finite() {
-                                vv as f32
-                            } else {
-                                0.0
-                            };
-                        }
-                        true
-                    });
-                    spec.iter_mut()
-                        .zip(&flipped_spec)
-                        .for_each(|(s, f)| *s *= *f);
-                    blocks.rows_f32(&fft, spec, work, (out_ny, out_nx), 0, |y, row| {
-                        out_f
-                            .row_mut(y)
-                            .iter_mut()
-                            .zip(row)
-                            .for_each(|(o, v)| *o = P::from_value(f64::from(*v)));
-                    });
-
-                    fft.forward_rows(spec, work, |y, row| {
-                        let Some(y) = y.checked_sub(top).filter(|y| *y < var_sub.nrows()) else {
-                            return false;
-                        };
-                        row[..left].fill(0.0);
-                        row[left + var_sub.ncols()..].fill(0.0);
-                        for ((r, v), n) in row[left..left + var_sub.ncols()]
-                            .iter_mut()
-                            .zip(img_sub.row(y))
-                            .zip(var_sub.row(y))
-                        {
-                            let (vv, nn) = (v.value(), n.value());
-                            *r = if vv.is_finite() && nn.is_finite() {
-                                nn as f32
+                            *r = if v.value().is_finite() && n.value().is_finite() {
+                                1.0
                             } else {
                                 0.0
                             };
@@ -570,216 +589,32 @@ pub fn psf_flux<P: Pixel>(
                     spec.iter_mut()
                         .zip(&squared_spec)
                         .for_each(|(s, f)| *s *= *f);
-                    blocks.rows_f32(&fft, spec, work, (out_ny, out_nx), 0, |y, row| {
-                        out_e
-                            .row_mut(y)
-                            .iter_mut()
-                            .zip(row)
-                            .for_each(|(o, v)| *o = P::from_value(f64::from(*v)));
+                    norm_buf.resize(out_ny * out_nx, 0.0f64);
+                    blocks.rows(spec, work, (out_ny, out_nx), 0, |y, row| {
+                        norm_buf[y * out_nx..(y + 1) * out_nx].copy_from_slice(row);
                     });
-
-                    if interior && all_valid {
-                        let inv_norm = 1.0f64 / f64::from(total_sq_f32);
-                        Zip::from(&mut out_f).and(&mut out_e).for_each(|f, e| {
-                            *f = P::from_value(f.value() * inv_norm);
-                            *e = P::from_value(e.value().max(0.0).sqrt() * inv_norm);
-                        });
-                    } else {
-                        fft.forward_rows(spec, work, |y, row| {
-                            let Some(y) = y.checked_sub(top).filter(|y| *y < img_sub.nrows())
-                            else {
-                                return false;
+                    let img_tile =
+                        image.slice(s![start[0]..start[0] + out_ny, start[1]..start[1] + out_nx]);
+                    let var_tile = variance
+                        .slice(s![start[0]..start[0] + out_ny, start[1]..start[1] + out_nx]);
+                    for y in 0..out_ny {
+                        let n_row = &norm_buf[y * out_nx..(y + 1) * out_nx];
+                        for x in 0..out_nx {
+                            let v = img_tile[[y, x]].value();
+                            let n = var_tile[[y, x]].value();
+                            let norm = if v.is_finite() && n.is_finite() {
+                                n_row[x]
+                            } else {
+                                f64::NAN
                             };
-                            row[..left].fill(0.0);
-                            row[left + img_sub.ncols()..].fill(0.0);
-                            for ((r, v), n) in row[left..left + img_sub.ncols()]
-                                .iter_mut()
-                                .zip(img_sub.row(y))
-                                .zip(var_sub.row(y))
-                            {
-                                *r = if v.value().is_finite() && n.value().is_finite() {
-                                    1.0
-                                } else {
-                                    0.0
-                                };
-                            }
-                            true
-                        });
-                        spec.iter_mut()
-                            .zip(&squared_spec)
-                            .for_each(|(s, f)| *s *= *f);
-                        norm_buf.resize(out_ny * out_nx, 0.0f32);
-                        blocks.rows_f32(&fft, spec, work, (out_ny, out_nx), 0, |y, row| {
-                            norm_buf[y * out_nx..(y + 1) * out_nx].copy_from_slice(row);
-                        });
-                        let img_tile = image
-                            .slice(s![start[0]..start[0] + out_ny, start[1]..start[1] + out_nx]);
-                        let var_tile = variance
-                            .slice(s![start[0]..start[0] + out_ny, start[1]..start[1] + out_nx]);
-                        for y in 0..out_ny {
-                            let n_row = &norm_buf[y * out_nx..(y + 1) * out_nx];
-                            for x in 0..out_nx {
-                                let v = img_tile[[y, x]].value();
-                                let n = var_tile[[y, x]].value();
-                                let norm = if v.is_finite() && n.is_finite() {
-                                    f64::from(n_row[x])
-                                } else {
-                                    f64::NAN
-                                };
-                                out_f[[y, x]] = P::from_value(out_f[[y, x]].value() / norm);
-                                out_e[[y, x]] =
-                                    P::from_value(out_e[[y, x]].value().max(0.0).sqrt() / norm);
-                            }
+                            out_f[[y, x]] = P::from_value(out_f[[y, x]].value() / norm);
+                            out_e[[y, x]] =
+                                P::from_value(out_e[[y, x]].value().max(0.0).sqrt() / norm);
                         }
                     }
-                },
-            );
-    } else {
-        let fft = &blocks.fft;
-        let flipped_spec = fft.kernel(flipped);
-        let squared_spec = fft.kernel(squared.view());
-        parts_f
-            .into_par_iter()
-            .zip(parts_e.into_par_iter())
-            .for_each_init(
-                || (fft.work(), Vec::new(), Vec::new()),
-                |(work, spec, norm_buf), ((start, mut out_f), (_, mut out_e))| {
-                    let (out_ny, out_nx) = out_f.dim();
-                    let top_first = start[0].saturating_sub(lead);
-                    let top_last = (start[0] + fft.n0 - lead).min(ny);
-                    let top = top_first + lead - start[0];
-                    let left_first = start[1].saturating_sub(lead);
-                    let left_last = (start[1] + fft.n1 - lead).min(nx);
-                    let left = left_first + lead - start[1];
-                    let img_sub = image.slice(s![top_first..top_last, left_first..left_last]);
-                    let var_sub = variance.slice(s![top_first..top_last, left_first..left_last]);
-                    let interior = start[0] >= half
-                        && start[0] + out_ny + half <= ny
-                        && start[1] >= half
-                        && start[1] + out_nx + half <= nx;
-                    let all_valid = Zip::from(img_sub)
-                        .and(var_sub)
-                        .all(|v, n| v.value().is_finite() && n.value().is_finite());
-
-                    fft.forward_rows(spec, work, |y, row| {
-                        let Some(y) = y.checked_sub(top).filter(|y| *y < img_sub.nrows()) else {
-                            return false;
-                        };
-                        row[..left].fill(0.0);
-                        row[left + img_sub.ncols()..].fill(0.0);
-                        for ((r, v), n) in row[left..left + img_sub.ncols()]
-                            .iter_mut()
-                            .zip(img_sub.row(y))
-                            .zip(var_sub.row(y))
-                        {
-                            let (vv, nn) = (v.value(), n.value());
-                            *r = if vv.is_finite() && nn.is_finite() {
-                                vv
-                            } else {
-                                0.0
-                            };
-                        }
-                        true
-                    });
-                    spec.iter_mut()
-                        .zip(&flipped_spec)
-                        .for_each(|(s, f)| *s *= *f);
-                    blocks.rows(spec, work, (out_ny, out_nx), 0, |y, row| {
-                        out_f
-                            .row_mut(y)
-                            .iter_mut()
-                            .zip(row)
-                            .for_each(|(o, v)| *o = P::from_value(*v));
-                    });
-
-                    fft.forward_rows(spec, work, |y, row| {
-                        let Some(y) = y.checked_sub(top).filter(|y| *y < var_sub.nrows()) else {
-                            return false;
-                        };
-                        row[..left].fill(0.0);
-                        row[left + var_sub.ncols()..].fill(0.0);
-                        for ((r, v), n) in row[left..left + var_sub.ncols()]
-                            .iter_mut()
-                            .zip(img_sub.row(y))
-                            .zip(var_sub.row(y))
-                        {
-                            let (vv, nn) = (v.value(), n.value());
-                            *r = if vv.is_finite() && nn.is_finite() {
-                                nn
-                            } else {
-                                0.0
-                            };
-                        }
-                        true
-                    });
-                    spec.iter_mut()
-                        .zip(&squared_spec)
-                        .for_each(|(s, f)| *s *= *f);
-                    blocks.rows(spec, work, (out_ny, out_nx), 0, |y, row| {
-                        out_e
-                            .row_mut(y)
-                            .iter_mut()
-                            .zip(row)
-                            .for_each(|(o, v)| *o = P::from_value(*v));
-                    });
-
-                    if interior && all_valid {
-                        let inv_norm = 1.0 / total_sq;
-                        Zip::from(&mut out_f).and(&mut out_e).for_each(|f, e| {
-                            *f = P::from_value(f.value() * inv_norm);
-                            *e = P::from_value(e.value().max(0.0).sqrt() * inv_norm);
-                        });
-                    } else {
-                        fft.forward_rows(spec, work, |y, row| {
-                            let Some(y) = y.checked_sub(top).filter(|y| *y < img_sub.nrows())
-                            else {
-                                return false;
-                            };
-                            row[..left].fill(0.0);
-                            row[left + img_sub.ncols()..].fill(0.0);
-                            for ((r, v), n) in row[left..left + img_sub.ncols()]
-                                .iter_mut()
-                                .zip(img_sub.row(y))
-                                .zip(var_sub.row(y))
-                            {
-                                *r = if v.value().is_finite() && n.value().is_finite() {
-                                    1.0
-                                } else {
-                                    0.0
-                                };
-                            }
-                            true
-                        });
-                        spec.iter_mut()
-                            .zip(&squared_spec)
-                            .for_each(|(s, f)| *s *= *f);
-                        norm_buf.resize(out_ny * out_nx, 0.0f64);
-                        blocks.rows(spec, work, (out_ny, out_nx), 0, |y, row| {
-                            norm_buf[y * out_nx..(y + 1) * out_nx].copy_from_slice(row);
-                        });
-                        let img_tile = image
-                            .slice(s![start[0]..start[0] + out_ny, start[1]..start[1] + out_nx]);
-                        let var_tile = variance
-                            .slice(s![start[0]..start[0] + out_ny, start[1]..start[1] + out_nx]);
-                        for y in 0..out_ny {
-                            let n_row = &norm_buf[y * out_nx..(y + 1) * out_nx];
-                            for x in 0..out_nx {
-                                let v = img_tile[[y, x]].value();
-                                let n = var_tile[[y, x]].value();
-                                let norm = if v.is_finite() && n.is_finite() {
-                                    n_row[x]
-                                } else {
-                                    f64::NAN
-                                };
-                                out_f[[y, x]] = P::from_value(out_f[[y, x]].value() / norm);
-                                out_e[[y, x]] =
-                                    P::from_value(out_e[[y, x]].value().max(0.0).sqrt() / norm);
-                            }
-                        }
-                    }
-                },
-            );
-    }
+                }
+            },
+        );
     Ok((flux, error))
 }
 
@@ -810,4 +645,53 @@ pub(crate) fn check_kernel(kernel: ArrayView2<f64>, grid: [usize; 2]) -> Result<
         return Err(Error::NotFinite("a kernel or PSF"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gaussian(side: usize, sigma: f64) -> Array2<f64> {
+        let half = (side / 2) as f64;
+        let k = Array2::from_shape_fn((side, side), |(y, x)| {
+            let dy = y as f64 - half;
+            let dx = x as f64 - half;
+            (-(dy * dy + dx * dx) / (2.0 * sigma * sigma)).exp()
+        });
+        let sum = k.sum();
+        k / sum
+    }
+
+    #[test]
+    fn variance_beside_huge_variance_pixel() {
+        let shape = (128, 128);
+        let psf = gaussian(15, 1.5);
+        let part = NoisePart {
+            sigma: 10.0,
+            kernel: Some(psf.view()),
+        };
+        let decorr = Decorrelation::new(shape, &[part]).unwrap();
+        let mut var32 = Array2::from_elem(shape, 100.0f32);
+        var32[[64, 64]] = 1.0e12f32;
+        let var64 = var32.mapv(f64::from);
+
+        let out32 = decorr
+            .variance_of(vec![CowArray::from(var32.view())])
+            .unwrap();
+        let out64 = decorr
+            .variance_of(vec![CowArray::from(var64.view())])
+            .unwrap();
+
+        for (((y, x), &v32), &v64) in out32.indexed_iter().zip(&out64) {
+            assert!(
+                v32 > 0.0 && v32.is_finite(),
+                "bad variance at ({y},{x}): {v32}"
+            );
+            let rel = (f64::from(v32) - v64).abs() / v64;
+            assert!(
+                rel < 1e-5,
+                "variance drift at ({y},{x}): {v32} vs {v64} (rel={rel:.2e})"
+            );
+        }
+    }
 }

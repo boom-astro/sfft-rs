@@ -349,22 +349,21 @@ impl System {
             return state.sums;
         }
 
-        pixels
+        let partials: Vec<Vec<f64>> = pixels
             .par_chunks(CHUNK)
-            .fold(init, |mut state, chunk| {
-                process_chunk(&mut state, chunk);
-                state
+            .map_init(init, |state, chunk| {
+                state.sums.fill(0.0);
+                process_chunk(state, chunk);
+                state.sums.clone()
             })
-            .map(|state| state.sums)
-            .reduce(
-                || vec![0.0; columns * columns],
-                |mut a, b| {
-                    for (a, b) in a.iter_mut().zip(b) {
-                        *a += b;
-                    }
-                    a
-                },
-            )
+            .collect();
+        let mut sums = vec![0.0; columns * columns];
+        for partial in partials {
+            for (a, b) in sums.iter_mut().zip(partial) {
+                *a += b;
+            }
+        }
+        sums
     }
 
     /// About `wanted` of the pixels of nonzero weight, with their weights
@@ -1019,4 +1018,33 @@ pub(crate) fn multiply<A: Pixel, B: Pixel>(a: ArrayView2<A>, b: ArrayView2<B>) -
     Zip::from(a)
         .and(b)
         .par_map_collect(|a, b| a.value() * b.value())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Basis, Model, Scaling};
+
+    #[test]
+    fn weighted_normal_is_repeatable() {
+        let shape = (128, 128);
+        let model = Model {
+            half_width: 1,
+            kernel: Basis::Polynomial { degree: 1 },
+            scaling: Scaling::Constant,
+            background: None,
+            regularization: None,
+        };
+        let system = System::new(&model, [shape.0, shape.1], [shape.0, shape.1]);
+        let science = Array2::from_shape_fn(shape, |(y, x)| ((y * 7 + x * 13) % 97) as f32 * 0.1);
+        let reference = Array2::from_shape_fn(shape, |(y, x)| ((y * 11 + x * 5) % 89) as f32 * 0.1);
+        let pixels: Vec<([usize; 2], f64)> = (2..shape.0 - 2)
+            .flat_map(|y| (2..shape.1 - 2).map(move |x| ([y, x], 1.0)))
+            .collect();
+        let first = system.normal_sums(science.view(), reference.view(), &pixels);
+        for _ in 0..4 {
+            let again = system.normal_sums(science.view(), reference.view(), &pixels);
+            assert_eq!(first, again);
+        }
+    }
 }
