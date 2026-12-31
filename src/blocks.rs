@@ -29,10 +29,20 @@ impl Blocks {
     /// count as zero beyond their edges.
     pub fn new(shape: [usize; 2], reach: usize) -> Self {
         let threads = rayon::current_num_threads();
+        let radix_penalty = |n: usize| {
+            if n.is_power_of_two() {
+                1.0
+            } else if !n.is_multiple_of(5) {
+                1.08
+            } else {
+                1.18
+            }
+        };
         let cost = |grid: [usize; 2], blocks: usize| {
             let pixels = grid[0] * grid[1];
             let slow = if pixels > CACHED { UNCACHED_COST } else { 1.0 };
-            blocks.div_ceil(threads) as f64 * pixels as f64 * (pixels as f64).log2() * slow
+            let radix = radix_penalty(grid[0]) * radix_penalty(grid[1]);
+            blocks.div_ceil(threads) as f64 * pixels as f64 * (pixels as f64).log2() * slow * radix
         };
         let whole = shape.map(|n| even_fast_size(n + reach));
         let mut best = (cost(whole, 1), whole, shape, 0);
@@ -89,6 +99,10 @@ impl Blocks {
 
     pub fn is_periodic(&self) -> bool {
         [self.fft.n0, self.fft.n1] == self.shape
+    }
+
+    pub fn lead(&self) -> usize {
+        self.lead
     }
 
     /// The sum of the images, each convolved with the filter whose transform on
