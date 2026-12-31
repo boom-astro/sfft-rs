@@ -327,7 +327,7 @@ mod tests {
             // What is left of the sources, and the noise of one image.
             new.data = &new.data * left + (&noise - &field(None, [0.0; 2], 31).data);
             let new = Exposure::new(new, asked).unwrap();
-            let curve = light_curve(&[new], &[old.clone()], asked, false);
+            let curve = light_curve(&[new], std::slice::from_ref(&old), asked, false);
             assert_eq!(curve.points[0], Err(LeftOut::NoMatch), "{left}");
         }
     }
