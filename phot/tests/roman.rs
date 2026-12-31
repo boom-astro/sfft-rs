@@ -193,6 +193,29 @@ fn a_bright_star_that_stays_the_same_has_no_flux() {
 }
 
 #[test]
+fn the_light_of_a_galaxy_under_the_source_adds_to_the_error() {
+    let at = |y: f64, x: f64| wcs([1700, 1700]).sky([320.0 + y, 320.0 + x]);
+    let steps = (-12..=12).flat_map(|y| (-12..=12).map(move |x| [y, x].map(f64::from)));
+    let galaxy = steps.map(|[y, x]| (at(y / 2.0, x / 2.0), 4000.0 * (-y.hypot(x) / 4.0).exp()));
+    let all: Vec<Source> = stars(7).into_iter().chain(galaxy).collect();
+    let source = at(1.0, 0.5);
+    let seen = |origin, seed| {
+        let image = image(&all, origin, [0.0; 2], seed);
+        Exposure::new(image, source).unwrap()
+    };
+    let exposures = [seen([1712, 1691], 41), seen([1695, 1704], 42)];
+    let curve = light_curve(&exposures, &[seen([1706, 1698], 43)], source, true);
+    for point in &curve.points {
+        let point = point.as_ref().unwrap();
+        let (before, _) = point.reference.unwrap();
+        assert!(before > 10_000.0, "{point:?}");
+        let share = point.error / before;
+        assert!((0.02..0.03).contains(&share), "{point:?}");
+        assert!(point.flux.abs() < 3.0 * point.error, "{point:?}");
+    }
+}
+
+#[test]
 fn a_faint_transient_next_to_a_star_is_measured_where_it_is_known_to_be() {
     let stars = stars(7);
     let on = wcs([1700, 1700]);
