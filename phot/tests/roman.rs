@@ -141,6 +141,8 @@ fn a_transient_is_measured_where_it_is() {
         assert!(off.abs() < 3.0, "{point:?}, and {flux} was put in");
         assert!((5.0..40.0).contains(&point.error), "{point:?}");
         assert_eq!(point.templates, [1]);
+        let (before, error) = point.reference.unwrap();
+        assert!(before.abs() < 3.0 * error, "{point:?}");
         let (offset, stars) = point.zero_point.unwrap();
         assert!(offset.abs() < 0.01 && stars > 60, "{point:?}");
     }
@@ -184,6 +186,9 @@ fn a_bright_star_that_stays_the_same_has_no_flux() {
             (0.015..0.025).contains(&(point.error / steady)),
             "{point:?}"
         );
+        let (before, error) = point.reference.unwrap();
+        assert!((before / steady - 1.0).abs() < 0.01, "{point:?}");
+        assert!(error < 0.005 * steady, "{point:?}");
     }
 }
 
