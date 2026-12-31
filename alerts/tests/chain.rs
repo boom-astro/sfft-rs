@@ -3,8 +3,11 @@
 #[path = "../../phot/tests/common/mod.rs"]
 mod common;
 
+use std::sync::{Arc, Mutex};
+
 use alerts::{
-    Area, Cell, FEATURES, Model, Pack, Packed, Packets, Quality, Store, Subtraction, examine, stack,
+    Area, Cell, Error, FEATURES, Job, Model, Pack, Packed, Packets, Quality, Store, Subtraction,
+    examine, measure, stack,
 };
 use apache_avro::types::Value;
 use common::Random;
@@ -387,6 +390,35 @@ fn references_with_poor_coordinates_do_not_move_an_image() {
     assert!(off(&[0.2]) < 0.1);
     assert!(off(&[0.2, 0.01, 0.2]) < 0.1);
     std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn no_more_references_are_opened_than_are_needed() {
+    let sources = field();
+    let opened = Mutex::new(Vec::new());
+    let get = |name: &str, _: Option<bool>| {
+        opened.lock().unwrap().push(name.to_string());
+        let seed = name.bytes().map(u64::from).sum();
+        if name == "b" {
+            return Err(Error::Input("cannot be read".into()));
+        }
+        Ok(Arc::new(exposure(&sources, [0.0; 2], 61_000.0, seed)))
+    };
+    let job: Job = serde_json::from_value(json!({
+        "science": "new", "references": ["a", "b", "c", "d", "e"], "most": 2,
+    }))
+    .unwrap();
+    let pack = measure(&job, None, &get, &|_| {}).unwrap();
+    let used: Vec<&str> = pack
+        .header
+        .references
+        .iter()
+        .map(|r| r.0.as_str())
+        .collect();
+    assert_eq!(used, ["a", "c"]);
+    let mut opened = opened.into_inner().unwrap();
+    opened.sort();
+    assert_eq!(opened, ["a", "b", "c", "new"]);
 }
 
 #[test]

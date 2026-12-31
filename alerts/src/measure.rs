@@ -111,11 +111,12 @@ pub fn measure(
     let science = with_fakes(get(&job.science, None)?, &name, true);
     let mut subtraction = Subtraction::new(&science);
     let mut used = Vec::new();
-    for files in job.references.chunks(AT_ONCE) {
+    let mut left = job.references.as_slice();
+    while !left.is_empty() && used.len() < job.most {
+        let some = AT_ONCE.min(job.most - used.len()).min(left.len());
+        let files;
+        (files, left) = left.split_at(some);
         for (file, reference) in files.iter().zip(read(files, Some(science.crowded), get)) {
-            if used.len() >= job.most {
-                break;
-            }
             let reference = reference.map(|image| with_fakes(image, file, false));
             let file = base(file);
             match reference.map(|r| (r.mjd, subtraction.add(&r))) {
