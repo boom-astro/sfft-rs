@@ -9,7 +9,6 @@ use crate::points::{self, Change, Frame};
 use crate::polish::Missed;
 use crate::sample::chosen;
 use crate::scene::{Earlier, Likeness, Scene};
-use crate::store::moved;
 use crate::{Error, Plate, Shape};
 
 /// Images show the same sky when they share this many stars, and this part of those
@@ -27,6 +26,9 @@ const MANY: usize = 25;
 const MEDIAN: f32 = 0.454_936;
 /// The coordinates of images whose stars scatter less, in arcseconds, agree with each other.
 const PLACED: f64 = 0.05;
+/// A reference gives an image its coordinates if its stars tell them this well, in pixels, in
+/// all corners.
+const SURE: f64 = 0.2;
 
 /// How well a reference matched the new image.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -167,12 +169,17 @@ impl<'a> Subtraction<'a> {
         let (ny, nx) = reference.image.dim();
         let middle = [science.shape.0, science.shape.1].map(|n| (n as f64 - 1.0) / 2.0);
         let offset = |at| offset(science, reference, shift, at);
+        let corners = [[0.0; 2], [1.0, 0.0], [0.0, 1.0], [1.0; 2]];
+        let corners = corners.map(|[y, x]: [f64; 2]| [2.0 * y * middle[0], 2.0 * x * middle[1]]);
+        let beside = |at: [f64; 2]| reference.wcs.locate(science.wcs.direction(at));
+        let is_known = |at| beside(at).is_some_and(|q| shift.error(q) < SURE);
         let is_better = !is_placed(science.scatter)
             && is_placed(reference.scatter)
             && shift.is_sloped()
+            && corners.iter().all(|at| is_known(*at))
             && self.placed.as_ref().is_none_or(|old| found > old.stars);
         if is_better {
-            let sky = |at| offset(at).map(|by| moved(science.wcs.sky(at), by));
+            let sky = |at| beside(at).map(|q| reference.wcs.sky(shift.there(q)));
             if let (Ok(plate), Some(offset)) = (Plate::through(sky, science.shape), offset(middle))
             {
                 self.placed = Some(Placed {

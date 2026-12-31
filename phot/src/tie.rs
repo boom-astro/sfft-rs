@@ -28,6 +28,8 @@ pub struct Shift {
     middle: [f64; 2],
     /// At the middle, and the change per pixel along y and x.
     parts: [[f64; 3]; 2],
+    /// The covariance of the three parts, from the scatter of the stars.
+    spread: [[f64; 3]; 3],
 }
 
 impl Shift {
@@ -36,6 +38,7 @@ impl Shift {
         Shift {
             middle: [0.0; 2],
             parts: [[y, 0.0, 0.0], [x, 0.0, 0.0]],
+            spread: [[0.0; 3]; 3],
         }
     }
 
@@ -54,12 +57,18 @@ impl Shift {
                 }
             }
             let parts = [solve3(a, b[0])?, solve3(a, b[1])?];
-            let shift = Shift { middle, parts };
+            let mut shift = Shift {
+                middle,
+                parts,
+                spread: [[0.0; 3]; 3],
+            };
             let far = |(at, v): &Seen| distance(*v, shift.at(*at));
             let typical = median(&mut seen.iter().map(far).collect::<Vec<_>>());
             let all = seen.len();
             seen.retain(|one| far(one) <= APART * typical);
             if seen.len() == all {
+                let one = |i: usize| [0, 1, 2].map(|j| if i == j { typical.powi(2) } else { 0.0 });
+                shift.spread = [solve3(a, one(0))?, solve3(a, one(1))?, solve3(a, one(2))?];
                 return Some(shift);
             }
         }
@@ -84,9 +93,30 @@ impl Shift {
         [at[0] + shift[0], at[1] + shift[1]]
     }
 
-    /// Where the coordinates place the sky that is here. The shift hardly changes on the way.
+    /// Where the coordinates place the sky that is here.
     pub fn back(&self, at: [f64; 2]) -> [f64; 2] {
-        difference(at, self.at(at))
+        let [[_, a, b], [_, c, d]] = self.parts;
+        let (a, d) = (1.0 + a, 1.0 + d);
+        let [y, x] = difference(difference(at, self.middle), self.parts.map(|part| part[0]));
+        let area = a * d - b * c;
+        [
+            self.middle[0] + (d * y - b * x) / area,
+            self.middle[1] + (a * x - c * y) / area,
+        ]
+    }
+
+    /// How far off this can be, in pixels: it grows away from the stars.
+    pub fn error(&self, at: [f64; 2]) -> f64 {
+        let from = difference(at, self.middle);
+        let terms = [1.0, from[0], from[1]];
+        let of = |row: &[f64; 3]| row.iter().zip(terms).map(|(a, b)| a * b).sum::<f64>();
+        let variance: f64 = self
+            .spread
+            .iter()
+            .zip(terms)
+            .map(|(row, t)| t * of(row))
+            .sum();
+        variance.max(0.0).sqrt()
     }
 }
 
@@ -181,7 +211,7 @@ impl Tie {
             let pts = near_votes(shift);
             shift = middle(&pts);
         }
-        let mut found = near_votes(shift).len();
+        let even = near_votes(shift).len();
 
         let same = |shift: Shift| -> (Vec<Seen>, Vec<f64>) {
             let pairs = stars.iter().flat_map(|(at, flux)| {
@@ -203,15 +233,19 @@ impl Tie {
             };
             shift = better;
             (seen, ratios) = same(shift);
-            let here = |at: &[f64; 2]| {
-                let there = shift.there(*at);
-                let first = sorted_sources.partition_point(|s| s[0] <= there[0] - SAME);
-                let near = sorted_sources[first..].iter();
-                let near = near.take_while(|s| s[0] < there[0] + SAME);
-                near.filter(|s| distance(**s, there) < SAME).count()
-            };
-            found = placed.iter().map(here).sum();
         }
+        let here = |at: &[f64; 2]| {
+            let there = shift.there(*at);
+            let first = sorted_sources.partition_point(|s| s[0] <= there[0] - SAME);
+            let near = sorted_sources[first..].iter();
+            let near = near.take_while(|s| s[0] < there[0] + SAME);
+            near.filter(|s| distance(**s, there) < SAME).count()
+        };
+        let found = if shift.is_sloped() {
+            placed.iter().map(here).sum()
+        } else {
+            even
+        };
         let typical = median(&mut ratios);
         ratios.retain(|r| (r / typical).ln().abs() < STEADY);
         Some(Tie {
@@ -279,6 +313,7 @@ mod tests {
         let truth = Shift {
             middle: [500.0; 2],
             parts: [[0.9, 2e-4, -1e-4], [-0.3, 0.0, 3e-4]],
+            spread: [[0.0; 3]; 3],
         };
         let place = |i: usize| [(i % 10) as f64 * 100.0, (i / 10) as f64 * 100.0];
         let seen = |i: usize| {
@@ -293,8 +328,13 @@ mod tests {
         let found = Shift::through((0..100).map(seen).collect(), [500.0; 2]).unwrap();
         for at in [[0.0, 0.0], [1000.0, 0.0], [300.0, 900.0]] {
             assert!(distance(found.at(at), truth.at(at)) < 0.01, "{found:?}");
-            assert!(distance(found.back(found.there(at)), at) < 1e-3);
+            assert!(distance(found.back(found.there(at)), at) < 1e-9);
+            assert!(found.error(at) < 0.01);
         }
+        // Stars in a strip of 45 pixels tell little about the other side of the image.
+        let strip = (0..100).map(seen).map(|([y, x], v)| ([y, x / 20.0], v));
+        let found = Shift::through(strip.collect(), [500.0; 2]).unwrap();
+        assert!(found.error([500.0, 20.0]) < 0.02 && found.error([500.0, 1000.0]) > 0.05);
         assert_eq!(
             Shift::through((0..20).map(seen).collect(), [500.0; 2]),
             None
