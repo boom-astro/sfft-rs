@@ -47,7 +47,10 @@ const CENTRED: f64 = 10.0;
 const HOST: f64 = 1.5;
 /// How far a star may be from where it was found, or from the source to be the source.
 const CLOSE: f64 = 1.0;
-/// The error of a star's flux next to the same star in another image.
+/// How far a nucleus may be from the position asked for, in arcseconds, where pixels are
+/// smaller than that.
+const NUCLEUS: f64 = 0.35;
+/// The error of a flux next to the same light in another image, that of a star or a galaxy.
 const INEXACT: f64 = 0.02;
 
 /// The flux of a source in one exposure less that in the templates.
@@ -57,6 +60,9 @@ pub struct Point {
     /// Nanojanskys.
     pub flux: f64,
     pub error: f64,
+    /// The flux at the source's place in the templates used, with that of a galaxy
+    /// under it, and its error; none if bad pixels hide it.
+    pub reference: Option<(f64, f64)>,
     /// The error of the exposure's zero point, in magnitudes, and the stars it was
     /// measured from; none if there are too few.
     pub zero_point: Option<(f64, usize)>,
@@ -91,18 +97,30 @@ pub struct LightCurve {
     pub detected: bool,
 }
 
+/// What the position asked for is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Aim {
+    /// Close to the source.
+    Near,
+    /// The source's own, found in another filter.
+    Known,
+    /// That of an AGN, which is at the brightest light of the templates next to it.
+    Nucleus,
+}
+
 /// Measures a source at a position, `[right ascension, declination]` in degrees,
 /// in every exposure, against templates of the same band.
 ///
 /// The position is on the coordinates of the first template that shows the same
 /// sky as the exposures; the stars tell where that is on each exposure. A source
 /// that is well detected is measured where it is, and another at the star of the
-/// templates that is next to it, unless its position is `known`.
+/// templates that is next to it, unless its position is known. A nucleus is measured
+/// where the templates show it.
 pub fn light_curve(
     exposures: &[Exposure],
     templates: &[Exposure],
     position: [f64; 2],
-    known: bool,
+    aim: Aim,
 ) -> LightCurve {
     let ties: Vec<Vec<Option<Tie>>> = exposures
         .iter()
@@ -127,12 +145,30 @@ pub fn light_curve(
         };
     };
     let frame = trusted[best];
+    // Where the sky of that one is on each template.
+    let there: Vec<Option<[f64; 2]>> = trusted
+        .iter()
+        .map(|&j| match j == frame {
+            true => Some([0.0; 2]),
+            false => shift(&templates[frame], &templates[j]),
+        })
+        .collect();
+    let nucleus = (aim == Aim::Nucleus)
+        .then(|| {
+            let templates = trusted.iter().map(|&j| &templates[j]);
+            let templates: Vec<_> = templates.zip(there.iter().copied()).collect();
+            let exposures: Vec<_> = exposures.iter().zip(places[best].iter().copied()).collect();
+            nucleus(&templates, &exposures, position)
+        })
+        .flatten();
+    let (asked, position) = (position, nucleus.unwrap_or(position));
     // An exposure that cannot be compared with that one can be with another.
     let through = |i: usize| {
         let on = &exposures[i];
-        trusted.iter().zip(&places).find_map(|(&j, places)| {
-            let (other, there) = (&templates[j], shift(&templates[frame], &templates[j])?);
-            let at = other.wcs.sky(moved(other.wcs.pixel(position)?, there));
+        let others = trusted.iter().zip(&there).zip(&places);
+        others.into_iter().find_map(|((&j, there), places)| {
+            let other = &templates[j];
+            let at = other.wcs.sky(moved(other.wcs.pixel(position)?, (*there)?));
             let at = moved(on.wcs.pixel(at)?, places[i]?);
             let from = on.wcs.pixel(position)?;
             Some([at[0] - from[0], at[1] - from[1]])
@@ -161,9 +197,10 @@ pub fn light_curve(
 
     let mut found: Vec<(&Placed, &Pair, f64)> = measured
         .iter()
+        .filter(|_| nucleus.is_none())
         .flat_map(|placed| placed.pairs.iter().map(move |pair| (placed, pair)))
         .filter_map(|(placed, pair)| {
-            let (flux, error) = pair.flux(&placed.exposure.psf, placed.at(position)?)?;
+            let (flux, error) = pair.flux(placed.exposure, placed.at(position)?)?;
             Some((placed, pair, flux / error))
         })
         .filter(|(.., snr)| *snr >= CENTRED)
@@ -174,17 +211,17 @@ pub fn light_curve(
         let near = placed.at(position)?;
         let at = pair.around.center(psf, near, camera.farthest)?;
         // Bad pixels hide its flux, not its place.
-        let flux = pair.flux(psf, at);
+        let flux = pair.flux(placed.exposure, at);
         let is_there = flux.is_none_or(|(flux, error)| flux >= CENTRED * error);
         is_there.then(|| placed.sky(at))
     });
     let detected = found.is_some();
-    let found = found.or_else(|| {
+    let found = found.or(nucleus).or_else(|| {
         let stars = measured.iter().filter_map(|placed| placed.star(position));
         let nearest = stars.min_by(|a, b| a.1.total_cmp(&b.1));
-        nearest.filter(|_| !known).map(|star| star.0)
+        nearest.filter(|_| aim != Aim::Known).map(|star| star.0)
     });
-    let offset = found.map(|found| separation(unit_vector(found), unit_vector(position)));
+    let offset = found.map(|found| separation(unit_vector(found), unit_vector(asked)));
     let position = found.unwrap_or(position);
     LightCurve {
         points: measured
@@ -196,6 +233,33 @@ pub fn light_curve(
         offset,
         detected,
     }
+}
+
+/// The position of an AGN next to one: that of the brightest light in the template that most
+/// other images agree with. Each image comes with the shift of its sky.
+fn nucleus(
+    templates: &[(&Exposure, Option<[f64; 2]>)],
+    exposures: &[(&Exposure, Option<[f64; 2]>)],
+    position: [f64; 2],
+) -> Option<[f64; 2]> {
+    let find = |&(image, there): &(&Exposure, Option<[f64; 2]>)| {
+        let there = there?;
+        let near = moved(image.wcs.pixel(position)?, there);
+        let pixel = image.wcs.pixel_area(near).sqrt().to_degrees() * 3600.0;
+        let at = Around::of(image, &image.image, near).nucleus(&image.psf, near, pixel)?;
+        let sky = image.wcs.sky([at[0] - there[0], at[1] - there[1]]);
+        Some((sky, CLOSE * image.psf.scale() * pixel))
+    };
+    let shown: Vec<_> = templates.iter().filter_map(find).collect();
+    let others = exposures.iter().filter_map(find);
+    let all: Vec<_> = shown.iter().copied().chain(others).collect();
+    let agree = |(at, close): &([f64; 2], f64)| {
+        let far = |other: [f64; 2]| separation(unit_vector(*at), unit_vector(other));
+        all.iter().filter(|other| far(other.0) <= *close).count()
+    };
+    let best = shown.iter().min_by_key(|at| std::cmp::Reverse(agree(at)))?;
+    // A cosmic ray is in one image only.
+    (all.len() == 1 || agree(best) > 1).then_some(best.0)
 }
 
 /// How the stars of two images compare, if they should share enough.
@@ -250,12 +314,12 @@ struct Placed<'a> {
     exposure: &'a Exposure,
     /// Where its stars are, less where its coordinates place them.
     shift: [f64; 2],
-    pairs: Vec<Pair>,
+    pairs: Vec<Pair<'a>>,
     /// Whether a subtraction failed.
     failed: bool,
 }
 
-impl Placed<'_> {
+impl<'a> Placed<'a> {
     fn at(&self, position: [f64; 2]) -> Option<[f64; 2]> {
         Some(moved(self.exposure.wcs.pixel(position)?, self.shift))
     }
@@ -275,7 +339,7 @@ impl Placed<'_> {
         (distance <= close).then(|| (self.sky(star), distance))
     }
 
-    fn subtract(&mut self, j: usize, template: &Exposure, tie: Option<Tie>, position: [f64; 2]) {
+    fn subtract(&mut self, j: usize, template: &'a Exposure, tie: Option<Tie>, position: [f64; 2]) {
         let pair = self
             .at(position)
             .map(|at| Pair::new(self.exposure, j, template, tie, at));
@@ -302,35 +366,48 @@ impl Placed<'_> {
             });
         }
         let at = self.at(position).ok_or(LeftOut::Failed)?;
-        let (templates, fluxes): (Vec<usize>, Vec<(f64, f64)>) = matching
+        let (used, fluxes): (Vec<&Pair>, Vec<(f64, f64)>) = matching
             .iter()
-            .filter_map(|pair| Some((pair.template, pair.flux(&self.exposure.psf, at)?)))
+            .filter_map(|pair| Some((pair, pair.flux(self.exposure, at)?)))
             .unzip();
         if fluxes.is_empty() {
             return Err(LeftOut::BadPixels);
         }
         // The pairs share the noise of the exposure, so averaging does not reduce it.
         let n = fluxes.len() as f64;
+        let before = used.iter().map(|pair| pair.reference(self.exposure, at));
+        // Without one of them, the sum with the difference would be off.
+        let before: Option<Vec<(f64, f64)>> = before.collect();
+        let reference = before.map(|before| {
+            let error = before.iter().map(|f| f.1 * f.1).sum::<f64>().sqrt();
+            (before.iter().map(|f| f.0).sum::<f64>() / n, error / n)
+        });
         Ok(Point {
             mjd: self.exposure.mjd,
             flux: fluxes.iter().map(|f| f.0).sum::<f64>() / n,
             error: fluxes.iter().map(|f| f.1).sum::<f64>() / n,
+            reference,
             zero_point,
-            templates,
+            templates: used.iter().map(|pair| pair.template).collect(),
         })
     }
 }
 
 /// What the subtraction of a template leaves for the photometry.
-struct Pair {
+struct Pair<'a> {
     template: usize,
+    reference: &'a Exposure,
     /// The difference around the source.
     around: Around,
     /// The light of the template's stars, which was taken out, and where they are.
     steady: Around,
+    /// The template with its bad pixels filled, if it shows the source's place.
+    whole: Option<Around>,
     stars: Vec<[f64; 2]>,
     /// The flux scale of the exposure over that of the template.
     scale: f64,
+    /// Where the template's stars are, less where the exposure's place them.
+    shift: [f64; 2],
 }
 
 /// The part of an image around a source.
@@ -346,15 +423,15 @@ struct Around {
     spread: Array2<f64>,
 }
 
-impl Pair {
+impl<'a> Pair<'a> {
     /// The source is at `at` on the exposure.
     fn new(
         exposure: &Exposure,
         j: usize,
-        template: &Exposure,
+        template: &'a Exposure,
         tie: Option<Tie>,
         at: [f64; 2],
-    ) -> Result<Pair, Error> {
+    ) -> Result<Pair<'a>, Error> {
         let shape = exposure.image.dim();
         let shift = tie.map_or([0.0; 2], |tie| tie.shift);
         let ratio = tie.and_then(|tie| tie.ratio).filter(|r| r.1 >= STARS);
@@ -367,8 +444,9 @@ impl Pair {
         let mut stars = Vec::new();
         let there = template.wcs.locate(exposure.wcs.direction(at));
         let there = there.map(|q| [q[0] + shift[0], q[1] + shift[1]]);
-        let there = there.filter(|_| template.camera.sharp);
-        for (star, flux) in there.map_or(Vec::new(), |at| take_stars(&mut rest, template, at)) {
+        let sharp = there.filter(|_| template.camera.sharp);
+        let taken = sharp.map_or(Vec::new(), |at| take_stars(&mut rest, template, at));
+        for &(star, flux) in &taken {
             let direction = [star[0] - shift[0], star[1] - shift[1]];
             let here = exposure.wcs.locate(template.wcs.direction(direction));
             let here = here.ok_or_else(|| Error::Input("a star is not on the image".into()))?;
@@ -398,6 +476,17 @@ impl Pair {
             }
         }
         let middle = [shape.0, shape.1].map(|n| (n as f64 - 1.0) / 2.0);
+        let whole = there.map(|there| {
+            let mut whole = rest.clone();
+            for (star, flux) in taken {
+                add_star(&mut whole, template, star, flux);
+            }
+            let place = Place::new(template, there, template.psf.scale());
+            Around {
+                variance: place.cut(&reference.variance, [0; 2]),
+                ..Around::of(template, &whole, there)
+            }
+        });
         let model = Model {
             half_width: exposure.camera.half_width,
             kernel: Basis::Polynomial {
@@ -434,6 +523,7 @@ impl Pair {
         point[[reach, reach]] = 1.0;
         Ok(Pair {
             template: j,
+            reference: template,
             around: Around {
                 image: place.cut(&difference.image, start),
                 variance: place.cut(&difference.variance, start),
@@ -441,9 +531,14 @@ impl Pair {
                 wide,
                 spread: difference.psf(point.view())?,
             },
-            steady: Around::of(exposure, &steady, at),
+            steady: Around {
+                variance: Array2::ones((place.side, place.side)),
+                ..Around::of(exposure, &steady, at)
+            },
+            whole,
             stars,
             scale: difference.solution.scale_at(middle),
+            shift,
         })
     }
 
@@ -451,12 +546,27 @@ impl Pair {
         is_same(self.scale)
     }
 
-    /// The flux of a source at a position on the detector and its error; `None`
+    /// The flux of a source at a position on the exposure and its error; `None`
     /// if there are bad pixels under it.
-    fn flux(&self, psf: &Psf, at: [f64; 2]) -> Option<(f64, f64)> {
-        let (flux, error) = self.around.flux(psf, at)?;
-        let steady = self.steady.flux(psf, at).map_or(0.0, |(flux, _)| flux);
-        Some((flux, error.hypot(INEXACT * steady)))
+    fn flux(&self, exposure: &Exposure, at: [f64; 2]) -> Option<(f64, f64)> {
+        let (flux, error) = self.around.flux(&exposure.psf, at)?;
+        if !self.reference.camera.sharp {
+            return Some((flux, error));
+        }
+        // Bad pixels can hide what the template has beside a star that was taken out.
+        let star = self.steady.flux(&exposure.psf, at);
+        let whole = self.reference(exposure, at);
+        let steady = [star, whole].into_iter().flatten().map(|f| f.0);
+        Some((flux, error.hypot(INEXACT * steady.fold(0.0, f64::max))))
+    }
+
+    /// The flux in the template at a position on the exposure, and its error. It has the
+    /// template's own scale, so that the errors of the exposures' zero points stay out of it.
+    fn reference(&self, exposure: &Exposure, at: [f64; 2]) -> Option<(f64, f64)> {
+        let template = self.reference;
+        let there = template.wcs.locate(exposure.wcs.direction(at))?;
+        let there = [there[0] + self.shift[0], there[1] + self.shift[1]];
+        self.whole.as_ref()?.flux(&template.psf, there)
     }
 }
 
@@ -649,6 +759,15 @@ impl Around {
         }
         let (flux, error) = (top / bottom, noise.sqrt() / bottom);
         (flux.is_finite() && error > 0.0).then_some((flux, error))
+    }
+
+    /// Where the brightest source next to a position is, if there is one, with pixels of
+    /// this many arcseconds.
+    fn nucleus(&self, psf: &Psf, near: [f64; 2], pixel: f64) -> Option<[f64; 2]> {
+        let farthest = (NUCLEUS / pixel).max(CLOSE * self.wide);
+        let at = self.center(psf, near, farthest)?;
+        let (flux, error) = self.flux(psf, at)?;
+        (flux > CENTRED * error).then_some(at)
     }
 
     /// The position and the flux of the star or nucleus at a position, without the light

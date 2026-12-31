@@ -225,7 +225,7 @@ fn shape(detector: &str, band: &str, width: f64) -> Result<Option<Psf>, Error> {
 mod tests {
     use super::*;
     use crate::common::Random;
-    use crate::{Exposure, LeftOut, light_curve};
+    use crate::{Aim, Exposure, LeftOut, light_curve};
 
     #[test]
     fn stripes_go_and_sources_stay() {
@@ -309,7 +309,7 @@ mod tests {
         let old = old.map(|(shift, seed)| Exposure::new(field(None, shift, seed), asked));
         let new = Exposure::new(new, asked).unwrap();
         assert!(new.stars.len() < 5, "{} stars", new.stars.len());
-        let curve = light_curve(&[new], &old.map(Result::unwrap), asked, false);
+        let curve = light_curve(&[new], &old.map(Result::unwrap), asked, Aim::Near);
         let point = curve.points[0].as_ref().unwrap();
         assert!(curve.detected && curve.offset.unwrap() < 0.01, "{curve:?}");
         assert!((point.flux - 200.0).abs() < 3.0 * point.error, "{point:?}");
@@ -327,7 +327,7 @@ mod tests {
             // What is left of the sources, and the noise of one image.
             new.data = &new.data * left + (&noise - &field(None, [0.0; 2], 31).data);
             let new = Exposure::new(new, asked).unwrap();
-            let curve = light_curve(&[new], std::slice::from_ref(&old), asked, false);
+            let curve = light_curve(&[new], std::slice::from_ref(&old), asked, Aim::Near);
             assert_eq!(curve.points[0], Err(LeftOut::NoMatch), "{left}");
         }
     }

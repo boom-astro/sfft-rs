@@ -8,7 +8,7 @@ use common::Random;
 use ndarray::Array2;
 use phot::roman::{File, Gwcs};
 use phot::{
-    Camera, Exposure, Image, LeftOut, Light, Noise, Wcs, light_curve, separation, unit_vector,
+    Aim, Camera, Exposure, Image, LeftOut, Light, Noise, Wcs, light_curve, separation, unit_vector,
 };
 use skydiff::Interpolation;
 
@@ -134,7 +134,7 @@ fn a_transient_is_measured_where_it_is() {
     let elsewhere = image(&self::stars(8), [1700, 1700], [0.0, 0.0], 16);
     let elsewhere = Exposure::new(elsewhere, asked).unwrap();
 
-    let curve = light_curve(&exposures, &[elsewhere.clone(), template], asked, false);
+    let curve = light_curve(&exposures, &[elsewhere.clone(), template], asked, Aim::Near);
     // The template's own coordinates are what positions are on.
     let on_template = wcs([1706, 1698]);
     let place = on_template.pixel(truth).unwrap();
@@ -147,12 +147,14 @@ fn a_transient_is_measured_where_it_is() {
         assert!(off.abs() < 3.0, "{point:?}, and {flux} was put in");
         assert!((5.0..40.0).contains(&point.error), "{point:?}");
         assert_eq!(point.templates, [1]);
+        let (before, error) = point.reference.unwrap();
+        assert!(before.abs() < 3.0 * error, "{point:?}");
         let (offset, stars) = point.zero_point.unwrap();
         assert!(offset.abs() < 0.01 && stars > 60, "{point:?}");
     }
     assert_eq!(curve.points[4], Err(LeftOut::BadPixels));
 
-    let curve = light_curve(&exposures, &[elsewhere], asked, false);
+    let curve = light_curve(&exposures, &[elsewhere], asked, Aim::Near);
     assert!(curve.points.iter().all(|p| *p == Err(LeftOut::NoMatch)));
     assert_eq!((curve.position, curve.offset), (asked, None));
 }
@@ -178,7 +180,7 @@ fn a_bright_star_that_stays_the_same_has_no_flux() {
     let template = image(&with(steady), [1706, 1698], [0.4, 0.3], 15);
     let template = Exposure::new(template, asked).unwrap();
 
-    let curve = light_curve(&exposures, &[template], asked, false);
+    let curve = light_curve(&exposures, &[template], asked, Aim::Near);
     assert!((curve.offset.unwrap() - 0.05).abs() < 0.1, "{curve:?}");
     for (point, change) in curve.points.iter().zip(changes) {
         let point = point.as_ref().unwrap();
@@ -190,7 +192,110 @@ fn a_bright_star_that_stays_the_same_has_no_flux() {
             (0.015..0.025).contains(&(point.error / steady)),
             "{point:?}"
         );
+        let (before, error) = point.reference.unwrap();
+        assert!((before / steady - 1.0).abs() < 0.01, "{point:?}");
+        assert!(error < 0.005 * steady, "{point:?}");
     }
+}
+
+#[test]
+fn the_light_of_a_galaxy_under_the_source_adds_to_the_error() {
+    let at = |y: f64, x: f64| wcs([1700, 1700]).sky([320.0 + y, 320.0 + x]);
+    let steps = (-12..=12).flat_map(|y| (-12..=12).map(move |x| [y, x].map(f64::from)));
+    let galaxy = steps.map(|[y, x]| (at(y / 2.0, x / 2.0), 4000.0 * (-y.hypot(x) / 4.0).exp()));
+    let all: Vec<Source> = stars(7).into_iter().chain(galaxy).collect();
+    let source = at(1.0, 0.5);
+    let seen = |origin, seed| {
+        let image = image(&all, origin, [0.0; 2], seed);
+        Exposure::new(image, source).unwrap()
+    };
+    let exposures = [seen([1712, 1691], 41), seen([1695, 1704], 42)];
+    let curve = light_curve(&exposures, &[seen([1706, 1698], 43)], source, Aim::Known);
+    for point in &curve.points {
+        let point = point.as_ref().unwrap();
+        let (before, _) = point.reference.unwrap();
+        assert!(before > 10_000.0, "{point:?}");
+        let share = point.error / before;
+        assert!((0.02..0.03).contains(&share), "{point:?}");
+        assert!(point.flux.abs() < 3.0 * point.error, "{point:?}");
+    }
+}
+
+#[test]
+fn a_nucleus_is_measured_where_the_templates_show_it() {
+    let stars = stars(7);
+    let truth = wcs([1700, 1700]).sky([320.3, 319.6]);
+    let asked = [truth[0], truth[1] - 0.2 / 3600.0];
+    let with = |flux: f64| [stars.as_slice(), &[(truth, flux)]].concat();
+    let seen = |flux, origin, shift, seed| {
+        let image = image(&with(flux), origin, shift, seed);
+        Exposure::new(image, asked).unwrap()
+    };
+    let flux = 20_000.0;
+    let exposures = [
+        seen(flux, [1712, 1691], [0.3, -0.2], 51),
+        seen(1.2 * flux, [1695, 1704], [-0.2, 0.4], 52),
+    ];
+    let templates = [seen(flux, [1706, 1698], [0.0; 2], 53)];
+
+    let curve = light_curve(&exposures[..1], &templates, asked, Aim::Near);
+    assert_eq!(curve.offset, None);
+    let curve = light_curve(&exposures, &templates, asked, Aim::Nucleus);
+    assert!((curve.offset.unwrap() - 0.2).abs() < 0.01, "{curve:?}");
+    assert!(!curve.detected);
+    for (point, change) in curve.points.iter().zip([0.0, 0.2 * flux]) {
+        let point = point.as_ref().unwrap();
+        assert!((point.flux - change).abs() < 0.01 * flux, "{point:?}");
+        let (before, _) = point.reference.unwrap();
+        assert!((before / flux - 1.0).abs() < 0.01, "{point:?}");
+    }
+
+    // A cosmic ray that outshines it in the first of two templates.
+    let mut hit = image(&with(flux), [1706, 1698], [0.0; 2], 56);
+    let ray = hit.wcs.pixel(asked).unwrap().map(|v| v.round() as usize);
+    hit.data[ray] += 4.0 * (flux / NJY) as f32;
+    let hit = Exposure::new(hit, asked).unwrap();
+    let both = [hit, templates[0].clone()];
+    let curve = light_curve(&exposures, &both, asked, Aim::Nucleus);
+    assert!((curve.offset.unwrap() - 0.2).abs() < 0.01, "{curve:?}");
+
+    let empty = [seen(0.0, [1706, 1698], [0.0; 2], 54)];
+    let curve = light_curve(
+        &[seen(0.0, [1712, 1691], [0.0; 2], 55)],
+        &empty,
+        asked,
+        Aim::Nucleus,
+    );
+    assert_eq!((curve.position, curve.offset), (asked, None));
+}
+
+#[test]
+fn a_bad_pixel_does_not_hide_the_flux_in_the_templates() {
+    let at = |y: f64, x: f64| wcs([1700, 1700]).sky([320.0 + y, 320.0 + x]);
+    let steps = (-20..=20).flat_map(|y| (-20..=20).map(move |x| [y, x].map(f64::from)));
+    let light = |[y, x]: [f64; 2]| 300.0 * (-(y * y + x * x) / 100.0).exp();
+    let galaxy = steps.map(|[y, x]| (at(y, x), light([y, x])));
+    let all: Vec<Source> = stars(7).into_iter().chain(galaxy).collect();
+    let source = at(0.0, 0.0);
+    let seen = |bad: bool, seed| {
+        let mut image = image(&all, [1700, 1700], [0.0; 2], seed);
+        if bad {
+            image.data[[320, 320]] = f32::NAN;
+        }
+        Exposure::new(image, source).unwrap()
+    };
+    let exposures = [seen(false, 44)];
+    let before = |templates: &[Exposure]| {
+        let curve = light_curve(&exposures, templates, source, Aim::Known);
+        let point = curve.points[0].as_ref().unwrap();
+        assert_eq!(point.templates.len(), templates.len());
+        let (before, _) = point.reference.unwrap();
+        assert!(point.error > 0.02 * before, "{point:?}");
+        before
+    };
+    let right = before(&[seen(false, 43)]);
+    let ratio = before(&[seen(true, 43)]) / right;
+    assert!((ratio - 1.0).abs() < 0.03, "{ratio}");
 }
 
 #[test]
@@ -210,11 +315,11 @@ fn a_faint_transient_next_to_a_star_is_measured_where_it_is_known_to_be() {
     let (before, after) = (exposures(0.0), exposures(180.0));
 
     // The noise is the same in both.
-    let gained = |known: bool| {
+    let gained = |aim: Aim| {
         let flux = |exposures: &[Exposure]| {
-            let curve = light_curve(exposures, &templates, truth, known);
+            let curve = light_curve(exposures, &templates, truth, aim);
             assert!(
-                !curve.detected && curve.offset.is_some() != known,
+                !curve.detected && curve.offset.is_some() == (aim == Aim::Near),
                 "{curve:?}"
             );
             let fluxes = curve.points.iter().map(|p| p.as_ref().unwrap().flux);
@@ -222,7 +327,7 @@ fn a_faint_transient_next_to_a_star_is_measured_where_it_is_known_to_be() {
         };
         flux(&after) - flux(&before)
     };
-    let (known, unknown) = (gained(true), gained(false));
+    let (known, unknown) = (gained(Aim::Known), gained(Aim::Near));
     assert!((known - 180.0).abs() < 9.0, "{known}");
     assert!(unknown < 0.8 * 180.0, "{unknown}");
 }
@@ -254,7 +359,7 @@ fn a_spike_that_turns_does_not_spoil_the_match() {
         seen(1000.0, [1695, 1704], 0.1, 62),
     ];
     let templates = [seen(1000.0, [1706, 1698], 1.2, 63)];
-    let curve = light_curve(&exposures, &templates, at, true);
+    let curve = light_curve(&exposures, &templates, at, Aim::Known);
     for (point, change) in curve.points.iter().zip([500.0, 0.0]) {
         let point = point.as_ref().unwrap();
         assert!((point.flux - change).abs() < 3.0 * point.error, "{point:?}");
