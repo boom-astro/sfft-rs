@@ -56,6 +56,8 @@ pub fn open(path: &Path, crowded: Option<bool>) -> Result<Exposure, Error> {
     // Only the files of cameras with several detectors need a position.
     let mut image = Image::open(path, [0.0; 2])?;
     image.camera.crowded = crowded;
+    // The score tells candidates on spikes.
+    image.camera.spikes = None;
     Ok(Exposure::whole(image)?)
 }
 

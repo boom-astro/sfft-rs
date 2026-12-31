@@ -2,8 +2,10 @@ use ndarray::{Array2, s};
 
 use crate::psf::Psf;
 use crate::sky::Sky;
-use crate::{Camera, Error, Image, Noise, Wcs, fit_pixels, stars};
+use crate::{Camera, Error, Image, Noise, Wcs, fit_pixels, spikes, stars};
 
+/// Stars so many pixels beyond the cutout are looked at for their spikes.
+const BEYOND: usize = 256;
 /// Pixels between the positions where the pixel area is computed.
 const AREA_STEP: usize = 64;
 /// How many times its error the sky may scatter before stars must be the reason.
@@ -143,6 +145,20 @@ impl Exposure {
         let noise = noisy(sky.noise(origin, size));
         let mut cut = data.slice(part).to_owned();
         let mut cut_error = error.slice(part).to_owned();
+        if let Some(spikes) = camera.spikes.filter(|_| !crowded) {
+            let from = origin.map(|o| o.saturating_sub(BEYOND));
+            let to = [origin[0] + size.0, origin[1] + size.1].map(|o| o + BEYOND);
+            let to = [to[0].min(shape.0), to[1].min(shape.1)];
+            let wide = data.slice(s![from[0]..to[0], from[1]..to[1]]);
+            let found = spikes::find(wide, noise, &spikes);
+            let found = found.slice(s![origin[0] - from[0].., origin[1] - from[1]..]);
+            let found = found.slice(s![..size.0, ..size.1]);
+            cut.zip_mut_with(&found, |v, is_spike| {
+                if *is_spike {
+                    *v = f32::NAN;
+                }
+            });
+        }
         let fit = fit_pixels(cut.view(), noise, image.linear, psf.scale());
         let scales = Scales::new(size, |[y, x]| {
             scale([y + origin[0] as f64, x + origin[1] as f64])
