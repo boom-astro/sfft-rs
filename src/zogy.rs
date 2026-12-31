@@ -299,8 +299,8 @@ pub fn subtract_zogy<P: Pixel>(
     let tiles = (image, variance, seen, flux, error, score);
     let tiles = tiles.into_par_iter().zip(blocks.cut(&mut covered));
     let parts = tiles.zip(&noise).map_init(
-        || Bench::new(&blocks),
-        |bench, ((images, (start, mut covered)), noise)| {
+        || (Bench::new(&blocks), Vec::new(), [Vec::new(), Vec::new()]),
+        |(bench, noise_buf, light_buf), ((images, (start, mut covered)), noise)| {
             let ((_, mut image), (_, mut variance), (_, mut seen), flux, error, score) = images;
             let ((_, mut flux), (_, mut error), (_, mut score)) = (flux, error, score);
             let Some((sigmas, ratio)) = *noise else {
@@ -330,18 +330,18 @@ pub fn subtract_zogy<P: Pixel>(
                 write(variance.row_mut(y), row);
             });
             let [science, reference] = &filters.flux_squares;
-            let mut noise = Array2::zeros(size);
+            noise_buf.resize(size.0 * size.1, 0.0);
             bench.rows(&[(2, science), (3, reference)], size, 0, |y, row| {
-                write(noise.row_mut(y), row);
+                noise_buf[y * size.1..(y + 1) * size.1].copy_from_slice(row);
             });
             // With a pixel more on each side, for the slopes.
-            let light = [0, 1].map(|i| {
-                let mut light = Array2::zeros((size.0 + 2, size.1 + 2));
+            let stride = size.1 + 2;
+            for (i, buf) in light_buf.iter_mut().enumerate() {
+                buf.resize((size.0 + 2) * stride, 0.0);
                 bench.rows(&[(i, &filters.flux[i])], size, 1, |y, row| {
-                    write(light.row_mut(y), row);
+                    buf[y * stride..(y + 1) * stride].copy_from_slice(row);
                 });
-                light
-            });
+            }
             if pair.is_whole(start, size, half) {
                 covered.fill(1.0);
             } else {
@@ -353,32 +353,38 @@ pub fn subtract_zogy<P: Pixel>(
 
             let nothing = P::from_value(f64::NAN);
             let moved = settings.position_error.powi(2);
-            for (y, x) in (0..size.0).flat_map(|y| (0..size.1).map(move |x| (y, x))) {
-                let (at, place) = ([y, x], [start[0] + y, start[1] + x]);
-                let share = covered[at].clamp(0.0, 1.0);
-                covered[at] = share;
-                let inside = (0..2).all(|i| {
-                    let n = [shape.0, shape.1][i];
-                    place[i] >= half && place[i] + half < n
-                });
-                if !inside || pair.valid[place] == 0.0 {
-                    image[at] = nothing;
-                    seen[at] = nothing;
-                }
-                if !inside || f64::from(share) < COVERED {
-                    if !inside {
-                        variance[at] = nothing;
+            for y in 0..size.0 {
+                let place_y = start[0] + y;
+                let inside_y = place_y >= half && place_y + half < shape.0;
+                for x in 0..size.1 {
+                    let at = [y, x];
+                    let place = [place_y, start[1] + x];
+                    let share = covered[at].clamp(0.0, 1.0);
+                    covered[at] = share;
+                    let inside = inside_y && place[1] >= half && place[1] + half < shape.1;
+                    if !inside || pair.valid[place] == 0.0 {
+                        image[at] = nothing;
+                        seen[at] = nothing;
                     }
-                    continue;
-                }
-                let value = light[0][[y + 1, x + 1]] + light[1][[y + 1, x + 1]];
-                let slopes = light.iter().map(|v| slope(v, [y + 1, x + 1]));
-                let slopes: f64 = slopes.flatten().map(|v| v * v).sum();
-                let noise: f64 = noise[at];
-                if noise > 0.0 {
-                    flux[at] = P::from_value(value);
-                    error[at] = P::from_value(noise.sqrt());
-                    score[at] = P::from_value(value / (noise + moved * slopes).sqrt());
+                    if !inside || f64::from(share) < COVERED {
+                        if !inside {
+                            variance[at] = nothing;
+                        }
+                        continue;
+                    }
+                    let idx = (y + 1) * stride + (x + 1);
+                    let value = light_buf[0][idx] + light_buf[1][idx];
+                    let s0y = (light_buf[0][idx + stride] - light_buf[0][idx - stride]) * 0.5;
+                    let s0x = (light_buf[0][idx + 1] - light_buf[0][idx - 1]) * 0.5;
+                    let s1y = (light_buf[1][idx + stride] - light_buf[1][idx - stride]) * 0.5;
+                    let s1x = (light_buf[1][idx + 1] - light_buf[1][idx - 1]) * 0.5;
+                    let slopes = s0y * s0y + s0x * s0x + s1y * s1y + s1x * s1x;
+                    let noise = noise_buf[y * size.1 + x];
+                    if noise > 0.0 {
+                        flux[at] = P::from_value(value);
+                        error[at] = P::from_value(noise.sqrt());
+                        score[at] = P::from_value(value / (noise + moved * slopes).sqrt());
+                    }
                 }
             }
             Ok(Some(Part {
@@ -442,14 +448,6 @@ fn peak_weights(position: f64) -> [f64; AROUND as usize] {
     });
     let sum: f64 = weights.iter().sum();
     weights.map(|v| v / sum)
-}
-
-/// How much an image changes per pixel along each axis.
-fn slope(image: &Array2<f64>, [y, x]: [usize; 2]) -> [f64; 2] {
-    [
-        (image[[y + 1, x]] - image[[y - 1, x]]) / 2.0,
-        (image[[y, x + 1]] - image[[y, x - 1]]) / 2.0,
-    ]
 }
 
 /// The transforms of one block of a few images, and room for what is made of them.
@@ -823,9 +821,17 @@ impl<P: Pixel> Registered<P> {
         let [of_science, of_reference] = &mut self.variances;
         for ((y, x), _) in self.valid.indexed_iter().filter(|(_, v)| **v == 0.0) {
             let at = [y, x];
-            let rows = y.saturating_sub(1)..(y + 2).min(ny);
-            let beside = apart.slice(s![rows, x.saturating_sub(1)..(x + 2).min(nx)]);
-            let spread = beside.mapv(|v| v.value()).var(0.0);
+            let (mut sum, mut sum2, mut count) = (0.0, 0.0, 0usize);
+            for yy in y.saturating_sub(1)..(y + 2).min(ny) {
+                for xx in x.saturating_sub(1)..(x + 2).min(nx) {
+                    let v = apart[[yy, xx]].value();
+                    sum += v;
+                    sum2 += v * v;
+                    count += 1;
+                }
+            }
+            let mean = sum / count as f64;
+            let spread = (sum2 / count as f64 - mean * mean).max(0.0);
             let known = if self.missing[1][at] {
                 let light = science[at].value();
                 reference[at] = P::from_value((light - apart[at].value()) / scale);
@@ -861,10 +867,187 @@ impl<P: Pixel> Registered<P> {
     ) -> Result<(Calibration, usize, usize), Error> {
         let count = sources.iter().filter(|source| **source).count();
         let every = count.div_ceil(PIXELS[1]).max(1);
+        let half = stars.half_width();
+        let (ny, nx) = sources.dim();
+
+        // Precompute shift-independent PSF transforms and tile spectra / science convolutions once.
+        struct BaseMatch {
+            n_probe: Spectrum,
+            r_block: Spectrum,
+            squares: [f64; 2],
+        }
+        let make_base = |start, size| -> Result<BaseMatch, Error> {
+            let [n, r] = stars.at(start, size);
+            for psf in [&n, &r] {
+                check_kernel(psf.view(), [probe.n0, probe.n1])?;
+            }
+            let squares = [&r, &n].map(|psf| psf.iter().map(|v| v * v).sum());
+            Ok(BaseMatch {
+                n_probe: probe.kernel(n.view()),
+                r_block: blocks.fft.kernel(r.view()),
+                squares,
+            })
+        };
+        let shared_base = stars
+            .are_uniform()
+            .then(|| make_base([0, 0], sources.dim()))
+            .transpose()?;
+
+        struct CachedTile {
+            start: [usize; 2],
+            size: (usize, usize),
+            base: Option<BaseMatch>,
+            light_sci: Array2<f64>,
+            ref_spec: Spectrum,
+            valid_spec: Option<Spectrum>,
+            candidates: Vec<(usize, usize)>,
+        }
+
+        let tiles: Vec<Option<CachedTile>> = blocks
+            .parts()
+            .into_par_iter()
+            .map_init(
+                || Bench::new(blocks),
+                |bench, (start, size)| -> Result<Option<CachedTile>, Error> {
+                    let part = s![start[0]..start[0] + size.0, start[1]..start[1] + size.1];
+                    let tile_sources = sources.slice(part);
+                    let mut candidates = Vec::new();
+                    for ((y, x), &src) in tile_sources.indexed_iter() {
+                        if !src {
+                            continue;
+                        }
+                        let place = [start[0] + y, start[1] + x];
+                        if place[0].min(place[1]) >= half
+                            && place[0] + half < ny
+                            && place[1] + half < nx
+                        {
+                            candidates.push((y, x));
+                        }
+                    }
+                    if candidates.is_empty() {
+                        return Ok(None);
+                    }
+                    let own_base = match &shared_base {
+                        Some(_) => None,
+                        None => Some(make_base(start, size)?),
+                    };
+                    let base = own_base.as_ref().or(shared_base.as_ref()).unwrap();
+                    bench.load(0, self.images[0].view(), start);
+                    let mut light_sci = Array2::zeros((size.0 + 2, size.1 + 2));
+                    bench.rows(&[(0, &base.r_block)], size, 1, |y, row| {
+                        write(light_sci.row_mut(y), row);
+                    });
+                    bench.load(1, self.images[1].view(), start);
+                    let ref_spec = bench.spectra[1].clone();
+                    let valid_spec = if self.is_whole(start, size, half) {
+                        None
+                    } else {
+                        bench.load(0, self.valid.view(), start);
+                        Some(bench.spectra[0].clone())
+                    };
+                    Ok(Some(CachedTile {
+                        start,
+                        size,
+                        base: own_base,
+                        light_sci,
+                        ref_spec,
+                        valid_spec,
+                        candidates,
+                    }))
+                },
+            )
+            .collect::<Result<Vec<_>, Error>>()?;
+        let tiles: Vec<CachedTile> = tiles.into_iter().flatten().collect();
+
+        let make_shifted = |base: &BaseMatch, phase: &Phase| -> (Spectrum, Spectrum) {
+            let moved = probe.inverse(|c, out| {
+                for (y, out) in out.iter_mut().enumerate() {
+                    *out = base.n_probe[c * probe.n0 + y] * phase.at(y, c);
+                }
+            });
+            let ref_filter = blocks
+                .fft
+                .kernel(stamp(&moved, 2 * (half + BEYOND) + 1).view());
+            let cover = base
+                .r_block
+                .iter()
+                .zip(&ref_filter)
+                .map(|(a, b)| (a + b) * 0.5)
+                .collect();
+            (ref_filter, cover)
+        };
+
         let mut shift = [0.0; 2];
         let mut step = f64::INFINITY;
         for _ in 0..ROUNDS {
-            let samples = self.samples(stars, sources, (blocks, probe), shift, every)?;
+            let phase = Phase::new(probe, shift);
+            let shared_shifted = shared_base.as_ref().map(|b| make_shifted(b, &phase));
+            let tile_samples: Vec<Vec<Sample>> = tiles
+                .par_iter()
+                .map_init(
+                    || (blocks.fft.work(), Vec::new(), Vec::new()),
+                    |(work, sum_spec, light_ref_buf), tile| {
+                        let base = tile.base.as_ref().or(shared_base.as_ref()).unwrap();
+                        let own_shifted;
+                        let (ref_filter, cover_filter) = match &shared_shifted {
+                            Some((rf, cf)) => (rf, cf),
+                            None => {
+                                own_shifted = make_shifted(base, &phase);
+                                (&own_shifted.0, &own_shifted.1)
+                            }
+                        };
+                        let stride = tile.size.1 + 2;
+                        light_ref_buf.resize((tile.size.0 + 2) * stride, 0.0);
+                        sum_spec.clear();
+                        sum_spec.extend(tile.ref_spec.iter().zip(ref_filter).map(|(v, f)| v * f));
+                        blocks.rows(sum_spec, work, tile.size, 1, |y, row| {
+                            light_ref_buf[y * stride..(y + 1) * stride].copy_from_slice(row);
+                        });
+                        let covered = tile.valid_spec.as_ref().map(|v_spec| {
+                            let mut cov = vec![0.0; tile.size.0 * tile.size.1];
+                            sum_spec.clear();
+                            sum_spec.extend(v_spec.iter().zip(cover_filter).map(|(v, f)| v * f));
+                            blocks.rows(sum_spec, work, tile.size, 0, |y, row| {
+                                cov[y * tile.size.1..(y + 1) * tile.size.1].copy_from_slice(row);
+                            });
+                            cov
+                        });
+                        let mut out = Vec::new();
+                        let mut seen = 0usize;
+                        for &(y, x) in &tile.candidates {
+                            if let Some(ref cov) = covered
+                                && cov[y * tile.size.1 + x] <= FITTED
+                            {
+                                continue;
+                            }
+                            if seen.is_multiple_of(every) {
+                                let place = [tile.start[0] + y, tile.start[1] + x];
+                                let idx = (y + 1) * stride + (x + 1);
+                                let sy = (light_ref_buf[idx + stride]
+                                    - light_ref_buf[idx - stride])
+                                    * 0.5;
+                                let sx = (light_ref_buf[idx + 1] - light_ref_buf[idx - 1]) * 0.5;
+                                out.push(Sample {
+                                    science: tile.light_sci[[y + 1, x + 1]],
+                                    reference: light_ref_buf[idx],
+                                    slope: [sy, sx],
+                                    variances: [
+                                        base.squares[0] * self.variances[0][place].value(),
+                                        base.squares[1] * self.variances[1][place].value(),
+                                    ],
+                                });
+                            }
+                            seen += 1;
+                        }
+                        out
+                    },
+                )
+                .collect();
+            let total_samples: usize = tile_samples.iter().map(Vec::len).sum();
+            let mut samples = Vec::with_capacity(total_samples);
+            for s in tile_samples {
+                samples.extend(s);
+            }
             let ([scale, background, y, x], fitted) = solve(&samples)?;
             shift = [shift[0] + y / scale, shift[1] + x / scale];
             step = (y / scale).hypot(x / scale);
@@ -885,111 +1068,6 @@ impl<P: Pixel> Registered<P> {
             residual: step,
         })
     }
-
-    /// The pixels to fit, given the shift so far.
-    fn samples(
-        &self,
-        stars: &Stars,
-        sources: ArrayView2<bool>,
-        (blocks, probe): (&Blocks, &Fft2),
-        shift: [f64; 2],
-        every: usize,
-    ) -> Result<Vec<Sample>, Error> {
-        let half = stars.half_width();
-        let match_at = |start, size| -> Result<Match, Error> {
-            let [n, r] = stars.at(start, size);
-            for psf in [&n, &r] {
-                check_kernel(psf.view(), [probe.n0, probe.n1])?;
-            }
-            let phase = Phase::new(probe, shift);
-            let moved = probe.kernel(n.view());
-            let moved = probe.inverse(|c, out| {
-                for (y, out) in out.iter_mut().enumerate() {
-                    *out = moved[c * probe.n0 + y] * phase.at(y, c);
-                }
-            });
-            let squares = [&r, &n].map(|psf| psf.iter().map(|v| v * v).sum());
-            let filters = [
-                blocks.fft.kernel(r.view()),
-                blocks
-                    .fft
-                    .kernel(stamp(&moved, 2 * (half + BEYOND) + 1).view()),
-            ];
-            let cover = filters[0].iter().zip(&filters[1]);
-            Ok(Match {
-                cover: cover.map(|(a, b)| (a + b) / 2.0).collect(),
-                filters,
-                squares,
-            })
-        };
-        let shared = stars
-            .are_uniform()
-            .then(|| match_at([0, 0], sources.dim()))
-            .transpose()?;
-        let (ny, nx) = sources.dim();
-        let samples = blocks.parts().into_par_iter().map_init(
-            || Bench::new(blocks),
-            |bench, (start, size)| {
-                let part = s![start[0]..start[0] + size.0, start[1]..start[1] + size.1];
-                let sources = sources.slice(part);
-                if !sources.iter().any(|source| *source) {
-                    return Ok(Vec::new());
-                }
-                let own;
-                let filters = match &shared {
-                    Some(filters) => filters,
-                    None => {
-                        own = match_at(start, size)?;
-                        &own
-                    }
-                };
-                let light = [0, 1].map(|i| {
-                    bench.load(i, self.images[i].view(), start);
-                    let mut light = Array2::zeros((size.0 + 2, size.1 + 2));
-                    bench.rows(&[(i, &filters.filters[i])], size, 1, |y, row| {
-                        write(light.row_mut(y), row);
-                    });
-                    light
-                });
-                let mut covered = Array2::from_elem(size, 1.0);
-                if !self.is_whole(start, size, half) {
-                    bench.load(0, self.valid.view(), start);
-                    bench.rows(&[(0, &filters.cover)], size, 0, |y, row| {
-                        write(covered.row_mut(y), row);
-                    });
-                }
-                let usable = sources.indexed_iter().filter(|((y, x), source)| {
-                    let place = [start[0] + y, start[1] + x];
-                    let inside = place[0].min(place[1]) >= half
-                        && place[0] + half < ny
-                        && place[1] + half < nx;
-                    **source && inside && covered[[*y, *x]] > FITTED
-                });
-                let sample = |((y, x), _): ((usize, usize), &bool)| {
-                    let (place, at) = ([start[0] + y, start[1] + x], [y + 1, x + 1]);
-                    let noise = |i: usize| filters.squares[i] * self.variances[i][place].value();
-                    Sample {
-                        science: light[0][at],
-                        reference: light[1][at],
-                        slope: slope(&light[1], at),
-                        variances: [noise(0), noise(1)],
-                    }
-                };
-                Ok(usable.step_by(every).map(sample).collect())
-            },
-        );
-        let samples = samples.collect::<Result<Vec<_>, Error>>()?;
-        Ok(samples.into_iter().flatten().collect())
-    }
-}
-
-/// The filters that give both images the same PSF, for the fit.
-struct Match {
-    filters: [Spectrum; 2],
-    /// Those of the images' variances, if they are the same as far as a PSF
-    /// reaches.
-    squares: [f64; 2],
-    cover: Spectrum,
 }
 
 /// A pixel of both images with the same PSF.
@@ -1002,14 +1080,67 @@ struct Sample {
 }
 
 impl Sample {
+    #[inline(always)]
     fn row(&self) -> [f64; 4] {
         [self.reference, 1.0, self.slope[0], self.slope[1]]
     }
 
+    #[inline(always)]
     fn weight(&self, scale: f64) -> f64 {
         let noise = self.variances[0] + scale * scale * self.variances[1];
         1.0 / (noise + (PSF_ERROR * self.science).powi(2))
     }
+}
+
+/// Solves a 4x4 symmetric positive definite system (lower triangle in column-major
+/// order) on the stack, falling back to `Factor` if nearly indefinite.
+fn solve_4x4(matrix: &[f64; 16], rhs: &[f64; 4]) -> Result<[f64; 4], Error> {
+    let mut scale = [0.0; 4];
+    for i in 0..4 {
+        let d = matrix[i * 4 + i];
+        if !(d > 0.0 && d.is_finite()) {
+            return Err(Error::Singular);
+        }
+        scale[i] = 1.0 / d.sqrt();
+    }
+    let mut l = [[0.0; 4]; 4];
+    for i in 0..4 {
+        for j in 0..=i {
+            let mut sum = matrix[j * 4 + i] * scale[i] * scale[j];
+            for (lik, ljk) in l[i][..j].iter().zip(&l[j][..j]) {
+                sum -= lik * ljk;
+            }
+            if i == j {
+                if sum <= 1e-12 {
+                    let solved = Factor::new(matrix.to_vec(), 4)?.solve(rhs);
+                    return Ok([solved[0], solved[1], solved[2], solved[3]]);
+                }
+                l[i][i] = sum.sqrt();
+            } else {
+                l[i][j] = sum / l[j][j];
+            }
+        }
+    }
+    let mut y = [0.0; 4];
+    for i in 0..4 {
+        let mut sum = rhs[i] * scale[i];
+        for k in 0..i {
+            sum -= l[i][k] * y[k];
+        }
+        y[i] = sum / l[i][i];
+    }
+    let mut x = [0.0; 4];
+    for i in (0..4).rev() {
+        let mut sum = y[i];
+        for k in i + 1..4 {
+            sum -= l[k][i] * x[k];
+        }
+        x[i] = sum / l[i][i];
+    }
+    for i in 0..4 {
+        x[i] *= scale[i];
+    }
+    Ok(x)
 }
 
 /// The scale, background and slopes that fit the samples best, by Tukey's biweight,
@@ -1019,46 +1150,84 @@ fn solve(samples: &[Sample]) -> Result<([f64; 4], usize), Error> {
         return Err(Error::Singular);
     }
     // From the median, which a few bright sources that changed do not pull.
-    let sum = |light: fn(&Sample) -> f64| samples.iter().map(light).sum::<f64>();
-    let about = sum(|s| s.science) / sum(|s| s.reference);
-    let bright = samples.iter().filter(|s| {
-        let noise = s.variances[0] + about * about * s.variances[1];
-        s.reference > 0.0 && s.science.powi(2) > 100.0 * noise
-    });
-    let mut ratios: Vec<f64> = bright.map(|s| s.science / s.reference).collect();
+    let (sum_sci, sum_ref) = samples
+        .par_iter()
+        .map(|s| (s.science, s.reference))
+        .reduce(|| (0.0, 0.0), |(a0, b0), (a1, b1)| (a0 + a1, b0 + b1));
+    let about = sum_sci / sum_ref;
+    let mut ratios: Vec<f64> = samples
+        .par_iter()
+        .filter_map(|s| {
+            let noise = s.variances[0] + about * about * s.variances[1];
+            (s.reference > 0.0 && s.science * s.science > 100.0 * noise)
+                .then_some(s.science / s.reference)
+        })
+        .collect();
     let scale = median(&mut ratios).unwrap_or(about);
-    let apart = samples.iter().map(|s| s.science - scale * s.reference);
-    let background = median(&mut apart.collect::<Vec<f64>>()).unwrap_or(0.0);
+    let mut scratch: Vec<f64> = samples
+        .par_iter()
+        .map(|s| s.science - scale * s.reference)
+        .collect();
+    let background = median(&mut scratch).unwrap_or(0.0);
     let mut x = [scale, background, 0.0, 0.0];
     let mut kept = 0;
+    let mut off = vec![0.0; samples.len()];
     for _ in 0..CLIPS {
-        let off = |s: &Sample| {
-            let model: f64 = s.row().iter().zip(x).map(|(a, x)| a * x).sum();
-            (s.science - model).abs() * s.weight(x[0]).sqrt()
-        };
-        let off: Vec<f64> = samples.iter().map(off).collect();
-        let usual = median(&mut off.clone()).unwrap_or(0.0);
+        let x_cur = x;
+        off.par_iter_mut().zip(samples).for_each(|(o, s)| {
+            let model =
+                s.reference * x_cur[0] + x_cur[1] + s.slope[0] * x_cur[2] + s.slope[1] * x_cur[3];
+            *o = (s.science - model).abs() * s.weight(x_cur[0]).sqrt();
+        });
+        scratch.copy_from_slice(&off);
+        let usual = median(&mut scratch).unwrap_or(0.0);
         let most = (CLIP * 1.4826 * usual).max(f64::MIN_POSITIVE);
-        let mut matrix = vec![0.0; 16];
-        let mut sums = [0.0; 4];
-        kept = 0;
-        for (s, off) in samples.iter().zip(&off).filter(|(_, off)| **off <= most) {
-            let share = (1.0 - (off / most).powi(2)).powi(2);
-            let (row, weight) = (s.row(), share * s.weight(x[0]));
-            for i in 0..4 {
-                sums[i] += weight * row[i] * s.science;
-                for j in 0..=i {
-                    matrix[j * 4 + i] += weight * row[i] * row[j];
+        let inv_most = 1.0 / most;
+        let (matrix, sums, kept_cur) = samples
+            .par_chunks(8192)
+            .zip(off.par_chunks(8192))
+            .map(|(s_chunk, o_chunk)| {
+                let mut m = [0.0; 16];
+                let mut b = [0.0; 4];
+                let mut k = 0usize;
+                for (s, &ov) in s_chunk.iter().zip(o_chunk) {
+                    if ov <= most {
+                        let t = ov * inv_most;
+                        let u = 1.0 - t * t;
+                        let weight = u * u * s.weight(x_cur[0]);
+                        let row = s.row();
+                        let ws = weight * s.science;
+                        for i in 0..4 {
+                            b[i] += ws * row[i];
+                            let wr = weight * row[i];
+                            for j in 0..=i {
+                                m[j * 4 + i] += wr * row[j];
+                            }
+                        }
+                        k += 1;
+                    }
                 }
-            }
-            kept += 1;
-        }
-        let found = Factor::new(matrix, 4)?.solve(&sums);
+                (m, b, k)
+            })
+            .reduce(
+                || ([0.0; 16], [0.0; 4], 0usize),
+                |(mut m0, mut b0, k0), (m1, b1, k1)| {
+                    for i in 0..16 {
+                        m0[i] += m1[i];
+                    }
+                    for i in 0..4 {
+                        b0[i] += b1[i];
+                    }
+                    (m0, b0, k0 + k1)
+                },
+            );
+        kept = kept_cur;
+        let found = solve_4x4(&matrix, &sums)?;
         if !(found[0] > 0.0 && found.iter().all(|v| v.is_finite())) {
             return Err(Error::Singular);
         }
         let settled = (found[0] / x[0] - 1.0).abs() < SETTLED;
-        x.copy_from_slice(&found);
+        x = found;
         if settled {
             break;
         }
