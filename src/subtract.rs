@@ -152,25 +152,32 @@ pub(crate) fn fill_in_place<P: Pixel>(out: &mut Array2<P>, depth: usize) -> Arra
         (y.saturating_sub(1)..(y + 2).min(ny))
             .flat_map(move |y| columns.clone().map(move |x| (y, x)))
     };
-    // The missing pixels that touch one with a value.
+    // The missing pixels that touch one with a value; reuse one `lit` scratch per thread.
     let mut edge: Vec<(usize, usize)> = (0..ny)
         .into_par_iter()
-        .flat_map_iter(|y| {
-            let mut lit = vec![false; nx];
-            for row in missing
-                .slice(s![y.saturating_sub(1)..(y + 2).min(ny), ..])
-                .rows()
-            {
-                lit.iter_mut()
-                    .zip(row)
-                    .for_each(|(lit, gone)| *lit |= !gone);
-            }
-            let row = missing.row(y);
-            (0..nx).filter_map(move |x| {
-                let touches = || lit[x.saturating_sub(1)..(x + 2).min(nx)].contains(&true);
-                (row[x] && touches()).then_some((y, x))
-            })
-        })
+        .map_init(
+            || vec![false; nx],
+            |lit, y| {
+                lit.fill(false);
+                for row in missing
+                    .slice(s![y.saturating_sub(1)..(y + 2).min(ny), ..])
+                    .rows()
+                {
+                    lit.iter_mut()
+                        .zip(row)
+                        .for_each(|(lit, gone)| *lit |= !gone);
+                }
+                let row = missing.row(y);
+                let mut row_edge = Vec::new();
+                for x in 0..nx {
+                    if row[x] && lit[x.saturating_sub(1)..(x + 2).min(nx)].contains(&true) {
+                        row_edge.push((y, x));
+                    }
+                }
+                row_edge
+            },
+        )
+        .flatten_iter()
         .collect();
     for _ in 0..depth {
         let means: Vec<f64> = edge

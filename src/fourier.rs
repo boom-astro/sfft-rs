@@ -3,6 +3,7 @@
 //! transform runs over contiguous memory.
 
 use std::collections::HashMap;
+use std::ops::{Mul, Range};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use ndarray::{Array2, ArrayView2};
@@ -241,19 +242,43 @@ impl Fft2 {
         }
     }
 
-    /// [`forward`](Self::forward) on one thread. `fill` writes all of a row, or
-    /// returns false for a row of zeros.
-    pub fn forward_rows(
+    /// [`forward`](Self::forward) on one thread, transforming only rows in `y_range` and
+    /// treating all other rows as zero.
+    pub fn forward_rows_range(
         &self,
         spectrum: &mut Spectrum,
         work: &mut Work,
+        y_range: Range<usize>,
+        fill: impl Fn(usize, &mut [f64]) -> bool,
+    ) {
+        self.row_forward_into(spectrum, work, y_range, fill);
+        let scratch = &mut work.scratch[..self.column_forward.get_inplace_scratch_len()];
+        self.column_forward.process_with_scratch(spectrum, scratch);
+    }
+
+    /// Runs row forward FFTs and blocked transpose into `spectrum` for `y_range`, zeroing
+    /// rows outside `y_range`.
+    fn row_forward_into(
+        &self,
+        spectrum: &mut Spectrum,
+        work: &mut Work,
+        y_range: Range<usize>,
         fill: impl Fn(usize, &mut [f64]) -> bool,
     ) {
         let nc = self.n_columns;
+        let y_start = y_range.start.min(self.n0);
+        let y_end = y_range.end.min(self.n0);
         spectrum.resize(self.n0 * nc, ZERO);
+        if y_start > 0 || y_end < self.n0 {
+            for col in spectrum.chunks_exact_mut(self.n0) {
+                col[..y_start].fill(ZERO);
+                col[y_end..].fill(ZERO);
+            }
+        }
         let mut tile = [[ZERO; BLOCK]; BLOCK];
-        for first in (0..self.n0).step_by(BLOCK) {
-            let height = BLOCK.min(self.n0 - first);
+        let mut first = y_start;
+        while first < y_end {
+            let height = BLOCK.min(y_end - first);
             for (y, out) in work.rows.chunks_exact_mut(nc).take(height).enumerate() {
                 if !fill(first + y, &mut work.row) {
                     out.fill(ZERO);
@@ -276,25 +301,39 @@ impl Fft2 {
                         .copy_from_slice(&col[..height]);
                 }
             }
+            first += height;
         }
-        let scratch = &mut work.scratch[..self.column_forward.get_inplace_scratch_len()];
-        self.column_forward.process_with_scratch(spectrum, scratch);
     }
 
-    /// Undoes [`forward_rows`](Self::forward_rows) and hands over each row. The
-    /// spectrum is used up.
-    pub fn inverse_rows(
+    /// Undoes [`forward_rows_range`](Self::forward_rows_range) and hands over only rows in
+    /// `y_range`, skipping inverse row FFTs on discarded margin rows.
+    pub fn inverse_rows_range(
         &self,
         spectrum: &mut Spectrum,
         work: &mut Work,
+        y_range: Range<usize>,
+        take: impl FnMut(usize, &[f64]),
+    ) {
+        let scratch = &mut work.scratch[..self.column_inverse.get_inplace_scratch_len()];
+        self.column_inverse.process_with_scratch(spectrum, scratch);
+        self.row_inverse_from(spectrum, work, y_range, take);
+    }
+
+    /// Runs blocked transpose and row inverse FFTs only for rows in `y_range`.
+    fn row_inverse_from(
+        &self,
+        spectrum: &[Complex64],
+        work: &mut Work,
+        y_range: Range<usize>,
         mut take: impl FnMut(usize, &[f64]),
     ) {
         let nc = self.n_columns;
-        let scratch = &mut work.scratch[..self.column_inverse.get_inplace_scratch_len()];
-        self.column_inverse.process_with_scratch(spectrum, scratch);
+        let y_start = y_range.start.min(self.n0);
+        let y_end = y_range.end.min(self.n0);
         let mut tile = [[ZERO; BLOCK]; BLOCK];
-        for first in (0..self.n0).step_by(BLOCK) {
-            let height = BLOCK.min(self.n0 - first);
+        let mut first = y_start;
+        while first < y_end {
+            let height = BLOCK.min(y_end - first);
             for c0 in (0..nc).step_by(BLOCK) {
                 let width = BLOCK.min(nc - c0);
                 for (c, col) in tile.iter_mut().enumerate().take(width) {
@@ -312,7 +351,43 @@ impl Fft2 {
                 self.inverse_row(row, &mut work.row, scratch);
                 take(first + y, &work.row);
             }
+            first += height;
         }
+    }
+
+    /// Single-thread fused convolution: runs row forward FFTs on `in_rows`, then fuses
+    /// `column_forward -> multiply(filter) -> column_inverse` column-by-column in L1 cache,
+    /// then runs row inverse FFTs only on `out_rows`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn convolve_rows_range<T>(
+        &self,
+        spectrum: &mut Spectrum,
+        filter: &[T],
+        work: &mut Work,
+        in_rows: Range<usize>,
+        out_rows: Range<usize>,
+        fill: impl Fn(usize, &mut [f64]) -> bool,
+        take: impl FnMut(usize, &[f64]),
+    ) where
+        T: Copy,
+        Complex64: Mul<T, Output = Complex64>,
+    {
+        self.row_forward_into(spectrum, work, in_rows, fill);
+        let fwd_len = self.column_forward.get_inplace_scratch_len();
+        let inv_len = self.column_inverse.get_inplace_scratch_len();
+        for (col, f_col) in spectrum
+            .chunks_exact_mut(self.n0)
+            .zip(filter.chunks_exact(self.n0))
+        {
+            self.column_forward
+                .process_with_scratch(col, &mut work.scratch[..fwd_len]);
+            for (v, &f) in col.iter_mut().zip(f_col) {
+                *v = *v * f;
+            }
+            self.column_inverse
+                .process_with_scratch(col, &mut work.scratch[..inv_len]);
+        }
+        self.row_inverse_from(spectrum, work, out_rows, take);
     }
 
     /// The transform of an image that fits in the grid, zero beyond it.
@@ -435,40 +510,37 @@ impl Fft2 {
     ) {
         let m = kernel.nrows() / 2;
         let side = kernel.ncols();
+        let step = Complex64::from_polar(1.0, -std::f64::consts::TAU * c as f64 / self.n1 as f64);
+        let fill_phases = |buf: &mut [Complex64]| {
+            // Build symmetric phases outward from center `b = m` with one `sin_cos`.
+            let center = m.min(side.saturating_sub(1));
+            buf[center] = Complex64::new(1.0, 0.0);
+            let mut cur = Complex64::new(1.0, 0.0);
+            for d in 1..side {
+                cur *= step;
+                if center + d < side {
+                    buf[center + d] = cur;
+                }
+                if d <= center {
+                    buf[center - d] = cur.conj();
+                }
+            }
+        };
         let mut phases = [ZERO; 32];
-        let phases_vec;
-        let phase_slice: &mut [Complex64] = if side <= phases.len() {
-            &mut phases[..side]
+        let mut phases_vec;
+        let phase_slice: &[Complex64] = if side <= phases.len() {
+            fill_phases(&mut phases[..side]);
+            &phases[..side]
         } else {
             phases_vec = vec![ZERO; side];
-            // Fallback for unusually wide kernels
-            let mut v = phases_vec;
-            for (b, ph) in v.iter_mut().enumerate() {
-                let turns = c as f64 * (b as f64 - m as f64) / self.n1 as f64;
-                *ph = Complex64::from_polar(1.0, -std::f64::consts::TAU * turns);
-            }
-            out.fill(ZERO);
-            for (a, row) in kernel.rows().into_iter().enumerate() {
-                let y = (a + self.n0 - m) % self.n0;
-                let mut sum = ZERO;
-                for (value, ph) in row.iter().zip(&v) {
-                    sum += *ph * *value;
-                }
-                out[y] = sum;
-            }
-            scratch.resize(self.column_forward.get_inplace_scratch_len(), ZERO);
-            self.column_forward.process_with_scratch(out, scratch);
-            return;
+            fill_phases(&mut phases_vec);
+            &phases_vec
         };
-        for (b, ph) in phase_slice.iter_mut().enumerate() {
-            let turns = c as f64 * (b as f64 - m as f64) / self.n1 as f64;
-            *ph = Complex64::from_polar(1.0, -std::f64::consts::TAU * turns);
-        }
         out.fill(ZERO);
         for (a, row) in kernel.rows().into_iter().enumerate() {
             let y = (a + self.n0 - m) % self.n0;
             let mut sum = ZERO;
-            for (value, ph) in row.iter().zip(phase_slice.iter()) {
+            for (value, ph) in row.iter().zip(phase_slice) {
                 sum += *ph * *value;
             }
             out[y] = sum;
@@ -540,5 +612,58 @@ mod tests {
         assert_eq!(fast_size(4088 + 8), 4096);
         assert_eq!(fast_size(97), 100);
         assert_eq!(fast_size(1), 1);
+    }
+
+    #[test]
+    fn convolve_rows_range_matches_full_fft_convolution() {
+        let (n0, n1) = (64, 48);
+        let fft = Fft2::new([n0, n1]);
+        let mut img = Array2::<f64>::zeros((n0, n1));
+        for y in 6..50 {
+            for x in 4..40 {
+                img[[y, x]] = ((y * 13 + x * 7) % 19) as f64 - 8.0;
+            }
+        }
+        let k = Array2::from_shape_fn((7, 7), |(y, x)| {
+            let dy = y as f64 - 3.0;
+            let dx = x as f64 - 3.0;
+            (-(dy * dy + dx * dx) / 3.0).exp()
+        });
+        let filter = fft.kernel(k.view());
+        let expected_spec: Spectrum = fft
+            .image(img.view())
+            .into_iter()
+            .zip(&filter)
+            .map(|(a, b)| a * b)
+            .collect();
+        let expected = fft.image_of(&expected_spec);
+
+        let mut work = fft.work();
+        let mut spec = Vec::new();
+        let mut got = Array2::<f64>::zeros((n0, n1));
+        fft.convolve_rows_range(
+            &mut spec,
+            &filter,
+            &mut work,
+            6..50,
+            10..44,
+            |y, row| {
+                row.copy_from_slice(img.row(y).as_slice().unwrap());
+                true
+            },
+            |y, row| {
+                got.row_mut(y).as_slice_mut().unwrap().copy_from_slice(row);
+            },
+        );
+        for y in 10..44 {
+            for x in 0..n1 {
+                assert!(
+                    (got[[y, x]] - expected[[y, x]]).abs() < 1e-11,
+                    "({y},{x}): got={} expected={}",
+                    got[[y, x]],
+                    expected[[y, x]]
+                );
+            }
+        }
     }
 }
