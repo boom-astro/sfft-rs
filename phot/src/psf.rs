@@ -24,6 +24,10 @@ const ROUNDS: usize = 8;
 const VARIATION: f64 = 0.02;
 /// How sharply the PSF may bend between nodes, as a share of its brightness there.
 const BEND: f64 = 1.0;
+/// How far the equations for the nodes are solved, and in how many steps at most. The nodes
+/// that few stars hold are the last to settle, and would stay where rounding leaves them.
+const SOLVED: f64 = 1e-24;
+const MOST_STEPS: usize = 500;
 /// Pixels this many errors from the PSF belong to another source.
 const OUTLIER: f64 = 5.0;
 /// How often the light of stars' neighbours is taken out with a better PSF.
@@ -36,6 +40,10 @@ const REMAINS: f64 = 0.1;
 const WORSE: f64 = 1.1;
 /// All light is taken to fall within this many pixels, where the scale is 1.
 const ALL: f64 = 10.0;
+/// How far a PSF may be from the model of it, as a share of its brightness there.
+const DRIFT: f64 = 0.1;
+/// A source whose core differs more than this from the model, beyond its noise, is not a star.
+const UNLIKE: f64 = 0.15;
 
 /// Lengths in pixels suit stars up to one pixel wide, and are to be multiplied by
 /// this for others.
@@ -164,6 +172,83 @@ impl Psf {
         psf.settle(stamps, light, false)
     }
 
+    /// A model of the PSF, from its nodes.
+    pub(crate) fn from_nodes(scale: f64, nodes: Array2<f64>) -> Result<Psf, Error> {
+        let grid = Grid::new(scale);
+        if nodes.dim() != (grid.side(), grid.side()) {
+            return Err(Error::Psf("the model has another size".into()));
+        }
+        let mut psf = Psf {
+            grid,
+            nodes,
+            middle: [0.0; 2],
+        };
+        psf.middle = psf.off_center();
+        Ok(psf)
+    }
+
+    /// How many nodes a PSF has along an axis.
+    pub(crate) fn nodes_along(reach: usize, fine: usize) -> usize {
+        2 * (reach * fine + MARGIN) + 1
+    }
+
+    /// This model of the PSF, changed as far as the stars of an image ask for it, and those
+    /// stars. It holds without any.
+    pub fn adjusted(
+        self,
+        image: ArrayView2<f32>,
+        error: ArrayView2<f32>,
+        stars: &[Star],
+    ) -> (Psf, Vec<Star>) {
+        let cut = |star: &Star| Stamp::cut(image, error, star, self.reach());
+        let mut stamps: Vec<Stamp> = stars.iter().take(MOST_STARS).filter_map(cut).collect();
+        let light = self.light_within(ALL * self.grid.scale);
+        let mut psf = self.clone();
+        let mut pool = SystemPool::new(self.grid, stamps.len());
+        for _ in 0..ROUNDS / 2 {
+            stamps.par_iter_mut().for_each(|stamp| stamp.fit(&psf));
+            stamps.retain(|stamp| stamp.is_placed() && stamp.unlike(&self) < UNLIKE);
+            psf = self.moved(&stamps, &psf, &mut pool);
+            psf.middle = psf.off_center();
+            psf.nodes *= light / psf.light_within(ALL * self.grid.scale);
+        }
+        stamps.par_iter_mut().for_each(|stamp| stamp.fit(&psf));
+        (psf, stamps.iter().map(Stamp::star).collect())
+    }
+
+    /// The PSF near this one that fits every stamp best. The stars are where the `last` one
+    /// has them.
+    fn moved(&self, stamps: &[Stamp], last: &Psf, pool: &mut SystemPool) -> Psf {
+        let reach_lim = self.reach() as f64 + 0.5;
+        let system = pool.build(stamps, |local, stamp| {
+            let inv_flux = 1.0 / stamp.flux;
+            let inv_flux2 = inv_flux * inv_flux;
+            for (p, &data) in stamp.data.indexed_iter() {
+                let offset = stamp.offset(p);
+                if data.is_nan() || offset[0].abs() > reach_lim || offset[1].abs() > reach_lim {
+                    continue;
+                }
+                let (value, model) = (data * inv_flux, last.value(offset));
+                let error2 = stamp.variance[p] * inv_flux2 + (VARIATION * model).powi(2);
+                let far = OUTLIER * OUTLIER * (error2 + (DRIFT * model).powi(2));
+                if (value - model).powi(2) <= far {
+                    local.add_pixel(offset, value - self.value(offset), 1.0 / error2);
+                }
+            }
+        });
+        let brightness: Vec<f64> = self.brightness().iter().map(|b| b * DRIFT).collect();
+        system.add_smoothness(&brightness);
+        system.add_level(&brightness);
+        let change = system.solve(&Array2::zeros(self.nodes.dim()));
+        let mut psf = Psf {
+            grid: self.grid,
+            nodes: &self.nodes + &change,
+            middle: self.middle,
+        };
+        psf.even_out();
+        psf
+    }
+
     /// The same PSF without the light of the stars' neighbours, which are among the
     /// `sources` of the image, in the order of their rows, as far as taking it out helps.
     pub fn without_neighbours(
@@ -199,6 +284,7 @@ impl Psf {
     ) -> Result<(Psf, Vec<Star>), Error> {
         let grid = self.grid;
         let psf = &mut self;
+        let mut pool = SystemPool::new(grid, stamps.len());
         let mut first = f64::INFINITY;
         for round in 0..ROUNDS {
             stamps.par_iter_mut().for_each(|stamp| stamp.fit(psf));
@@ -215,7 +301,7 @@ impl Psf {
             if round == 0 {
                 first = psf.typical_misfit(&stamps);
             }
-            *psf = psf.refined(&stamps, round > 1);
+            *psf = psf.refined(&stamps, round > 1, &mut pool);
             if level {
                 psf.end_dark();
             }
@@ -239,12 +325,7 @@ impl Psf {
         if level && (last.is_nan() || last > WORSE * first) {
             return Err(Error::Psf("the stars fit it worse and worse".into()));
         }
-        let stars = stamps.iter().map(|stamp| Star {
-            at: [0, 1].map(|i| (stamp.first[i] as f64) + stamp.center[i]),
-            flux: stamp.flux,
-        });
-        let stars = stars.collect();
-        Ok((self, stars))
+        Ok((self, stamps.iter().map(Stamp::star).collect()))
     }
 
     /// The PSF of a source `[y, x]` pixels from the centre of the stamp's middle
@@ -277,21 +358,44 @@ impl Psf {
         [offset[0] + self.middle[0], offset[1] + self.middle[1]]
     }
 
-    /// The change of the PSF per pixel along y and x.
-    fn slope(&self, offset: [f64; 2]) -> [f64; 2] {
+    /// The PSF and its change per pixel along y and x at an offset, computed
+    /// from one 4x4 node patch read.
+    #[inline]
+    fn value_and_slope(&self, offset: [f64; 2]) -> (f64, [f64; 2]) {
         let offset = self.on_nodes(offset);
-        let (first, [wy, wx]) = self.grid.weights(offset, spline);
-        let (_, [sy, sx]) = self.grid.weights(offset, spline_slope);
-        [self.sum(first, &sy, &wx), self.sum(first, &wy, &sx)].map(|s| s * self.grid.fine as f64)
+        let last = self.grid.side() as f64 - 2.001;
+        let fine = self.grid.fine as f64;
+        let center = self.grid.center() as f64;
+        let ny = (offset[0] * fine + center).clamp(1.0, last);
+        let nx = (offset[1] * fine + center).clamp(1.0, last);
+        let (y, x) = (ny as usize - 1, nx as usize - 1);
+        let (ty, tx) = (ny - ny.floor(), nx - nx.floor());
+        let (wy, wx) = (spline(ty), spline(tx));
+        let (sy, sx) = (spline_slope(ty), spline_slope(tx));
+        let stride = self.nodes.ncols();
+        let nodes = self.nodes.as_slice().expect("psf nodes are contiguous");
+        let (mut val, mut dy, mut dx) = (0.0, 0.0, 0.0);
+        for i in 0..4 {
+            let row = &nodes[(y + i) * stride + x..][..4];
+            let rx = wx[0] * row[0] + wx[1] * row[1] + wx[2] * row[2] + wx[3] * row[3];
+            let rsx = sx[0] * row[0] + sx[1] * row[1] + sx[2] * row[2] + sx[3] * row[3];
+            val += wy[i] * rx;
+            dy += sy[i] * rx;
+            dx += wy[i] * rsx;
+        }
+        (val, [dy * fine, dx * fine])
     }
 
+    #[inline]
     fn sum(&self, [y, x]: [usize; 2], wy: &[f64; 4], wx: &[f64; 4]) -> f64 {
-        let row = |i: usize| {
-            (0..4)
-                .map(|j| wx[j] * self.nodes[[y + i, x + j]])
-                .sum::<f64>()
-        };
-        (0..4).map(|i| wy[i] * row(i)).sum()
+        let stride = self.nodes.ncols();
+        let nodes = self.nodes.as_slice().expect("psf nodes are contiguous");
+        let mut total = 0.0;
+        for i in 0..4 {
+            let row = &nodes[(y + i) * stride + x..][..4];
+            total += wy[i] * (wx[0] * row[0] + wx[1] * row[1] + wx[2] * row[2] + wx[3] * row[3]);
+        }
+        total
     }
 
     fn light_within(&self, radius: f64) -> f64 {
@@ -333,26 +437,27 @@ impl Psf {
 
     /// The smooth PSF that fits every stamp best, given the stars' positions and
     /// fluxes.
-    fn refined(&self, stamps: &[Stamp], clip: bool) -> Psf {
-        let mut system = System::new(self.grid);
-        for stamp in stamps {
+    fn refined(&self, stamps: &[Stamp], clip: bool, pool: &mut SystemPool) -> Psf {
+        let reach_lim = self.reach() as f64 + 0.5;
+        let system = pool.build(stamps, |local, stamp| {
+            let inv_flux = 1.0 / stamp.flux;
+            let inv_flux2 = inv_flux * inv_flux;
             for (p, &data) in stamp.data.indexed_iter() {
                 let offset = stamp.offset(p);
-                if data.is_nan() || offset.iter().any(|o| o.abs() > self.reach() as f64 + 0.5) {
+                if data.is_nan() || offset[0].abs() > reach_lim || offset[1].abs() > reach_lim {
                     continue;
                 }
-                let (value, model) = (data / stamp.flux, self.value(offset));
-                let error = stamp.variance[p].sqrt() / stamp.flux;
-                let error2 = error * error + (VARIATION * model).powi(2);
+                let (value, model) = (data * inv_flux, self.value(offset));
+                let error2 = stamp.variance[p] * inv_flux2 + (VARIATION * model).powi(2);
                 if clip
                     && (value - model).powi(2)
                         > OUTLIER * OUTLIER * (error2 + (0.1 * model).powi(2))
                 {
                     continue;
                 }
-                system.add_pixel(offset, value, 1.0 / error2);
+                local.add_pixel(offset, value, 1.0 / error2);
             }
-        }
+        });
         system.add_smoothness(&self.brightness());
         let mut psf = Psf {
             grid: self.grid,
@@ -481,29 +586,41 @@ impl Stamp {
         let pixels: Vec<((usize, usize), f64)> = pixels.collect();
         for round in 0..4 {
             // The sky, the fluxes, and from the second round on the shifts times them.
-            let n = 1 + at.len() * if round == 0 { 1 } else { 3 };
+            let m = at.len();
+            let n = 1 + m * if round == 0 { 1 } else { 3 };
             let (mut a, mut b) = (vec![0.0; n * n], vec![0.0; n]);
-            let mut terms = vec![(0, 1.0)];
-            for (p, v) in &pixels {
-                terms.truncate(1);
+            let mut terms = Vec::with_capacity(n);
+            let mut shifts: Vec<(usize, f64)> = Vec::with_capacity(2 * m);
+            for &(p, v) in &pixels {
+                terms.clear();
+                terms.push((0, 1.0));
+                shifts.clear();
                 for (i, on) in at.iter().enumerate() {
                     let offset = [p.0 as f64 - on[0], p.1 as f64 - on[1]];
-                    if offset.iter().any(|o| o.abs() > reach) {
+                    if offset[0].abs() > reach || offset[1].abs() > reach {
                         continue;
                     }
-                    terms.push((1 + i, psf.value(offset)));
                     if round > 0 {
-                        let [y, x] = psf.slope(offset).map(|s| -s * flux[i]);
-                        terms.push((1 + at.len() + 2 * i, y));
-                        terms.push((2 + at.len() + 2 * i, x));
+                        let (val, [sy, sx]) = psf.value_and_slope(offset);
+                        terms.push((1 + i, val));
+                        shifts.push((1 + m + 2 * i, -sy * flux[i]));
+                        shifts.push((2 + m + 2 * i, -sx * flux[i]));
+                    } else {
+                        terms.push((1 + i, psf.value(offset)));
                     }
                 }
-                let weight = 1.0 / (self.variance[*p] + (VARIATION * v).powi(2));
-                for (i, s) in &terms {
-                    b[*i] += weight * s * v;
-                    for (j, t) in &terms {
-                        a[i * n + j] += weight * s * t;
+                terms.extend_from_slice(&shifts);
+                let weight = 1.0 / (self.variance[p] + (VARIATION * v).powi(2));
+                // `terms` is strictly increasing by column index, so every `(i, j)` with `j < i`
+                // lands directly in the lower triangle.
+                for (idx_a, &(i, s)) in terms.iter().enumerate() {
+                    let ws = weight * s;
+                    b[i] += ws * v;
+                    let row = &mut a[i * n..i * n + n];
+                    for &(j, t) in &terms[..idx_a] {
+                        row[j] += ws * t;
                     }
+                    row[i] += ws * s;
                 }
             }
             for i in 0..n {
@@ -546,13 +663,16 @@ impl Stamp {
             let mut b = [0.0; 3];
             for p in self.core(psf.grid) {
                 let offset = self.offset(p);
-                let model = psf.value(offset);
-                let [sy, sx] = psf.slope(offset);
+                let (model, [sy, sx]) = psf.value_and_slope(offset);
                 let terms = [model, -sy, -sx];
-                let error2 = self.variance[p] + (VARIATION * model * self.flux).powi(2);
+                let inv_error2 = 1.0 / (self.variance[p] + (VARIATION * model * self.flux).powi(2));
+                let v = self.data[p];
                 for i in 0..3 {
-                    b[i] += terms[i] * self.data[p] / error2;
-                    (0..3).for_each(|j| a[i][j] += terms[i] * terms[j] / error2);
+                    let wt = terms[i] * inv_error2;
+                    b[i] += wt * v;
+                    for j in 0..3 {
+                        a[i][j] += wt * terms[j];
+                    }
                 }
             }
             let solved = solve3(a, b).filter(|v| v.iter().all(|v| v.is_finite()) && v[0] != 0.0);
@@ -575,6 +695,26 @@ impl Stamp {
         self.flux > 0.0 && self.center.iter().all(|c| near(*c))
     }
 
+    fn star(&self) -> Star {
+        Star {
+            at: [0, 1].map(|i| (self.first[i] as f64) + self.center[i]),
+            flux: self.flux,
+        }
+    }
+
+    /// Like `misfit`, without what the noise adds to it.
+    fn unlike(&self, psf: &Psf) -> f64 {
+        let mut all = 0.0;
+        let mut off = 0.0;
+        for p in self.core(psf.grid) {
+            let model = psf.value(self.offset(p));
+            let own = (self.data[p] / self.flux - model).powi(2);
+            off += own - self.variance[p] / self.flux.powi(2);
+            all += model * model;
+        }
+        (off / all).max(0.0).sqrt()
+    }
+
     /// The difference from the PSF in the core, as a share of the PSF.
     fn misfit(&self, psf: &Psf) -> f64 {
         let (mut off, mut all) = (0.0, 0.0);
@@ -595,6 +735,68 @@ struct System {
     right: Vec<f64>,
 }
 
+/// Reusable per-chunk [`System`] buffers across PSF refinement rounds.
+struct SystemPool {
+    parts: Vec<System>,
+    total: System,
+}
+
+impl SystemPool {
+    /// Fixed chunk cap so partial sums and merge order are independent of thread count.
+    const MAX_PARTS: usize = 16;
+    const MIN_CHUNK: usize = 16;
+
+    fn new(grid: Grid, n_stamps: usize) -> Self {
+        let n_parts = n_stamps.div_ceil(Self::MIN_CHUNK).clamp(1, Self::MAX_PARTS);
+        SystemPool {
+            parts: (0..n_parts).map(|_| System::new(grid)).collect(),
+            total: System::new(grid),
+        }
+    }
+
+    /// Accumulates stamps across fixed `parts` in parallel, then merges in deterministic order.
+    fn build(
+        &mut self,
+        stamps: &[Stamp],
+        add_stamp: impl Fn(&mut System, &Stamp) + Sync,
+    ) -> &mut System {
+        let n_parts = self
+            .parts
+            .len()
+            .min(stamps.len().div_ceil(Self::MIN_CHUNK).max(1));
+        if n_parts <= 1 {
+            self.total.clear();
+            for stamp in stamps {
+                add_stamp(&mut self.total, stamp);
+            }
+            return &mut self.total;
+        }
+        let chunk_size = stamps.len().div_ceil(n_parts);
+        let used = stamps.len().div_ceil(chunk_size);
+        self.parts[..used]
+            .par_iter_mut()
+            .zip(stamps.par_chunks(chunk_size))
+            .for_each(|(local, chunk)| {
+                local.clear();
+                for stamp in chunk {
+                    add_stamp(local, stamp);
+                }
+            });
+        self.total.clear();
+        for part in &self.parts[..used] {
+            for (ar, br) in self.total.matrix.iter_mut().zip(&part.matrix) {
+                for k in 0..49 {
+                    ar[k] += br[k];
+                }
+            }
+            for (ar, br) in self.total.right.iter_mut().zip(&part.right) {
+                *ar += *br;
+            }
+        }
+        &mut self.total
+    }
+}
+
 impl System {
     fn new(grid: Grid) -> System {
         System {
@@ -604,18 +806,30 @@ impl System {
         }
     }
 
+    fn clear(&mut self) {
+        self.matrix.fill([0.0; 49]);
+        self.right.fill(0.0);
+    }
+
     fn add_pixel(&mut self, offset: [f64; 2], value: f64, weight: f64) {
         let ([y, x], [wy, wx]) = self.grid.weights(offset, spline);
         let side = self.grid.side();
-        for i in 0..16 {
-            let (iy, ix) = (i / 4, i % 4);
-            let node = (y + iy) * side + x + ix;
-            let w = weight * wy[iy] * wx[ix];
-            self.right[node] += w * value;
-            let row = &mut self.matrix[node];
-            for (jy, wy) in wy.iter().enumerate() {
-                for (jx, wx) in wx.iter().enumerate() {
-                    row[(jy + 3 - iy) * 7 + jx + 3 - ix] += w * wy * wx;
+        for iy in 0..4 {
+            let row_base = (y + iy) * side + x;
+            let wy_i = weight * wy[iy];
+            for ix in 0..4 {
+                let node = row_base + ix;
+                let w = wy_i * wx[ix];
+                self.right[node] += w * value;
+                let row = &mut self.matrix[node];
+                let col_off = 3 - ix;
+                for jy in 0..4 {
+                    let wy_j = w * wy[jy];
+                    let dst = &mut row[(jy + 3 - iy) * 7 + col_off..][..4];
+                    dst[0] += wy_j * wx[0];
+                    dst[1] += wy_j * wx[1];
+                    dst[2] += wy_j * wx[2];
+                    dst[3] += wy_j * wx[3];
                 }
             }
         }
@@ -646,62 +860,279 @@ impl System {
         }
     }
 
-    fn multiply(&self, v: &[f64]) -> Vec<f64> {
+    /// Asks the nodes themselves to be small next to the PSF.
+    fn add_level(&mut self, brightness: &[f64]) {
         let side = self.grid.side();
-        // With zeros around, every node has neighbours on all sides.
-        let wide = side + 6;
-        let mut around = vec![0.0; wide * wide];
-        for (y, row) in v.chunks(side).enumerate() {
-            around[(y + 3) * wide + 3..][..side].copy_from_slice(row);
+        for (node, row) in self.matrix.iter_mut().enumerate() {
+            let r = self.grid.distance((node / side, node % side));
+            let scale = brightness[(r.round() as usize).min(brightness.len() - 1)];
+            row[24] += scale.powi(-2);
         }
-        let row = |(node, row): (usize, &[f64; 49])| {
-            let first = node / side * wide + node % side;
-            let lines = row.as_chunks::<7>().0.iter().enumerate();
-            let sum = |(dy, line): (usize, &[f64; 7])| {
-                let near = &around[first + dy * wide..][..7];
-                line.iter().zip(near).map(|(a, v)| a * v).sum::<f64>()
-            };
-            lines.map(sum).sum()
-        };
-        self.matrix.iter().enumerate().map(row).collect()
     }
 
-    /// Conjugate gradients, from a first guess.
-    fn solve(&self, start: &Array2<f64>) -> Array2<f64> {
-        let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f64>();
-        let scaled = |r: &[f64]| -> Vec<f64> {
-            r.iter()
-                .zip(&self.matrix)
-                .map(|(r, row)| r / row[24].max(1e-300))
+    #[inline(always)]
+    fn multiply_into(&self, v: &[f64], around: &mut [f64], out: &mut [f64]) {
+        let side = self.grid.side();
+        let wide = side + 6;
+        // Only the interior rows/cols are nonzero; padding stays 0 from initialization.
+        for (y, row) in v.chunks_exact(side).enumerate() {
+            around[(y + 3) * wide + 3..][..side].copy_from_slice(row);
+        }
+        for y in 0..side {
+            let mat_row = &self.matrix[y * side..(y + 1) * side];
+            let out_row = &mut out[y * side..(y + 1) * side];
+            let y_base = y * wide;
+            for x in 0..side {
+                let row = &mat_row[x];
+                let mut sum = 0.0;
+                for dy in 0..7 {
+                    let m = &row[dy * 7..dy * 7 + 7];
+                    let a = &around[y_base + dy * wide + x..][..7];
+                    sum += m[0] * a[0]
+                        + m[1] * a[1]
+                        + m[2] * a[2]
+                        + m[3] * a[3]
+                        + m[4] * a[4]
+                        + m[5] * a[5]
+                        + m[6] * a[6];
+                }
+                out_row[x] = sum;
+            }
+        }
+    }
+
+    /// Builds a zero-fill incomplete Cholesky factor `L` (stored as `f32` lower entries and
+    /// `f64` reciprocal diagonals) on the 7x7 stencil, using diagonal shifting if needed.
+    #[inline(always)]
+    fn ic0_factor(&self) -> Option<(Vec<[f32; 24]>, Vec<f64>)> {
+        // Static `(k_idx, r_idx)` overlap pairs in the strict lower 7x7 stencil.
+        static OVERLAPS: std::sync::OnceLock<Vec<Vec<(usize, usize)>>> = std::sync::OnceLock::new();
+        let overlaps = OVERLAPS.get_or_init(|| {
+            (0..24)
+                .map(|j| {
+                    let (dy, dx) = ((j / 7) as isize - 3, (j % 7) as isize - 3);
+                    let mut pairs = Vec::new();
+                    for k in 0..j {
+                        let (ky, kx) = ((k / 7) as isize - 3, (k % 7) as isize - 3);
+                        let (ry, rx) = (ky - dy, kx - dx);
+                        if (-3..=0).contains(&ry) && (-3..=3).contains(&rx) {
+                            let r = ((ry + 3) * 7 + (rx + 3)) as usize;
+                            if r < 24 {
+                                pairs.push((k, r));
+                            }
+                        }
+                    }
+                    pairs
+                })
                 .collect()
-        };
-        let mut v: Vec<f64> = start.iter().copied().collect();
-        let mut rest: Vec<f64> = self
-            .multiply(&v)
-            .iter()
-            .zip(&self.right)
-            .map(|(a, b)| b - a)
-            .collect();
-        let mut z = scaled(&rest);
-        let mut direction = z.clone();
-        let mut size = dot(&rest, &z);
-        let goal = 1e-10 * dot(&self.right, &scaled(&self.right));
-        for _ in 0..1000 {
-            if size <= goal {
+        });
+        let side = self.grid.side();
+        let n = self.right.len();
+        let mut l_f64 = vec![[0.0_f64; 24]; n];
+        let mut inv_d = vec![0.0_f64; n];
+        let shifts = [0.0, 1e-4, 1e-3, 1e-2, 0.1, 1.0];
+        let mut ok = false;
+        for shift in shifts {
+            ok = true;
+            let diag_scale = 1.0 + shift;
+            'rows: for y in 0..side {
+                for x in 0..side {
+                    let i = y * side + x;
+                    let a_row = &self.matrix[i];
+                    let mut li = [0.0_f64; 24];
+                    let mut sum_sq = 0.0;
+                    for (j_idx, pairs) in overlaps.iter().enumerate() {
+                        let dy = (j_idx / 7) as isize - 3;
+                        let dx = (j_idx % 7) as isize - 3;
+                        let jy = y as isize + dy;
+                        let jx = x as isize + dx;
+                        if jy < 0 || jx < 0 || jx >= side as isize {
+                            continue;
+                        }
+                        let j = jy as usize * side + jx as usize;
+                        let lj = &l_f64[j];
+                        let mut sum = a_row[j_idx];
+                        for &(k_idx, r_idx) in pairs {
+                            sum -= li[k_idx] * lj[r_idx];
+                        }
+                        let v = sum * inv_d[j];
+                        li[j_idx] = v;
+                        sum_sq += v * v;
+                    }
+                    let diag = a_row[24] * diag_scale - sum_sq;
+                    if diag <= 1e-12 * a_row[24] || !diag.is_finite() {
+                        ok = false;
+                        break 'rows;
+                    }
+                    l_f64[i] = li;
+                    inv_d[i] = 1.0 / diag.sqrt();
+                }
+            }
+            if ok {
                 break;
             }
-            let image = self.multiply(&direction);
-            let step = size / dot(&direction, &image);
-            for i in 0..v.len() {
+        }
+        if !ok {
+            return None;
+        }
+        let l_low = l_f64.into_iter().map(|row| row.map(|v| v as f32)).collect();
+        Some((l_low, inv_d))
+    }
+
+    /// Applies `(L L^T)^{-1} r` using the padded `around` workspace in place.
+    #[inline(always)]
+    fn ic0_solve(
+        &self,
+        l_low: &[[f32; 24]],
+        l_inv_d: &[f64],
+        r: &[f64],
+        around: &mut [f64],
+        z: &mut [f64],
+    ) {
+        let side = self.grid.side();
+        let wide = side + 6;
+        // Forward sweep: `L w = r`, carrying the 3 prior same-row values in registers.
+        for y in 0..side {
+            let l_row = &l_low[y * side..(y + 1) * side];
+            let r_row = &r[y * side..(y + 1) * side];
+            let d_row = &l_inv_d[y * side..(y + 1) * side];
+            let y_base = y * wide;
+            let dst_row = (y + 3) * wide + 3;
+            let (mut p3, mut p2, mut p1) = (0.0, 0.0, 0.0);
+            for x in 0..side {
+                let l = &l_row[x];
+                let mut sum = 0.0;
+                for dy in 0..3 {
+                    let lr = &l[dy * 7..dy * 7 + 7];
+                    let a = &around[y_base + dy * wide + x..][..7];
+                    sum += f64::from(lr[0]) * a[0]
+                        + f64::from(lr[1]) * a[1]
+                        + f64::from(lr[2]) * a[2]
+                        + f64::from(lr[3]) * a[3]
+                        + f64::from(lr[4]) * a[4]
+                        + f64::from(lr[5]) * a[5]
+                        + f64::from(lr[6]) * a[6];
+                }
+                sum += f64::from(l[21]) * p3 + f64::from(l[22]) * p2 + f64::from(l[23]) * p1;
+                let wi = (r_row[x] - sum) * d_row[x];
+                around[dst_row + x] = wi;
+                p3 = p2;
+                p2 = p1;
+                p1 = wi;
+            }
+        }
+        // Backward scatter sweep: `L^T z = w`, using `L` directly without transposing.
+        for y in (0..side).rev() {
+            let l_row = &l_low[y * side..(y + 1) * side];
+            let d_row = &l_inv_d[y * side..(y + 1) * side];
+            let z_row = &mut z[y * side..(y + 1) * side];
+            let y_base = y * wide;
+            let dst_row = (y + 3) * wide + 3;
+            let (mut n1, mut n2, mut n3) = (0.0, 0.0, 0.0);
+            for x in (0..side).rev() {
+                let zi = (around[dst_row + x] - n1) * d_row[x];
+                z_row[x] = zi;
+                let l = &l_row[x];
+                n1 = n2 + zi * f64::from(l[23]);
+                n2 = n3 + zi * f64::from(l[22]);
+                n3 = zi * f64::from(l[21]);
+                for dy in 0..3 {
+                    let lr = &l[dy * 7..dy * 7 + 7];
+                    let a = &mut around[y_base + dy * wide + x..][..7];
+                    a[0] -= zi * f64::from(lr[0]);
+                    a[1] -= zi * f64::from(lr[1]);
+                    a[2] -= zi * f64::from(lr[2]);
+                    a[3] -= zi * f64::from(lr[3]);
+                    a[4] -= zi * f64::from(lr[4]);
+                    a[5] -= zi * f64::from(lr[5]);
+                    a[6] -= zi * f64::from(lr[6]);
+                }
+            }
+        }
+    }
+
+    /// Conjugate gradients with incomplete Cholesky preconditioning, from a first guess.
+    fn solve(&self, start: &Array2<f64>) -> Array2<f64> {
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            #[target_feature(enable = "avx2,fma")]
+            fn wide(system: &System, start: &Array2<f64>) -> Array2<f64> {
+                system.solve_inner(start)
+            }
+            // SAFETY: the processor has these instructions.
+            return unsafe { wide(self, start) };
+        }
+        self.solve_inner(start)
+    }
+
+    #[inline(always)]
+    fn solve_inner(&self, start: &Array2<f64>) -> Array2<f64> {
+        let n = self.right.len();
+        let side = self.grid.side();
+        let wide = side + 6;
+        let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f64>();
+        let inv_diag: Vec<f64> = self
+            .matrix
+            .iter()
+            .map(|row| 1.0 / row[24].max(1e-300))
+            .collect();
+        let mut around = vec![0.0; wide * wide];
+        let mut image = vec![0.0; n];
+        let mut v: Vec<f64> = start.iter().copied().collect();
+        self.multiply_into(&v, &mut around, &mut image);
+        let mut rest: Vec<f64> = image.iter().zip(&self.right).map(|(a, b)| b - a).collect();
+        let mut r_norm: f64 = rest.iter().zip(&inv_diag).map(|(r, d)| r * r * d).sum();
+        let goal = SOLVED
+            * self
+                .right
+                .iter()
+                .zip(&inv_diag)
+                .map(|(r, d)| r * r * d)
+                .sum::<f64>();
+        if r_norm <= goal {
+            return Array2::from_shape_vec(start.dim(), v).unwrap();
+        }
+        let ic0 = self.ic0_factor();
+        let mut z = vec![0.0; n];
+        let apply_precond = |r: &[f64], around: &mut [f64], z: &mut [f64]| {
+            if let Some((ref l_low, ref l_inv_d)) = ic0 {
+                self.ic0_solve(l_low, l_inv_d, r, around, z);
+            } else {
+                for i in 0..n {
+                    z[i] = r[i] * inv_diag[i];
+                }
+            }
+        };
+        apply_precond(&rest, &mut around, &mut z);
+        let mut direction = z.clone();
+        let mut rz = dot(&rest, &z);
+        for _ in 0..MOST_STEPS {
+            if r_norm <= goal || rz <= 0.0 || rz.is_nan() {
+                break;
+            }
+            self.multiply_into(&direction, &mut around, &mut image);
+            let denom = dot(&direction, &image);
+            if denom <= 0.0 || denom.is_nan() {
+                break;
+            }
+            let step = rz / denom;
+            r_norm = 0.0;
+            for i in 0..n {
                 v[i] += step * direction[i];
-                rest[i] -= step * image[i];
+                let r = rest[i] - step * image[i];
+                rest[i] = r;
+                r_norm += r * r * inv_diag[i];
             }
-            z = scaled(&rest);
+            if r_norm <= goal {
+                break;
+            }
+            apply_precond(&rest, &mut around, &mut z);
             let next = dot(&rest, &z);
-            for (d, z) in direction.iter_mut().zip(&z) {
-                *d = z + next / size * *d;
+            let beta = next / rz;
+            for i in 0..n {
+                direction[i] = z[i] + beta * direction[i];
             }
-            size = next;
+            rz = next;
         }
         Array2::from_shape_vec(start.dim(), v).unwrap()
     }
@@ -727,30 +1158,45 @@ fn spline_slope(t: f64) -> [f64; 4] {
     ]
 }
 
-/// The solution of equations whose matrix, by rows, is symmetric and positive.
+/// The solution of equations whose lower triangle, by rows, is symmetric and positive.
+/// Uses row-major Cholesky-Banachiewicz so all inner loops are contiguous unit-stride.
 fn solve_symmetric(mut a: Vec<f64>, mut b: Vec<f64>) -> Option<Vec<f64>> {
     let n = b.len();
-    for j in 0..n {
-        for k in 0..j {
-            let v = a[j * n + k];
-            for i in j..n {
-                a[i * n + j] -= v * a[i * n + k];
+    for i in 0..n {
+        let (above, rest) = a.split_at_mut(i * n);
+        let row_i = &mut rest[..n];
+        for j in 0..i {
+            let row_j = &above[j * n..j * n + j];
+            let mut sum = 0.0;
+            for k in 0..j {
+                sum += row_i[k] * row_j[k];
             }
+            row_i[j] = (row_i[j] - sum) / above[j * n + j];
         }
-        let root = a[j * n + j];
-        if root.is_nan() || root <= 0.0 {
+        let mut diag = row_i[i];
+        for &v in &row_i[..i] {
+            diag -= v * v;
+        }
+        if diag.is_nan() || diag <= 0.0 {
             return None;
         }
-        let root = root.sqrt();
-        (j..n).for_each(|i| a[i * n + j] /= root);
+        row_i[i] = diag.sqrt();
     }
     for i in 0..n {
-        let sum: f64 = (0..i).map(|k| a[i * n + k] * b[k]).sum();
+        let row_i = &a[i * n..i * n + i];
+        let mut sum = 0.0;
+        for k in 0..i {
+            sum += row_i[k] * b[k];
+        }
         b[i] = (b[i] - sum) / a[i * n + i];
     }
     for i in (0..n).rev() {
-        let sum: f64 = (i + 1..n).map(|k| a[k * n + i] * b[k]).sum();
-        b[i] = (b[i] - sum) / a[i * n + i];
+        let xi = b[i] / a[i * n + i];
+        b[i] = xi;
+        let row_i = &a[i * n..i * n + i];
+        for k in 0..i {
+            b[k] -= row_i[k] * xi;
+        }
     }
     Some(b)
 }
@@ -861,6 +1307,37 @@ mod tests {
     }
 
     #[test]
+    fn the_nodes_do_not_depend_on_the_first_guess() {
+        // Two stars hold few of the nodes, and the smoothness the others.
+        let grid = Grid::new(1.0);
+        let psf = Psf {
+            grid,
+            nodes: Array2::from_shape_fn((grid.side(), grid.side()), |node| {
+                0.1 / (1.0 + grid.distance(node).powi(2)).powf(2.2) + 1e-4
+            }),
+            middle: [0.0; 2],
+        };
+        let mut noise = Noise(88_172_645_463_325_252);
+        let mut system = System::new(grid);
+        let reach = REACH as i32;
+        for (star, y, x) in (0..2)
+            .flat_map(|s| (-reach..=reach).map(move |y| (s, y)))
+            .flat_map(|(s, y)| (-reach..=reach).map(move |x| (s, y, x)))
+        {
+            let offset = [y, x].map(|v| f64::from(v) + 0.4 * f64::from(star));
+            system.add_pixel(offset, truth(offset) + 0.01 * noise.normal(), 1e4);
+        }
+        system.add_smoothness(&psf.brightness());
+        let from_psf = system.solve(&psf.nodes);
+        let from_zero = system.solve(&Array2::zeros(psf.nodes.dim()));
+        let peak = from_psf.iter().copied().fold(0.0, f64::max);
+        let apart = (&from_psf - &from_zero)
+            .iter()
+            .fold(0.0_f64, |most, d| most.max(d.abs()));
+        assert!(apart < 2e-6 * peak, "{apart} of {peak}");
+    }
+
+    #[test]
     fn crowded_stars_give_the_same_psf() {
         const SIDE: usize = 400;
         const AWAY: isize = 20;
@@ -896,7 +1373,7 @@ mod tests {
         let sources = crate::find_sources(image.view(), 1.0, SHARP);
         assert!(crate::stars::are_crowded(&sources, image.len(), SHARP));
         let view = image.view();
-        let stars = crate::find_stars(view, 1.0, &sources, SHARP);
+        let stars = crate::find_stars(view, 1.0, &sources, SHARP, None);
         let (crowded, _) = Psf::from_stars(view, error.view(), &stars, SHARP, Light::All).unwrap();
         let mut plenty = crate::stars::find_plenty(view, 1.0, &sources, SHARP);
         // Fits can move stars this near the edges.
@@ -923,5 +1400,87 @@ mod tests {
         let off = |psf: &Psf| area(psf.stamp([0.0; 2]).as_slice().unwrap()) / area(&real) - 1.0;
         let (before, after) = (off(&crowded), off(&clean));
         assert!(before > 0.08 && after.abs() < 0.04, "{before} {after}");
+    }
+
+    #[test]
+    fn ic0_solver_is_deterministic_and_solves_tightly() {
+        let grid = Grid::new(1.0);
+        let mut system = System::new(grid);
+        let n = system.right.len();
+        let side = grid.side();
+        for y in 0..side {
+            for x in 0..side {
+                let i = y * side + x;
+                system.matrix[i][24] = 4.0;
+                if x > 0 {
+                    system.matrix[i][23] = -0.5;
+                }
+                if x + 1 < side {
+                    system.matrix[i][25] = -0.5;
+                }
+                if y > 0 {
+                    system.matrix[i][17] = -0.5;
+                }
+                if y + 1 < side {
+                    system.matrix[i][31] = -0.5;
+                }
+                system.right[i] = ((y * 13 + x * 7) % 19) as f64 - 9.0;
+            }
+        }
+        let start = Array2::zeros((side, side));
+        let sol = system.solve(&start);
+        let sol2 = system.solve(&start);
+        assert_eq!(sol, sol2);
+        let mut around = vec![0.0; (side + 6) * (side + 6)];
+        let mut prod = vec![0.0; n];
+        system.multiply_into(sol.as_slice().unwrap(), &mut around, &mut prod);
+        let res: f64 = prod
+            .iter()
+            .zip(&system.right)
+            .map(|(a, b)| (b - a).powi(2))
+            .sum();
+        let rhs: f64 = system.right.iter().map(|b| b * b).sum();
+        assert!(res <= 1e-9 * rhs, "residual too large: {res} vs {rhs}");
+    }
+
+    #[test]
+    fn from_stars_is_independent_of_thread_count() {
+        const SIDE: usize = 256;
+        let mut noise = Noise(12_345_678_901_234);
+        let mut image = Array2::from_shape_fn((SIDE, SIDE), |_| noise.normal());
+        let mut stars = Vec::new();
+        for iy in 0..6 {
+            for ix in 0..6 {
+                let at = [
+                    22.0 + iy as f64 * 40.0 + (noise.uniform() - 0.5),
+                    22.0 + ix as f64 * 40.0 + (noise.uniform() - 0.5),
+                ];
+                let flux = 5000.0 + 3000.0 * noise.uniform();
+                stars.push(Star { at, flux });
+                let (cy, cx) = (at[0].round() as isize, at[1].round() as isize);
+                for dy in -12..=12 {
+                    for dx in -12..=12 {
+                        let (y, x) = ((cy + dy) as usize, (cx + dx) as usize);
+                        image[[y, x]] += flux * truth([y as f64 - at[0], x as f64 - at[1]]);
+                    }
+                }
+            }
+        }
+        let image = image.mapv(|v| v as f32);
+        let error = Array2::from_elem((SIDE, SIDE), 1.0_f32);
+        let run = |threads: usize| {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                Psf::from_stars(image.view(), error.view(), &stars, SHARP, Light::All)
+                    .unwrap()
+                    .0
+            })
+        };
+        let psf_2 = run(2);
+        let psf_6 = run(6);
+        assert_eq!(psf_2.nodes, psf_6.nodes);
     }
 }

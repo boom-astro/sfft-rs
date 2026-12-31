@@ -32,6 +32,18 @@ pub struct Frame<'a> {
 }
 
 impl Frame<'_> {
+    /// Where a position is, without computing the Jacobian.
+    #[inline]
+    fn place_only(&self, at: [f64; 2]) -> Option<[f64; 2]> {
+        let q = match self.back {
+            Some(back) => back.at(at),
+            None => at,
+        };
+        let size = self.image.dim();
+        let on = |v: f64, n: usize| v > -0.5 && v < n as f64 - 0.5;
+        (on(q[0], size.0) && on(q[1], size.1)).then_some(q)
+    }
+
     /// Where a position is, and how that changes with it.
     fn place(&self, at: [f64; 2]) -> Option<([f64; 2], [[f64; 2]; 2])> {
         let (q, turn) = match self.back {
@@ -53,8 +65,9 @@ pub struct Point {
     pub error: f64,
 }
 
-/// The points at these places that together look most like the images.
-pub fn fit(places: &[[f64; 2]], frames: &[Frame]) -> Vec<Point> {
+/// The points at these places that together look most like the images, along with
+/// their rendered models in each frame.
+pub fn fit_and_render(places: &[[f64; 2]], frames: &[Frame]) -> (Vec<Point>, Vec<Array2<f32>>) {
     let mut points: Vec<Point> = places
         .iter()
         .map(|&at| Point {
@@ -89,7 +102,7 @@ pub fn fit(places: &[[f64; 2]], frames: &[Frame]) -> Vec<Point> {
             .collect();
         draw(&points, frames, &mut models);
     }
-    points
+    (points, models)
 }
 
 /// The points in the images.
@@ -105,7 +118,7 @@ fn draw(points: &[Point], frames: &[Frame], images: &mut [Array2<f32>]) {
     both.for_each(|(image, frame)| {
         image.fill(0.0);
         for point in points.iter().filter(|p| p.flux > 0.0) {
-            if let Some((q, _)) = frame.place(point.at) {
+            if let Some(q) = frame.place_only(point.at) {
                 frame.shape.add(image, q, point.flux);
             }
         }

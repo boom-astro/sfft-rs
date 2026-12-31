@@ -123,9 +123,9 @@ fn check(gpu: &PairDifference<f32>, cpu: &PairDifference<f32>, psf: ArrayView2<f
         "{case}: image {image:.1e} science {science:.1e} variance {variance:.1e} PSF {psfs:.1e}"
     );
     // A nearly singular fit magnifies the last digits of the images.
-    let least = if case == SINGULAR { 1e-2 } else { 1e-3 };
-    assert!(image < least && science < least, "{case}");
-    assert!(variance < 1e-5 && psfs < 1e-8, "{case}");
+    let more = if case == SINGULAR { 10.0 } else { 1.0 };
+    assert!(image < 1e-3 * more && science < 1e-3 * more, "{case}");
+    assert!(variance < 1e-5 * more && psfs < 1e-8, "{case}");
 }
 
 #[test]

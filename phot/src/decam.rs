@@ -19,6 +19,7 @@ const CAMERA: Camera = Camera {
     kernel_degree: 2,
     interpolation: Interpolation::Lanczos3,
     sharp: false,
+    dark_defects: false,
     farthest: 3.0,
 };
 /// The share of the saturation level up to which pixels respond linearly.
@@ -73,6 +74,7 @@ pub fn open(path: &Path, mut fits: Fits, position: [f64; 2]) -> Result<Image, Er
         nominal_area: None,
         linear: (LINEAR * header.number("SATURATE")?) as f32,
         light: Light::All,
+        model: None,
     })
 }
 

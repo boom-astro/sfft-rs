@@ -1,0 +1,256 @@
+//! The diffraction spikes of bright stars. They turn with the telescope, so another image
+//! has them elsewhere.
+
+use ndarray::{Array2, ArrayView2};
+use rayon::prelude::*;
+
+use crate::sky::median;
+
+/// A star with spikes has pixels this many times brighter than the noise, in groups of so
+/// many.
+const BRIGHT: f64 = 100.0;
+const LEAST: usize = 20;
+/// Medians are taken over this many pixels along a spike.
+const STEP: usize = 16;
+/// Where the first of them starts, in pixels from the star.
+const START: usize = 16;
+/// How far to the sides of a spike to look, and which part of that has none of its light.
+const ACROSS: isize = 24;
+const BESIDE: isize = 16;
+/// What stands out by this many times the noise belongs to a spike, or to the light
+/// around a star.
+const FAINT: f64 = 0.7;
+/// Steps without any light after which a spike has ended.
+const GAP: usize = 8;
+/// A star is this many steps of two pixels or less from the middle of its bright pixels.
+const TRIES: isize = 3;
+/// Spikes are this many times brighter than the light at this angle from them.
+const MORE: f64 = 1.5;
+const BETWEEN: f64 = 0.35;
+
+/// Where there are spikes along the `directions`, in radians from the x axis towards the y
+/// axis, in an image without its sky. A star shows at least `least` of them.
+pub fn find(image: ArrayView2<f32>, noise: f64, directions: &[f64], least: usize) -> Array2<bool> {
+    let mut out = Array2::from_elem(image.dim(), false);
+    let stars = bright(image, noise);
+    let marks: Vec<Vec<(usize, usize)>> = stars
+        .into_par_iter()
+        .filter_map(|star| {
+            let near = (-TRIES..=TRIES).flat_map(|y| (-TRIES..=TRIES).map(move |x| [y, x]));
+            let near = near.map(|d| [star[0] + 2.0 * d[0] as f64, star[1] + 2.0 * d[1] as f64]);
+            let seen = near.map(|at| (contrast(image, noise, at, directions, least), at));
+            let (light, at) = seen.max_by(|a, b| a.0.total_cmp(&b.0))?;
+            (light > 0.0).then(|| {
+                let spikes = directions.iter().map(|d| spike(image, noise, at, *d));
+                let mut marks = spikes.collect::<Vec<_>>().concat();
+                marks.extend(halo(image, noise, at));
+                marks
+            })
+        })
+        .collect();
+    for p in marks.into_iter().flatten() {
+        out[p] = true;
+    }
+    out
+}
+
+/// How much brighter the light around a position is along the directions than between them,
+/// if it is in enough of them, as it is around a star but not in a galaxy.
+fn contrast(
+    image: ArrayView2<f32>,
+    noise: f64,
+    from: [f64; 2],
+    directions: &[f64],
+    least: usize,
+) -> f64 {
+    let level = |direction: f64, start: usize| {
+        let (sin, cos) = direction.sin_cos();
+        let line = (start..2 * start).flat_map(|r| [-1.0, 0.0, 1.0].map(|a| (r as f64, a)));
+        let line = line.filter_map(|(r, a)| {
+            let p = [from[0] + r * sin + a * cos, from[1] + r * cos - a * sin];
+            let v = f64::from(*image.get(p.map(|v| v.round() as usize))?);
+            (p[0] >= 0.0 && p[1] >= 0.0 && !v.is_nan()).then_some(v)
+        });
+        median(&mut line.collect::<Vec<_>>())
+    };
+    let at = |start: usize| {
+        let more = directions.iter().filter_map(|d| {
+            let light = level(*d, start);
+            let between = level(d - BETWEEN, start).max(level(d + BETWEEN, start));
+            (light > FAINT * noise + MORE * between.max(0.0)).then_some(light - between)
+        });
+        let more: Vec<f64> = more.collect();
+        if more.len() < least {
+            return 0.0;
+        }
+        more.iter().sum()
+    };
+    [START, 2 * START, 4 * START]
+        .map(at)
+        .into_iter()
+        .fold(0.0, f64::max)
+}
+
+/// The middles of groups of bright pixels, with the saturated ones inside.
+fn bright(image: ArrayView2<f32>, noise: f64) -> Vec<[f64; 2]> {
+    let (ny, nx) = image.dim();
+    let mut left = image.mapv(|v| f64::from(v) > BRIGHT * noise);
+    let mut out = Vec::new();
+    for start in ndarray::indices((ny, nx)) {
+        if !std::mem::take(&mut left[start]) {
+            continue;
+        }
+        let mut group = vec![start];
+        let mut next = 0;
+        while let Some(&(y, x)) = group.get(next) {
+            next += 1;
+            // Two pixels away too, as some between them have no value.
+            for y in y.saturating_sub(2)..(y + 3).min(ny) {
+                for x in x.saturating_sub(2)..(x + 3).min(nx) {
+                    if std::mem::take(&mut left[[y, x]]) {
+                        group.push((y, x));
+                    }
+                }
+            }
+        }
+        if group.len() >= LEAST {
+            let middle = |f: fn(&(usize, usize)) -> usize| {
+                median(&mut group.iter().map(|p| f(p) as f64).collect::<Vec<_>>())
+            };
+            out.push([middle(|p| p.0), middle(|p| p.1)]);
+        }
+    }
+    out
+}
+
+/// The pixels of a spike of the star at a position; none if it has no spike there.
+fn spike(
+    image: ArrayView2<f32>,
+    noise: f64,
+    from: [f64; 2],
+    direction: f64,
+) -> Vec<(usize, usize)> {
+    let (sin, cos) = direction.sin_cos();
+    let at = |along: usize, across: isize| {
+        let (r, a) = (along as f64, across as f64);
+        let p = [from[0] + r * sin + a * cos, from[1] + r * cos - a * sin];
+        let on = |i: usize, n: usize| {
+            let v = p[i].round();
+            (v >= 0.0 && v < n as f64).then_some(v as usize)
+        };
+        on(0, image.nrows()).zip(on(1, image.ncols()))
+    };
+    let level = |start: usize, across: isize| {
+        let line = (start..start + STEP).filter_map(|along| at(along, across));
+        let line = line.map(|p| f64::from(image[p])).filter(|v| !v.is_nan());
+        let mut line: Vec<f64> = line.collect();
+        (2 * line.len() >= STEP).then(|| median(&mut line))
+    };
+    let mut out = Vec::new();
+    let mut dark = 0;
+    for start in (START..).step_by(STEP) {
+        let levels: Vec<Option<f64>> = (-ACROSS..=ACROSS).map(|a| level(start, a)).collect();
+        let value = |a: isize| levels[(a + ACROSS) as usize];
+        let sides = |sign: isize| {
+            let side = (BESIDE..=ACROSS).filter_map(|a| value(sign * a));
+            median(&mut side.collect::<Vec<_>>())
+        };
+        // Next to another source, the darker side tells.
+        let beside = sides(1).min(sides(-1));
+        let middle = [-1, 0, 1].into_iter().filter_map(value);
+        let middle = median(&mut middle.collect::<Vec<_>>());
+        if middle.is_nan() || beside.is_nan() {
+            // Saturated, or beyond the edge.
+            if start > START + 4 * STEP {
+                break;
+            }
+            continue;
+        }
+        if middle - beside < FAINT * noise {
+            dark += 1;
+            if dark >= GAP {
+                break;
+            }
+            continue;
+        }
+        dark = 0;
+        for sign in [-1, 1] {
+            let wide = (0..BESIDE)
+                .take_while(|a| value(sign * a).is_none_or(|v| v - beside >= FAINT * noise / 2.0));
+            // One more, for the light that the median does not show.
+            for across in 0..=wide.count() as isize {
+                let line = (start..start + STEP).filter_map(|r| at(r, sign * across));
+                out.extend(line);
+            }
+        }
+    }
+    out
+}
+
+/// The pixels around a star up to where the light of its wings ends.
+fn halo(image: ArrayView2<f32>, noise: f64, from: [f64; 2]) -> Vec<(usize, usize)> {
+    let farthest = image.nrows().max(image.ncols());
+    let ring = |r: f64| {
+        let n = (6.3 * r) as usize;
+        let at = (0..n).map(move |i| {
+            let (sin, cos) = (i as f64 / r).sin_cos();
+            [from[0] + r * sin, from[1] + r * cos].map(|v| v.round() as usize)
+        });
+        let values = at.filter_map(|p| image.get(p)).map(|v| f64::from(*v));
+        median(&mut values.filter(|v| !v.is_nan()).collect::<Vec<_>>())
+    };
+    let end = (START..farthest).step_by(4);
+    let end = end.map(|r| r as f64).find(|r| ring(*r) < FAINT * noise);
+    let end = end.unwrap_or(farthest as f64);
+    let range = |i: usize, n: usize| {
+        (from[i] - end).max(0.0) as usize..((from[i] + end) as usize + 1).min(n)
+    };
+    let (rows, columns) = (range(0, image.nrows()), range(1, image.ncols()));
+    let all = rows.flat_map(|y| columns.clone().map(move |x| (y, x)));
+    all.filter(|(y, x)| (*y as f64 - from[0]).hypot(*x as f64 - from[1]) <= end)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DIRECTIONS: [f64; 4] = [0.0, 1.0, 2.0, 4.0];
+
+    fn wide(y: usize, x: usize, at: [f64; 2], size: f64) -> f32 {
+        let r = (y as f64 - at[0]).hypot(x as f64 - at[1]);
+        (3e3 * (-r / size).exp()) as f32
+    }
+
+    #[test]
+    fn the_spikes_of_a_star_are_found_as_far_as_they_go() {
+        let at = [200.0, 210.0];
+        let image = Array2::from_shape_fn((400, 400), |(y, x)| {
+            let (dy, dx) = (y as f64 - at[0], x as f64 - at[1]);
+            let on = |d: &f64| {
+                let (sin, cos) = d.sin_cos();
+                let (along, across) = (dy * sin + dx * cos, dy * cos - dx * sin);
+                along > 0.0 && along < 120.0 && across.abs() < 2.5
+            };
+            wide(y, x, at, 6.0) + if DIRECTIONS.iter().any(on) { 5.0 } else { 0.0 }
+        });
+        let found = find(image.view(), 1.0, &DIRECTIONS, 3);
+        for direction in DIRECTIONS {
+            let (sin, cos) = direction.sin_cos();
+            let is_found = |r: f64| found[[at[0] + r * sin, at[1] + r * cos].map(|v| v as usize)];
+            assert!(
+                is_found(3.0) && is_found(60.0) && is_found(100.0),
+                "{direction}"
+            );
+            assert!(!is_found(170.0), "{direction} goes on");
+        }
+        // Between two of them.
+        assert!(!found[[at[0] as usize + 60, at[1] as usize + 85]]);
+    }
+
+    #[test]
+    fn a_galaxy_has_none() {
+        let image = Array2::from_shape_fn((400, 400), |(y, x)| wide(y, x, [190.0, 170.0], 12.0));
+        assert!(!find(image.view(), 1.0, &DIRECTIONS, 3).iter().any(|v| *v));
+    }
+}

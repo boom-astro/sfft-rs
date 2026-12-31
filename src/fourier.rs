@@ -2,7 +2,8 @@
 //! column (`n1 / 2 + 1` columns of `n0` values), so that the second pass of a
 //! transform runs over contiguous memory.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use ndarray::{Array2, ArrayView2};
 use rayon::prelude::*;
@@ -16,6 +17,29 @@ pub(crate) type Spectrum = Vec<Complex64>;
 const ZERO: Complex64 = Complex64::new(0.0, 0.0);
 /// Columns or rows moved together when switching between the two orders.
 const BLOCK: usize = 16;
+
+struct Plans64 {
+    real_fwd: HashMap<usize, Arc<dyn RealToComplex<f64>>>,
+    real_inv: HashMap<usize, Arc<dyn ComplexToReal<f64>>>,
+    cpx_fwd: HashMap<usize, Arc<dyn Fft<f64>>>,
+    cpx_inv: HashMap<usize, Arc<dyn Fft<f64>>>,
+    real_planner: RealFftPlanner<f64>,
+    cpx_planner: FftPlanner<f64>,
+}
+
+fn plans_64() -> &'static Mutex<Plans64> {
+    static CACHE: OnceLock<Mutex<Plans64>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(Plans64 {
+            real_fwd: HashMap::new(),
+            real_inv: HashMap::new(),
+            cpx_fwd: HashMap::new(),
+            cpx_inv: HashMap::new(),
+            real_planner: RealFftPlanner::new(),
+            cpx_planner: FftPlanner::new(),
+        })
+    })
+}
 
 /// Buffers for the transforms of one thread.
 pub(crate) struct Work {
@@ -36,16 +60,39 @@ pub(crate) struct Fft2 {
 
 impl Fft2 {
     pub fn new([n0, n1]: [usize; 2]) -> Self {
-        let mut real = RealFftPlanner::new();
-        let mut complex = FftPlanner::new();
+        let mut cache = plans_64().lock().expect("fft plan cache poisoned");
+        let Plans64 {
+            real_fwd,
+            real_inv,
+            cpx_fwd,
+            cpx_inv,
+            real_planner,
+            cpx_planner,
+        } = &mut *cache;
+        let row_forward = real_fwd
+            .entry(n1)
+            .or_insert_with(|| real_planner.plan_fft_forward(n1))
+            .clone();
+        let row_inverse = real_inv
+            .entry(n1)
+            .or_insert_with(|| real_planner.plan_fft_inverse(n1))
+            .clone();
+        let column_forward = cpx_fwd
+            .entry(n0)
+            .or_insert_with(|| cpx_planner.plan_fft_forward(n0))
+            .clone();
+        let column_inverse = cpx_inv
+            .entry(n0)
+            .or_insert_with(|| cpx_planner.plan_fft_inverse(n0))
+            .clone();
         Fft2 {
             n0,
             n1,
             n_columns: n1 / 2 + 1,
-            row_forward: real.plan_fft_forward(n1),
-            row_inverse: real.plan_fft_inverse(n1),
-            column_forward: complex.plan_fft_forward(n0),
-            column_inverse: complex.plan_fft_inverse(n0),
+            row_forward,
+            row_inverse,
+            column_forward,
+            column_inverse,
         }
     }
 
@@ -53,21 +100,29 @@ impl Fft2 {
     /// for which it returns false when they are zeros.
     pub fn forward(&self, fill: impl Fn(usize, &mut [f64]) -> bool + Sync) -> Spectrum {
         let nc = self.n_columns;
+        let mut row_spectra = vec![ZERO; self.n0 * nc];
+        let mut active = vec![0u8; self.n0];
         let work = || (vec![0.0; self.n1], self.row_forward.make_scratch_vec());
-        let rows: Vec<Option<Spectrum>> = (0..self.n0)
-            .into_par_iter()
-            .map_init(work, |(row, scratch), y| {
+        row_spectra
+            .par_chunks_mut(nc)
+            .zip(active.par_iter_mut())
+            .enumerate()
+            .for_each_init(work, |(row, scratch), (y, (out, is_active))| {
                 row.fill(0.0);
-                fill(y, row).then(|| {
-                    let mut out = vec![ZERO; nc];
+                if fill(y, row) {
                     self.row_forward
-                        .process_with_scratch(row, &mut out, scratch)
+                        .process_with_scratch(row, out, scratch)
                         .expect("row buffers match the plan");
-                    out
-                })
-            })
+                    *is_active = 1;
+                }
+            });
+        let active_rows: Vec<usize> = active
+            .iter()
+            .enumerate()
+            .filter_map(|(y, &a)| (a != 0).then_some(y))
             .collect();
         let mut spectrum = vec![ZERO; self.n0 * nc];
+        let dense = active_rows.len() * 2 >= self.n0;
         spectrum
             .par_chunks_mut(self.n0 * BLOCK)
             .enumerate()
@@ -76,10 +131,33 @@ impl Fft2 {
                 |scratch, (block, out)| {
                     let first = block * BLOCK;
                     let width = out.len() / self.n0;
-                    for (y, row) in rows.iter().enumerate() {
-                        let Some(row) = row else { continue };
-                        for (c, value) in row[first..first + width].iter().enumerate() {
-                            out[c * self.n0 + y] = *value;
+                    if dense {
+                        let mut tile = [[ZERO; BLOCK]; BLOCK];
+                        for y0 in (0..self.n0).step_by(BLOCK) {
+                            let h = BLOCK.min(self.n0 - y0);
+                            for r in 0..h {
+                                let y = y0 + r;
+                                if active[y] == 0 {
+                                    for col in tile.iter_mut().take(width) {
+                                        col[r] = ZERO;
+                                    }
+                                } else {
+                                    let src = &row_spectra[y * nc + first..][..width];
+                                    for (col, &val) in tile.iter_mut().zip(src) {
+                                        col[r] = val;
+                                    }
+                                }
+                            }
+                            for (c, col) in tile.iter().enumerate().take(width) {
+                                out[c * self.n0 + y0..][..h].copy_from_slice(&col[..h]);
+                            }
+                        }
+                    } else {
+                        for &y in &active_rows {
+                            let src = &row_spectra[y * nc + first..][..width];
+                            for c in 0..width {
+                                out[c * self.n0 + y] = src[c];
+                            }
                         }
                     }
                     self.column_forward.process_with_scratch(out, scratch);
@@ -91,35 +169,55 @@ impl Fft2 {
     /// The image whose spectrum has the columns that `fill` writes into zeroed
     /// buffers.
     pub fn inverse(&self, fill: impl Fn(usize, &mut [Complex64]) + Sync) -> Array2<f64> {
+        self.inverse_with_init(|| (), |_, c, out| fill(c, out))
+    }
+
+    /// [`inverse`](Self::inverse) with per-thread scratch state.
+    pub fn inverse_with_init<S>(
+        &self,
+        init: impl Fn() -> S + Sync + Send,
+        fill: impl Fn(&mut S, usize, &mut [Complex64]) + Sync,
+    ) -> Array2<f64> {
         let mut columns = vec![ZERO; self.n0 * self.n_columns];
         columns.par_chunks_mut(self.n0).enumerate().for_each_init(
-            || vec![ZERO; self.column_inverse.get_inplace_scratch_len()],
-            |scratch, (c, column)| {
-                fill(c, column);
+            || {
+                (
+                    init(),
+                    vec![ZERO; self.column_inverse.get_inplace_scratch_len()],
+                )
+            },
+            |(state, scratch), (c, column)| {
+                fill(state, c, column);
                 self.column_inverse.process_with_scratch(column, scratch);
             },
         );
+        let nc = self.n_columns;
         let mut image = vec![0.0; self.n0 * self.n1];
         image
             .par_chunks_mut(self.n1 * BLOCK)
             .enumerate()
             .for_each_init(
-                || {
-                    (
-                        vec![ZERO; self.n_columns * BLOCK],
-                        self.row_inverse.make_scratch_vec(),
-                    )
-                },
+                || (vec![ZERO; nc * BLOCK], self.row_inverse.make_scratch_vec()),
                 |(rows, scratch), (block, out)| {
                     let first = block * BLOCK;
                     let height = out.len() / self.n1;
-                    for (c, column) in columns.chunks_exact(self.n0).enumerate() {
-                        for (r, value) in column[first..first + height].iter().enumerate() {
-                            rows[r * self.n_columns + c] = *value;
+                    let mut tile = [[ZERO; BLOCK]; BLOCK];
+                    for c0 in (0..nc).step_by(BLOCK) {
+                        let width = BLOCK.min(nc - c0);
+                        for c in 0..width {
+                            tile[c][..height]
+                                .copy_from_slice(&columns[(c0 + c) * self.n0 + first..][..height]);
+                        }
+                        for r in 0..height {
+                            let dst = &mut rows[r * nc + c0..][..width];
+                            for c in 0..width {
+                                dst[c] = tile[c][r];
+                            }
                         }
                     }
                     for (row, out) in rows
-                        .chunks_exact_mut(self.n_columns)
+                        .chunks_exact_mut(nc)
+                        .take(height)
                         .zip(out.chunks_exact_mut(self.n1))
                     {
                         self.inverse_row(row, out, scratch);
@@ -153,6 +251,7 @@ impl Fft2 {
     ) {
         let nc = self.n_columns;
         spectrum.resize(self.n0 * nc, ZERO);
+        let mut tile = [[ZERO; BLOCK]; BLOCK];
         for first in (0..self.n0).step_by(BLOCK) {
             let height = BLOCK.min(self.n0 - first);
             for (y, out) in work.rows.chunks_exact_mut(nc).take(height).enumerate() {
@@ -165,14 +264,21 @@ impl Fft2 {
                     .process_with_scratch(&mut work.row, out, scratch)
                     .expect("row buffers match the plan");
             }
-            for (c, column) in spectrum.chunks_exact_mut(self.n0).enumerate() {
-                for (r, out) in column[first..first + height].iter_mut().enumerate() {
-                    *out = work.rows[r * nc + c];
+            for c0 in (0..nc).step_by(BLOCK) {
+                let width = BLOCK.min(nc - c0);
+                for (r, row) in work.rows.chunks_exact(nc).take(height).enumerate() {
+                    for (col, &val) in tile.iter_mut().zip(&row[c0..c0 + width]) {
+                        col[r] = val;
+                    }
+                }
+                for (c, col) in tile.iter().enumerate().take(width) {
+                    spectrum[(c0 + c) * self.n0 + first..][..height]
+                        .copy_from_slice(&col[..height]);
                 }
             }
         }
-        self.column_forward
-            .process_with_scratch(spectrum, &mut work.scratch);
+        let scratch = &mut work.scratch[..self.column_forward.get_inplace_scratch_len()];
+        self.column_forward.process_with_scratch(spectrum, scratch);
     }
 
     /// Undoes [`forward_rows`](Self::forward_rows) and hands over each row. The
@@ -184,13 +290,21 @@ impl Fft2 {
         mut take: impl FnMut(usize, &[f64]),
     ) {
         let nc = self.n_columns;
-        self.column_inverse
-            .process_with_scratch(spectrum, &mut work.scratch);
+        let scratch = &mut work.scratch[..self.column_inverse.get_inplace_scratch_len()];
+        self.column_inverse.process_with_scratch(spectrum, scratch);
+        let mut tile = [[ZERO; BLOCK]; BLOCK];
         for first in (0..self.n0).step_by(BLOCK) {
             let height = BLOCK.min(self.n0 - first);
-            for (c, column) in spectrum.chunks_exact(self.n0).enumerate() {
-                for (r, value) in column[first..first + height].iter().enumerate() {
-                    work.rows[r * nc + c] = *value;
+            for c0 in (0..nc).step_by(BLOCK) {
+                let width = BLOCK.min(nc - c0);
+                for (c, col) in tile.iter_mut().enumerate().take(width) {
+                    col[..height]
+                        .copy_from_slice(&spectrum[(c0 + c) * self.n0 + first..][..height]);
+                }
+                for (r, row) in work.rows.chunks_exact_mut(nc).take(height).enumerate() {
+                    for (dst, col) in row[c0..c0 + width].iter_mut().zip(tile.iter()) {
+                        *dst = col[r];
+                    }
                 }
             }
             for (y, row) in work.rows.chunks_exact_mut(nc).take(height).enumerate() {
@@ -216,17 +330,43 @@ impl Fft2 {
 
     /// The transform of a small kernel centred on the origin.
     pub fn kernel(&self, kernel: ArrayView2<f64>) -> Spectrum {
-        let (h0, h1) = (kernel.nrows() / 2, kernel.ncols() / 2);
-        self.forward(|y, row| {
-            let k = (y + h0) % self.n0;
-            if k >= kernel.nrows() {
-                return false;
+        let nc = self.n_columns;
+        let (ky, kx) = kernel.dim();
+        let (h0, h1) = (ky / 2, kx / 2);
+        let mut active_rows: Vec<(usize, Vec<Complex64>)> = Vec::with_capacity(ky);
+        let mut row = vec![0.0; self.n1];
+        let mut scratch = self.row_forward.make_scratch_vec();
+        for k in 0..ky {
+            let y = (k + self.n0 - h0) % self.n0;
+            row.fill(0.0);
+            for (j, &v) in kernel.row(k).iter().enumerate() {
+                row[(j + self.n1 - h1) % self.n1] = v;
             }
-            for (j, v) in kernel.row(k).iter().enumerate() {
-                row[(j + self.n1 - h1) % self.n1] = *v;
-            }
-            true
-        })
+            let mut out = vec![ZERO; nc];
+            self.row_forward
+                .process_with_scratch(&mut row, &mut out, &mut scratch)
+                .expect("row buffers match the plan");
+            active_rows.push((y, out));
+        }
+        let mut spectrum = vec![ZERO; self.n0 * nc];
+        spectrum
+            .par_chunks_mut(self.n0 * BLOCK)
+            .enumerate()
+            .for_each_init(
+                || vec![ZERO; self.column_forward.get_inplace_scratch_len()],
+                |scratch, (block, out)| {
+                    let first = block * BLOCK;
+                    let width = out.len() / self.n0;
+                    for (y, r) in &active_rows {
+                        let src = &r[first..first + width];
+                        for c in 0..width {
+                            out[c * self.n0 + *y] = src[c];
+                        }
+                    }
+                    self.column_forward.process_with_scratch(out, scratch);
+                },
+            );
+        spectrum
     }
 
     pub fn image_of(&self, spectrum: &Spectrum) -> Array2<f64> {
@@ -294,13 +434,44 @@ impl Fft2 {
         scratch: &mut Vec<Complex64>,
     ) {
         let m = kernel.nrows() / 2;
+        let side = kernel.ncols();
+        let mut phases = [ZERO; 32];
+        let phases_vec;
+        let phase_slice: &mut [Complex64] = if side <= phases.len() {
+            &mut phases[..side]
+        } else {
+            phases_vec = vec![ZERO; side];
+            // Fallback for unusually wide kernels
+            let mut v = phases_vec;
+            for (b, ph) in v.iter_mut().enumerate() {
+                let turns = c as f64 * (b as f64 - m as f64) / self.n1 as f64;
+                *ph = Complex64::from_polar(1.0, -std::f64::consts::TAU * turns);
+            }
+            out.fill(ZERO);
+            for (a, row) in kernel.rows().into_iter().enumerate() {
+                let y = (a + self.n0 - m) % self.n0;
+                let mut sum = ZERO;
+                for (value, ph) in row.iter().zip(&v) {
+                    sum += *ph * *value;
+                }
+                out[y] = sum;
+            }
+            scratch.resize(self.column_forward.get_inplace_scratch_len(), ZERO);
+            self.column_forward.process_with_scratch(out, scratch);
+            return;
+        };
+        for (b, ph) in phase_slice.iter_mut().enumerate() {
+            let turns = c as f64 * (b as f64 - m as f64) / self.n1 as f64;
+            *ph = Complex64::from_polar(1.0, -std::f64::consts::TAU * turns);
+        }
         out.fill(ZERO);
         for (a, row) in kernel.rows().into_iter().enumerate() {
             let y = (a + self.n0 - m) % self.n0;
-            for (b, value) in row.iter().enumerate() {
-                let turns = c as f64 * (b as f64 - m as f64) / self.n1 as f64;
-                out[y] += Complex64::from_polar(*value, -std::f64::consts::TAU * turns);
+            let mut sum = ZERO;
+            for (value, ph) in row.iter().zip(phase_slice.iter()) {
+                sum += *ph * *value;
             }
+            out[y] = sum;
         }
         scratch.resize(self.column_forward.get_inplace_scratch_len(), ZERO);
         self.column_forward.process_with_scratch(out, scratch);

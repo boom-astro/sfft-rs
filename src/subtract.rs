@@ -98,19 +98,21 @@ pub(crate) fn keep_missing<P: Pixel>(out: &mut Array2<P>, missing: &Array2<bool>
 pub fn near(mask: ArrayView2<bool>, radius: usize) -> Array2<bool> {
     let spread = |mask: ArrayView2<bool>| {
         let mut out = Array2::from_elem(mask.dim(), false);
-        for (row, mut out) in mask.rows().into_iter().zip(out.rows_mut()) {
-            let n = row.len();
-            // One past the last pixel that the latest set pixel reaches.
-            let mut reach = 0;
-            for x in 0..n + radius {
-                if x < n && row[x] {
-                    reach = x + 2 * radius + 1;
+        Zip::from(mask.rows())
+            .and(out.rows_mut())
+            .par_for_each(|row, mut out| {
+                let n = row.len();
+                // One past the last pixel that the latest set pixel reaches.
+                let mut reach = 0;
+                for x in 0..n + radius {
+                    if x < n && row[x] {
+                        reach = x + 2 * radius + 1;
+                    }
+                    if x >= radius {
+                        out[x - radius] = x < reach;
+                    }
                 }
-                if x >= radius {
-                    out[x - radius] = x < reach;
-                }
-            }
-        }
+            });
         out
     };
     let along_x = spread(mask);
@@ -122,7 +124,11 @@ pub fn near(mask: ArrayView2<bool>, radius: usize) -> Array2<bool> {
 ///
 /// An image without missing pixels is returned as it is.
 pub(crate) fn fill<P: Pixel>(image: ArrayView2<'_, P>, depth: usize) -> CowArray<'_, P, Ix2> {
-    if image.iter().all(|v| v.value().is_finite()) {
+    let all_finite = match image.as_slice() {
+        Some(slice) => slice.par_iter().all(|v| v.value().is_finite()),
+        None => image.iter().all(|v| v.value().is_finite()),
+    };
+    if all_finite {
         return image.into();
     }
     let mut out = image.to_owned();
@@ -132,7 +138,14 @@ pub(crate) fn fill<P: Pixel>(image: ArrayView2<'_, P>, depth: usize) -> CowArray
 
 /// [`fill`] an image and return the pixels it was missing.
 pub(crate) fn fill_in_place<P: Pixel>(out: &mut Array2<P>, depth: usize) -> Array2<bool> {
-    let missing = out.mapv(|v| !v.value().is_finite());
+    let missing = Zip::from(&*out).par_map_collect(|v| !v.value().is_finite());
+    let any_missing = match missing.as_slice() {
+        Some(slice) => slice.par_iter().any(|&m| m),
+        None => missing.iter().any(|&m| m),
+    };
+    if !any_missing {
+        return missing;
+    }
     let (ny, nx) = out.dim();
     let around = |(y, x): (usize, usize)| {
         let columns = x.saturating_sub(1)..(x + 2).min(nx);

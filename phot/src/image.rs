@@ -4,7 +4,7 @@ use std::path::Path;
 use ndarray::Array2;
 use skydiff::{Fits, Interpolation};
 
-use crate::{Error, Wcs, atlas, decam, roman, ztf};
+use crate::{Error, Psf, Wcs, atlas, decam, jwst, roman, ztf};
 
 /// A calibrated image.
 pub struct Image {
@@ -30,6 +30,9 @@ pub struct Image {
     pub linear: f32,
     /// The light that `njy` turns into the flux of a star.
     pub light: Light,
+    /// What a star looks like, from a model of the telescope. Without one, it takes a
+    /// dozen stars on the image to tell.
+    pub model: Option<Psf>,
 }
 
 /// The noise of an image.
@@ -39,6 +42,9 @@ pub enum Noise {
     /// Electrons per unit of the image: the noise is that of the sky, which is
     /// measured, and of the light of the sources.
     Gain(f64),
+    /// The same for an image that still has its sky. The electrons of the sky and those
+    /// that reading a pixel adds limit its noise.
+    Counts { gain: f64, read: f64 },
 }
 
 /// The part of a star's light that its flux stands for.
@@ -75,6 +81,8 @@ pub struct Camera {
     /// Whether stars are too sharp for `interpolation`, so that those of the templates are
     /// taken out of both images before.
     pub sharp: bool,
+    /// Whether pixels that are bad without a flag can also be too dark.
+    pub dark_defects: bool,
     /// How far a source may be from the position asked for.
     pub farthest: f64,
 }
@@ -89,7 +97,9 @@ impl Image {
             return roman::open(path);
         }
         let fits = Fits::open(path)?;
-        if ztf::holds(&fits) {
+        if jwst::holds(&fits) {
+            jwst::open(fits)
+        } else if ztf::holds(&fits) {
             ztf::open(path, fits)
         } else if decam::holds(&fits) {
             decam::open(path, fits, position)

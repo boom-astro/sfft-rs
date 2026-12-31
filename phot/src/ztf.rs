@@ -19,6 +19,7 @@ const CAMERA: Camera = Camera {
     kernel_degree: 2,
     interpolation: Interpolation::Lanczos3,
     sharp: false,
+    dark_defects: false,
     farthest: 1.5,
 };
 /// Bits of the mask that make a pixel useless: a satellite's track, an odd
@@ -26,6 +27,8 @@ const CAMERA: Camera = Camera {
 const BAD: u32 = 1 << 0 | 1 << 2 | 1 << 3 | 1 << 4 | 1 << 7 | 1 << 8 | 1 << 9 | 1 << 10;
 /// Electrons per data number.
 const GAIN: f64 = 6.2;
+/// Electrons of noise from reading a pixel once.
+const READ: f64 = 10.0;
 /// The share of the saturation level up to which pixels respond linearly.
 const LINEAR: f64 = 0.8;
 
@@ -42,13 +45,18 @@ pub fn open(path: &Path, mut fits: Fits) -> Result<Image, Error> {
         other => return Err(Error::Input(format!("ZTF has no filter {other}"))),
     };
     let is_stack = header.has("NFRAMES") && !header.has("OBSMJD");
-    let (mjd, gain, light) = if is_stack {
+    let (mjd, gain, read, light) = if is_stack {
         let frames = header.number("NFRAMES")?;
         let gain = GAIN * frames / header.number_or("MEDSCL", 1.0)?;
-        (f64::NAN, gain, Light::All)
+        if !(frames > 0.0 && gain > 0.0 && gain.is_finite()) {
+            return Err(Error::Input(
+                "its header does not tell its electrons".into(),
+            ));
+        }
+        (f64::NAN, gain, READ * frames.sqrt(), Light::All)
     } else {
         let middle = header.number("OBSMJD")? + header.number("EXPTIME")? / 86_400.0 / 2.0;
-        (middle, GAIN, light(&header)?)
+        (middle, GAIN, READ, light(&header)?)
     };
     let mut data = fits.image(part)?;
     if !is_stack {
@@ -68,7 +76,7 @@ pub fn open(path: &Path, mut fits: Fits) -> Result<Image, Error> {
         data,
         suspect: None,
         rays_marked: true,
-        noise: Noise::Gain(gain),
+        noise: Noise::Counts { gain, read },
         wcs: Wcs::Fits(Box::new(skydiff::Wcs::from_header(&header)?)),
         camera: CAMERA,
         band: band.into(),
@@ -77,6 +85,7 @@ pub fn open(path: &Path, mut fits: Fits) -> Result<Image, Error> {
         nominal_area: None,
         linear: (LINEAR * header.number("SATURATE")?) as f32,
         light,
+        model: None,
     })
 }
 

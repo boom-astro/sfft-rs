@@ -7,9 +7,11 @@ use crate::align::{Interpolation, Mapping};
 use crate::decorrelate::{
     Decorrelation, NoisePart, check_shape, compose, convolve_filled, psf_flux,
 };
+use crate::fourier::fast_size;
 use crate::sources::{grow, psf_radius, smoothed, taper};
-use crate::subtract::{difference_of_filled, fill_in_place, keep_missing};
-use crate::{Error, Model, Pixel, Solution};
+use crate::subtract::{Difference, difference_of_filled, fill_in_place, keep_missing};
+use crate::system::{System, WeightedNormal};
+use crate::{Basis, Error, Model, Pixel, Scaling, Solution};
 
 /// The least part of a pixel that a reference source must cover for the fit to
 /// use it.
@@ -241,6 +243,52 @@ pub fn match_pair<'a, P: Pixel>(
     interpolation: Interpolation,
     changes: Option<&Changes>,
 ) -> Result<MatchedPair<'a, P>, Error> {
+    match_by(
+        model,
+        true,
+        science,
+        reference,
+        to_reference,
+        interpolation,
+        changes,
+    )
+}
+
+/// [`match_pair`] without a fit, for images on the same flux scale with too few
+/// sources to fit a kernel: each is convolved with the PSF of the other alone.
+pub fn match_calibrated_pair<'a, P: Pixel>(
+    science: &Exposure<'a, P>,
+    reference: &Exposure<P>,
+    to_reference: Option<&Mapping>,
+    interpolation: Interpolation,
+) -> Result<MatchedPair<'a, P>, Error> {
+    let model = Model {
+        half_width: 1,
+        kernel: Basis::Polynomial { degree: 0 },
+        scaling: Scaling::Constant,
+        background: None,
+        regularization: None,
+    };
+    match_by(
+        &model,
+        false,
+        science,
+        reference,
+        to_reference,
+        interpolation,
+        None,
+    )
+}
+
+fn match_by<'a, P: Pixel>(
+    model: &Model,
+    is_fitted: bool,
+    science: &Exposure<'a, P>,
+    reference: &Exposure<P>,
+    to_reference: Option<&Mapping>,
+    interpolation: Interpolation,
+    changes: Option<&Changes>,
+) -> Result<MatchedPair<'a, P>, Error> {
     check_pair(science, reference, to_reference)?;
     let shape = science.image.dim();
     let center = [shape.0, shape.1].map(|n| (n as f64 - 1.0) / 2.0);
@@ -300,10 +348,16 @@ pub fn match_pair<'a, P: Pixel>(
         .enumerate()
         .filter(|(y, _)| *y >= edge && y + edge < shape.0)
         .for_each_init(
-            || [vec![0.0; shape.1], vec![0.0; shape.1]],
-            |[in_science, in_reference], (y, mut row)| {
+            || {
+                (
+                    vec![0.0; shape.1],
+                    vec![0.0; shape.1],
+                    vec![0usize; shape.1],
+                )
+            },
+            |(in_science, in_reference, reach), (y, mut row)| {
                 // One past the last source pixel up to each column.
-                let mut reach = vec![0; shape.1];
+                reach.fill(0);
                 let mut last = 0;
                 for x in edge..shape.1.saturating_sub(edge) {
                     row[x] = science.sources[[y, x]] && sources[[y, x]];
@@ -314,8 +368,8 @@ pub fn match_pair<'a, P: Pixel>(
                     return;
                 }
                 reach[shape.1.saturating_sub(edge)..].fill(last);
-                assumed[0].row(y, &reach, in_science);
-                assumed[1].row(y, &reach, in_reference);
+                assumed[0].row(y, reach, in_science);
+                assumed[1].row(y, reach, in_reference);
                 for x in edge..last {
                     row[x] &=
                         in_science[x] < science.sky_sigma && in_reference[x] < reference.sky_sigma;
@@ -323,13 +377,97 @@ pub fn match_pair<'a, P: Pixel>(
             },
         );
     drop((assumed, sources));
-    let fit = |pixels: &Array2<bool>| {
-        let reference = matched_reference.view().into();
-        difference_of_filled(model, reference, matched_science.view(), pixels.clone())
+    let hw = model.half_width;
+    let (ny, nx) = shape;
+    let is_edge = |y: usize, x: usize| y < hw || x < hw || y + hw >= ny || x + hw >= nx;
+    let grid = [ny, nx].map(|n| fast_size(n + 2 * hw));
+    let system = System::new(model, [ny, nx], grid);
+    let n_unknowns = system.unknowns.len();
+    let cols = n_unknowns + 1;
+
+    let collect_mask_pixels = |mask: &Array2<bool>| -> Vec<([usize; 2], f64)> {
+        let rows: Vec<Vec<([usize; 2], f64)>> = mask
+            .axis_iter(Axis(0))
+            .into_par_iter()
+            .enumerate()
+            .map(|(y, row)| {
+                let mut out = Vec::new();
+                if y >= hw && y + hw < ny {
+                    for x in hw..nx.saturating_sub(hw) {
+                        if row[x] {
+                            out.push(([y, x], 1.0));
+                        }
+                    }
+                }
+                out
+            })
+            .collect();
+        let total: usize = rows.iter().map(Vec::len).sum();
+        let mut out = Vec::with_capacity(total);
+        for r in rows {
+            out.extend(r);
+        }
+        out
     };
+
+    let subtract_edge_nan = |solution: Solution, fitted_count: usize| -> Difference<f64> {
+        let mut image = solution.subtract_with_system(
+            &system,
+            matched_reference.view(),
+            matched_science.view(),
+        );
+        clear(&mut image, hw, f64::NAN);
+        Difference {
+            image,
+            solution,
+            fitted: fitted_count,
+        }
+    };
+
+    let fit_fallback = |pixels: &Array2<bool>| {
+        let reference = matched_reference.view();
+        if is_fitted {
+            let science = matched_science.view();
+            return difference_of_filled(model, reference.into(), science, pixels.clone());
+        }
+        let solution = Solution::unchanged(model, shape.into());
+        Ok(Difference {
+            image: solution.subtract(reference, matched_science.view())?,
+            solution,
+            fitted: 0,
+        })
+    };
+
     let kernel =
         |solution: &Solution| compose(science_psf.view(), solution.kernel_at(center).view());
-    let mut d = fit(&fit_pixels)?;
+
+    let mut exact_sums: Option<(Vec<f64>, Vec<f64>)> = None;
+    let mut d = if !is_fitted {
+        fit_fallback(&fit_pixels)?
+    } else {
+        // Compute exact normal sums when affordable so Changes refits can downdate incrementally.
+        let initial_pixels = collect_mask_pixels(&fit_pixels);
+        let affordable = system.affordable_pixels();
+        if !initial_pixels.is_empty() && initial_pixels.len() <= affordable {
+            let sums = system.normal_sums(
+                matched_reference.view(),
+                matched_science.view(),
+                &initial_pixels,
+            );
+            let normal = WeightedNormal::new(&sums, n_unknowns, true);
+            match model.fit_sums(&system, [ny, nx], normal, initial_pixels.len() as f64)? {
+                Some(solution) => {
+                    let diag: Vec<f64> = (0..n_unknowns).map(|i| sums[i * cols + i]).collect();
+                    exact_sums = Some((sums, diag));
+                    subtract_edge_nan(solution, initial_pixels.len())
+                }
+                None => fit_fallback(&fit_pixels)?,
+            }
+        } else {
+            fit_fallback(&fit_pixels)?
+        }
+    };
+
     let usable = d.fitted;
     if let Some(changes) = changes {
         let search = Search::new(changes, &science_psf, &reference_psf);
@@ -348,27 +486,134 @@ pub fn match_pair<'a, P: Pixel>(
                 let variances = Zip::from(&science.variance).and(&variance);
                 variances.and(&light).and(&differences)
             };
-            let mut shares = Vec::new();
-            images().and(&fit_pixels).for_each(|a, b, light, d, fit| {
-                let (light, d) = (f64::from(*light), f64::from(*d));
-                if *fit && search.share * light * light > noise(*a, *b) {
-                    shares.push(d / light);
-                }
-            });
+            let mut shares: Vec<f64> = (0..ny)
+                .into_par_iter()
+                .flat_map_iter(|y| {
+                    let s_var = science.variance.row(y);
+                    let r_var = variance.row(y);
+                    let l_row = light.row(y);
+                    let d_row = differences.row(y);
+                    let f_row = fit_pixels.row(y);
+                    let mut local = Vec::new();
+                    for x in 0..nx {
+                        if f_row[x] {
+                            let lv = f64::from(l_row[x]);
+                            if search.share * lv * lv > noise(s_var[x], r_var[x]) {
+                                local.push(f64::from(d_row[x]) / lv);
+                            }
+                        }
+                    }
+                    local
+                })
+                .collect();
             let (usual, share) = search.usual(&mut shares, usable);
             let changed = images().par_map_collect(|a, b, light, d| {
                 let (light, d) = (f64::from(*light), f64::from(*d));
                 (d - usual * light).powi(2) > noise(*a, *b) + share * light * light
             });
             let mut kept = grow(changed.view(), search.reach);
-            kept.zip_mut_with(&fit_pixels, |near, fit| *near = *fit && !*near);
-            let left = kept.iter().filter(|kept| **kept).count();
-            let differ = Zip::from(&kept).and(&fitted);
-            let differ = differ.fold(0, |n, a, b| n + usize::from(a != b));
+            Zip::from(&mut kept)
+                .and(&fit_pixels)
+                .par_for_each(|near, fit| *near = *fit && !*near);
+            let (left, differ) = (0..ny)
+                .into_par_iter()
+                .map(|y| {
+                    let k_row = kept.row(y);
+                    let f_row = fitted.row(y);
+                    let mut l = 0usize;
+                    let mut diff = 0usize;
+                    for x in 0..nx {
+                        l += usize::from(k_row[x]);
+                        diff += usize::from(k_row[x] != f_row[x]);
+                    }
+                    (l, diff)
+                })
+                .reduce(|| (0, 0), |(l1, d1), (l2, d2)| (l1 + l2, d1 + d2));
             if differ <= settled(round, usable) || 2 * left < usable {
                 break;
             }
-            d = fit(&kept)?;
+
+            // Incremental normal-equation downdate when we have exact sums and small symmetric difference.
+            let mut refit_done = false;
+            if let Some((ref mut sums, ref init_diag)) = exact_sums {
+                if differ * 4 < left {
+                    let (removed_rows, added_rows): (Vec<_>, Vec<_>) = (hw..ny.saturating_sub(hw))
+                        .into_par_iter()
+                        .map(|y| {
+                            let k_row = kept.row(y);
+                            let f_row = fitted.row(y);
+                            let mut rem = Vec::new();
+                            let mut add = Vec::new();
+                            for x in hw..nx.saturating_sub(hw) {
+                                let k = k_row[x];
+                                let f = f_row[x];
+                                if f && !k {
+                                    rem.push(([y, x], 1.0));
+                                } else if !f && k {
+                                    add.push(([y, x], 1.0));
+                                }
+                            }
+                            (rem, add)
+                        })
+                        .unzip();
+                    let removed: Vec<_> = removed_rows.into_iter().flatten().collect();
+                    let added: Vec<_> = added_rows.into_iter().flatten().collect();
+                    if !removed.is_empty() {
+                        let sub = system.normal_sums(
+                            matched_reference.view(),
+                            matched_science.view(),
+                            &removed,
+                        );
+                        for (s, v) in sums.iter_mut().zip(sub) {
+                            *s -= v;
+                        }
+                    }
+                    if !added.is_empty() {
+                        let add = system.normal_sums(
+                            matched_reference.view(),
+                            matched_science.view(),
+                            &added,
+                        );
+                        for (s, v) in sums.iter_mut().zip(add) {
+                            *s += v;
+                        }
+                    }
+                    let safe = (0..n_unknowns).all(|i| {
+                        sums[i * cols + i] > 0.1 * init_diag[i] && sums[i * cols + i] > 0.0
+                    });
+                    if safe {
+                        let normal = WeightedNormal::new(sums, n_unknowns, true);
+                        let fitted_count = left
+                            - (0..ny)
+                                .into_par_iter()
+                                .map(|y| {
+                                    let row = kept.row(y);
+                                    let mut c = 0usize;
+                                    for x in 0..nx {
+                                        if row[x] && is_edge(y, x) {
+                                            c += 1;
+                                        }
+                                    }
+                                    c
+                                })
+                                .sum::<usize>();
+                        if let Some(solution) =
+                            model.fit_sums(&system, [ny, nx], normal, fitted_count as f64)?
+                        {
+                            d = subtract_edge_nan(solution, fitted_count);
+                            refit_done = true;
+                        }
+                    }
+                    if !refit_done {
+                        exact_sums = None;
+                    }
+                } else {
+                    exact_sums = None;
+                }
+            }
+            if !refit_done {
+                d = fit_fallback(&kept)?;
+            }
             fitted = kept;
         }
     }
@@ -570,19 +815,27 @@ fn brightness_ratio<P: Pixel>(
     missing: [&Array2<bool>; 2],
     sources: [ArrayView2<bool>; 2],
 ) -> f64 {
-    let mut fit = &sources[0] & &sources[1];
-    for missing in missing {
-        fit.zip_mut_with(missing, |fit, missing| *fit &= !missing);
-    }
-    let light = images.map(|image| {
-        let pixels = image.iter().zip(&fit).filter(|(_, fit)| **fit);
-        pixels.map(|(v, _)| v.value()).sum::<f64>()
-    });
-    if light.iter().all(|light| *light > 0.0) {
-        light[0] / light[1]
-    } else {
-        1.0
-    }
+    let (ny, nx) = images[0].dim();
+    let (l0, l1) = (0..ny)
+        .into_par_iter()
+        .map(|y| {
+            let s0 = sources[0].row(y);
+            let s1 = sources[1].row(y);
+            let m0 = missing[0].row(y);
+            let m1 = missing[1].row(y);
+            let i0 = images[0].row(y);
+            let i1 = images[1].row(y);
+            let (mut a, mut b) = (0.0, 0.0);
+            for x in 0..nx {
+                if s0[x] && s1[x] && !m0[x] && !m1[x] {
+                    a += i0[x].value();
+                    b += i1[x].value();
+                }
+            }
+            (a, b)
+        })
+        .reduce(|| (0.0, 0.0), |(a0, b0), (a1, b1)| (a0 + a1, b0 + b1));
+    if l0 > 0.0 && l1 > 0.0 { l0 / l1 } else { 1.0 }
 }
 
 /// The light assumed for the missing pixels of an image, which a convolution
@@ -644,9 +897,19 @@ impl<'a> Assumed<'a> {
 /// Sets the pixels closer than `border` to an edge.
 fn clear<T: Copy>(image: &mut Array2<T>, border: usize, value: T) {
     let (ny, nx) = image.dim();
-    for ((y, x), v) in image.indexed_iter_mut() {
-        if y.min(x) < border || y + border >= ny || x + border >= nx {
-            *v = value;
-        }
+    if border == 0 {
+        return;
     }
+    if 2 * border >= ny || 2 * border >= nx {
+        image.fill(value);
+        return;
+    }
+    image.slice_mut(s![..border, ..]).fill(value);
+    image.slice_mut(s![ny - border.., ..]).fill(value);
+    image
+        .slice_mut(s![border..ny - border, ..border])
+        .fill(value);
+    image
+        .slice_mut(s![border..ny - border, nx - border..])
+        .fill(value);
 }

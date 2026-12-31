@@ -10,25 +10,30 @@ use crate::fits::part;
 use crate::healpix::cell;
 use crate::pack::Cutouts;
 use crate::store::{FIRST, History, Object, Point, Source, Stored};
-use crate::{Error, Header, Name, Neighbor, Pack};
+use crate::{Error, Header, Name, Neighbor, Pack, Span, Stacked};
 
 /// The version of RAPID's packets that these are.
 const VERSION: &str = "00.10";
 /// Its number in RAPID's stream.
 const SCHEMA: u32 = 10;
+/// Alerts of stacks have more fields, and so a number that RAPID does not use.
+const STACK_SCHEMA: u32 = 1_000_010;
 const BANDS: [&str; 8] = [
     "F062", "F087", "F106", "F129", "F146", "F158", "F184", "F213",
 ];
 /// Zero point of nanojanskys (AB).
 const ZERO_POINT: f64 = 31.4;
-/// The most detections and points of an object's history.
+/// An alert has at least this many earlier detections and points of its object, if there
+/// are, and all since the alert before it, up to a number that fits in a message.
 const HISTORY: usize = 200;
+const MOST: usize = 4000;
 /// The most headers of images in memory, of a few megabytes each.
 const HEADERS: usize = 1000;
 
 /// Writes alerts in the format of RAPID, so that brokers read both.
 pub struct Packets {
     schemas: Vec<Schema>,
+    number: u32,
     /// The least score of a real detection.
     pub threshold: f64,
     model: String,
@@ -39,6 +44,15 @@ pub struct Packets {
 impl Packets {
     /// `model` names what gave the scores.
     pub fn new(threshold: f64, model: &str) -> Result<Packets, Error> {
+        Packets::with(threshold, model, false)
+    }
+
+    /// For detections in [`stack`](crate::stack)s, with what they were stacked from.
+    pub fn stacked(threshold: f64, model: &str) -> Result<Packets, Error> {
+        Packets::with(threshold, model, true)
+    }
+
+    fn with(threshold: f64, model: &str, stacked: bool) -> Result<Packets, Error> {
         let parts = [
             include_str!("../schema/diaSource.avsc"),
             include_str!("../schema/diaObject.avsc"),
@@ -61,8 +75,14 @@ impl Packets {
         let mut whole: serde_json::Value =
             serde_json::from_str(include_str!("../schema/alert.avsc"))?;
         fill(&mut whole, &mut parts);
+        if let Some(fields) = whole["fields"].as_array_mut().filter(|_| stacked) {
+            let stack: serde_json::Value =
+                serde_json::from_str(include_str!("../schema/stack.avsc"))?;
+            fields.push(json!({"name": "stack", "type": stack}));
+        }
         Ok(Packets {
             schemas: vec![Schema::parse(&whole)?],
+            number: if stacked { STACK_SCHEMA } else { SCHEMA },
             threshold,
             model: model.into(),
             headers: Mutex::default(),
@@ -92,7 +112,9 @@ impl Packets {
             .iter()
             .filter(|s| s.id != source.id && past(s.image.mjd))
             .collect();
-        before.drain(..before.len().saturating_sub(HISTORY));
+        let last = before.iter().rposition(|s| s.sent);
+        let told = last.map(|k| before[k].image.mjd);
+        before.drain(..known(before.len(), last.map_or(0, |k| k + 1)));
         let dates = detections.iter().map(|s| s.image.mjd);
         let first = dates.fold(f64::MAX, f64::min);
         let history = before
@@ -101,8 +123,9 @@ impl Packets {
             .collect::<Result<Vec<serde_json::Value>, Error>>()?;
         let seen: Vec<&Source> = detections.iter().filter(|s| past(s.image.mjd)).collect();
         let points: Vec<&Point> = points.iter().filter(|p| past(p.image.mjd)).collect();
-        let recent = &points[points.len().saturating_sub(HISTORY)..];
-        let alert = json!({
+        let old = points.partition_point(|p| told.is_some_and(|told| p.image.mjd <= told));
+        let recent = &points[known(points.len(), old)..];
+        let mut alert = json!({
             "schemaVersion": VERSION,
             "pipelineVersion": concat!("skydiff-alerts ", env!("CARGO_PKG_VERSION")),
             "timeProcessedMjd": now,
@@ -114,17 +137,25 @@ impl Packets {
             "refGalaxyMatches": matches(source, header, false),
             "prvDiaForcedSources": recent.iter().map(|p| forced(p, object, now)).collect::<Vec<_>>(),
         });
+        let stack = header.stacked.as_ref();
+        let stack = stack.zip(header.candidates[source.candidate].span.as_ref());
+        if let Some((stack, span)) = stack {
+            alert["stack"] = stack_record(stack, span);
+        }
         let Value::Map(mut alert) = Value::from(alert) else {
             return Err(Error::Input("an alert is no record".into()));
         };
         let cutouts = cutouts.get(source.candidate);
         if let Some(cutouts) = cutouts.filter(|cutouts| cutouts.side > 0) {
             let [science, reference, difference] = fits(cutouts, source, header);
-            for (key, file) in [
+            let files = [
+                ("cutoutDifference", difference),
                 ("cutoutScience", science),
                 ("cutoutReference", reference),
-                ("cutoutDifference", difference),
-            ] {
+            ];
+            // A stack only has the difference.
+            let some = if stack.is_some() { 1 } else { files.len() };
+            for (key, file) in files.into_iter().take(some) {
                 alert.insert(key.into(), Value::Bytes(file));
             }
         }
@@ -148,7 +179,7 @@ impl Packets {
     /// An alert as RAPID's stream sends it: the number of the schema, then the values.
     pub fn message(&self, alert: Value) -> Result<Vec<u8>, Error> {
         let mut message = vec![0];
-        message.extend(SCHEMA.to_be_bytes());
+        message.extend(self.number.to_be_bytes());
         message.extend(to_avro_datum(self.schema(), alert)?);
         Ok(message)
     }
@@ -179,9 +210,9 @@ impl Packets {
             "diaSourceId": s.id,
             "expId": s.image.id,
             "detector": s.image.detector,
-            "midpointMjd": s.image.mjd,
+            "midpointMjd": c.span.as_ref().map_or(s.image.mjd, |span| span.middle),
             "timeProcessedMjd": now,
-            "exposureTime": header.exposure_time,
+            "exposureTime": c.span.as_ref().map(|s| s.exposure_time).or(header.exposure_time),
             "ra": s.sky[0],
             "dec": s.sky[1],
             "x": c.at[1],
@@ -236,6 +267,30 @@ impl Packets {
             "programCategory": about.map(|a| a[1]),
         })
     }
+}
+
+fn stack_record(stack: &Stacked, span: &Span) -> serde_json::Value {
+    json!({
+        "alertCadence": (stack.days * 86_400.0).round() as i64,
+        "obsStartMjd": span.start,
+        "obsEndMjd": span.end,
+        "obsWeightedMidpointMjd": span.middle,
+        "integrationTime": span.exposure_time,
+        "nImages": span.images,
+        "images": stack.images,
+        "chi2": span.chi2,
+        "strongestShare": span.strongest,
+        "strongestSnr": span.single,
+        "nPlaces": span.places,
+        "restSnr": span.rest,
+        "misfit": span.misfit,
+        "major": span.widths[0],
+        "minor": span.widths[1],
+        "sourceNoiseShare": span.doubt,
+        "skyScatter": span.scatter,
+        "refDiffFlux": span.theirs.map(|v| v[0]),
+        "refDiffFluxErr": span.theirs.map(|v| v[1]),
+    })
 }
 
 /// The flux of a detection and its error, with what the references have of the object if
@@ -304,6 +359,12 @@ fn fill(schema: &mut serde_json::Value, parts: &mut HashMap<String, serde_json::
         }
         _ => {}
     }
+}
+
+/// How many of the oldest entries of a history to leave out, if earlier alerts had `told`.
+fn known(all: usize, told: usize) -> usize {
+    told.min(all.saturating_sub(HISTORY))
+        .max(all.saturating_sub(MOST))
 }
 
 fn finite(v: f64) -> Option<f64> {
