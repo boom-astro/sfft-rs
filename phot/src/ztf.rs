@@ -77,6 +77,7 @@ pub fn open(path: &Path, mut fits: Fits) -> Result<Image, Error> {
         data,
         suspect: None,
         rays_marked: true,
+        scatter: None,
         noise: Noise::Counts { gain, read },
         wcs: Wcs::Fits(Box::new(skydiff::Wcs::from_header(&header)?)),
         camera: CAMERA,

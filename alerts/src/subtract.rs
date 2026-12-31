@@ -1,5 +1,5 @@
 use ndarray::{Array2, ArrayView2, Axis, Zip, s};
-use phot::{Exposure, Tie};
+use phot::{Exposure, Shift, Tie};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use skydiff::Mapping;
@@ -9,7 +9,7 @@ use crate::points::{self, Change, Frame};
 use crate::polish::Missed;
 use crate::sample::chosen;
 use crate::scene::{Earlier, Likeness, Scene};
-use crate::{Error, Shape};
+use crate::{Error, Plate, Shape};
 
 /// Images show the same sky when they share this many stars, and this part of those
 /// they should.
@@ -24,6 +24,11 @@ const STEADY: f64 = 0.15;
 const MANY: usize = 25;
 /// The median of the square of a normal value.
 const MEDIAN: f32 = 0.454_936;
+/// The coordinates of images whose stars scatter less, in arcseconds, agree with each other.
+const PLACED: f64 = 0.05;
+/// A reference gives an image its coordinates if its stars tell them this well, in pixels, in
+/// all corners.
+const SURE: f64 = 0.2;
 
 /// How well a reference matched the new image.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -32,13 +37,33 @@ pub struct Quality {
     pub expected: usize,
     pub found: usize,
     /// Where the reference has the stars, less where its coordinates place them, in
-    /// pixels `[y, x]`.
+    /// pixels `[y, x]` at its middle.
     pub shift: [f64; 2],
     /// Where the reference's coordinates place what is at the middle of the new image,
     /// less where its own do, in degrees north and east.
     pub offset: [f64; 2],
     /// The flux scale of the new image over that of the reference.
     pub scale: f64,
+    /// How far the stars that gave the reference its coordinates are from them, in
+    /// arcseconds.
+    #[serde(default)]
+    pub scatter: Option<f64>,
+}
+
+/// Whether the coordinates of an image can be trusted, by the scatter of its stars.
+pub fn is_placed(scatter: Option<f64>) -> bool {
+    scatter.is_none_or(|scatter| scatter < PLACED)
+}
+
+/// Coordinates that a reference gives an image whose own are poor.
+#[derive(Debug, Clone)]
+pub struct Placed {
+    pub plate: Plate,
+    /// What it moved the middle by, in degrees north and east.
+    pub offset: [f64; 2],
+    pub scatter: Option<f64>,
+    /// The stars that tell.
+    stars: usize,
 }
 
 /// Why a reference was not used.
@@ -63,6 +88,7 @@ pub struct Subtraction<'a> {
     references: Vec<Earlier>,
     /// What a star looks like in each.
     shapes: Vec<Shape>,
+    placed: Option<Placed>,
 }
 
 /// A new image less its references.
@@ -89,6 +115,8 @@ pub struct Subtracted {
     pub holes: Array2<u32>,
     /// How much a pixel of each reference counts.
     pub weights: Vec<f32>,
+    /// Better coordinates of the new image, if its own are poor.
+    pub placed: Option<Placed>,
 }
 
 impl<'a> Subtraction<'a> {
@@ -111,6 +139,7 @@ impl<'a> Subtraction<'a> {
             stars,
             references: Vec::new(),
             shapes: Vec::new(),
+            placed: None,
         }
     }
 
@@ -137,14 +166,37 @@ impl<'a> Subtraction<'a> {
             return Err(Unused::Scale(scale));
         }
         let shift = tie.shift;
-        let offset = offset(science, reference, shift).unwrap_or_default();
+        let (ny, nx) = reference.image.dim();
+        let middle = [science.shape.0, science.shape.1].map(|n| (n as f64 - 1.0) / 2.0);
+        let offset = |at| offset(science, reference, shift, at);
+        let corners = [[0.0; 2], [1.0, 0.0], [0.0, 1.0], [1.0; 2]];
+        let corners = corners.map(|[y, x]: [f64; 2]| [2.0 * y * middle[0], 2.0 * x * middle[1]]);
+        let beside = |at: [f64; 2]| reference.wcs.locate(science.wcs.direction(at));
+        let is_known = |at| beside(at).is_some_and(|q| shift.error(q) < SURE);
+        let is_better = !is_placed(science.scatter)
+            && is_placed(reference.scatter)
+            && shift.is_sloped()
+            && corners.iter().all(|at| is_known(*at))
+            && self.placed.as_ref().is_none_or(|old| found > old.stars);
+        if is_better {
+            let sky = |at| beside(at).map(|q| reference.wcs.sky(shift.there(q)));
+            if let (Ok(plate), Some(offset)) = (Plate::through(sky, science.shape), offset(middle))
+            {
+                self.placed = Some(Placed {
+                    plate,
+                    offset,
+                    scatter: reference.scatter,
+                    stars: found,
+                });
+            }
+        }
+        let offset = offset(middle).unwrap_or_default();
         let back = Mapping::new(science.image.dim(), |at| {
             let q = reference.wcs.locate(science.wcs.direction(at))?;
-            Some([q[0] + shift[0], q[1] + shift[1]])
+            Some(shift.there(q))
         });
         let there = Mapping::new(reference.image.dim(), |q| {
-            let at = [q[0] - shift[0], q[1] - shift[1]];
-            science.wcs.locate(reference.wcs.direction(at))
+            science.wcs.locate(reference.wcs.direction(shift.back(q)))
         });
         self.references.push(Earlier {
             image: Zip::from(&reference.image).par_map_collect(|v| v * scale as f32),
@@ -156,21 +208,22 @@ impl<'a> Subtraction<'a> {
         Ok(Quality {
             expected,
             found,
-            shift,
+            shift: shift.at([ny, nx].map(|n| (n as f64 - 1.0) / 2.0)),
             offset,
             scale,
+            scatter: reference.scatter,
         })
     }
 
     /// The flux of the new image's stars on a reference over that on the image itself,
     /// and how many tell.
-    fn ratio(&self, reference: &Exposure, shape: &Shape, shift: [f64; 2]) -> Option<(f64, usize)> {
+    fn ratio(&self, reference: &Exposure, shape: &Shape, shift: Shift) -> Option<(f64, usize)> {
         let placed: Vec<([f64; 2], f64)> = self
             .stars
             .iter()
             .filter_map(|(at, flux)| {
                 let q = reference.wcs.locate(self.science.wcs.direction(*at))?;
-                Some(([q[0] + shift[0], q[1] + shift[1]], *flux))
+                Some((shift.there(q), *flux))
             })
             .collect();
         let there = fluxes(reference, shape, placed.iter().map(|(at, _)| *at));
@@ -250,6 +303,7 @@ impl<'a> Subtraction<'a> {
             sources,
             holes: scene.holes,
             weights,
+            placed: self.placed,
         })
     }
 }
@@ -605,12 +659,17 @@ fn fluxes(of: &Exposure, shape: &Shape, stars: impl Iterator<Item = [f64; 2]>) -
         .collect()
 }
 
-fn offset(science: &Exposure, reference: &Exposure, shift: [f64; 2]) -> Option<[f64; 2]> {
-    let shape = science.image.dim();
-    let middle = [shape.0, shape.1].map(|n| (n as f64 - 1.0) / 2.0);
-    let own = science.wcs.sky(middle);
-    let q = reference.wcs.locate(science.wcs.direction(middle))?;
-    let there = reference.wcs.sky([q[0] + shift[0], q[1] + shift[1]]);
+/// Where the reference's coordinates place what is at a position of the new image, less where
+/// its own do, in degrees north and east.
+fn offset(
+    science: &Exposure,
+    reference: &Exposure,
+    shift: Shift,
+    at: [f64; 2],
+) -> Option<[f64; 2]> {
+    let own = science.wcs.sky(at);
+    let q = reference.wcs.locate(science.wcs.direction(at))?;
+    let there = reference.wcs.sky(shift.there(q));
     let here = reference.wcs.sky(q);
     let east = (there[0] - here[0] + 540.0).rem_euclid(360.0) - 180.0;
     Some([there[1] - here[1], east * own[1].to_radians().cos()])

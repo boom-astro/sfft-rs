@@ -85,12 +85,15 @@ pub fn open(path: &Path) -> Result<Image, Error> {
     let number = |path: &str| meta.at(path)?.number();
     let nominal_area = number("photometry.pixel_area")?;
     let time = |path: &str| mjd(meta.at(path)?);
+    let scatter = number("wcs_fit_results.rmse").ok();
     let band = meta.at("instrument.optical_element")?.text();
     Ok(Image {
         wcs: Wcs::Roman(Gwcs::from_node(meta.at("wcs")?, data.dim())?),
         data,
         suspect: Some(suspect),
         rays_marked,
+        // Without a fit to stars, the coordinates are those of the pointing.
+        scatter: Some(scatter.filter(|v| v.is_finite()).unwrap_or(f64::MAX)),
         noise: Noise::Error(error),
         camera: CAMERA,
         light: light::of(band)?,

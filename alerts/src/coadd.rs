@@ -469,6 +469,7 @@ pub fn stack(
         mjd: times.iter().sum::<f64>() / times.len() as f64,
         exposure_time: None,
         plate: sum.plate.clone(),
+        scatter: None,
         depth: 0.0,
         noise: f64::from(noise),
         references: Vec::new(),

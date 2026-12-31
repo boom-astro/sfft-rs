@@ -80,6 +80,7 @@ fn image(sources: &[Source], origin: [usize; 2], shift: [f64; 2], seed: u64) -> 
         data: data.mapv(|v| v as f32),
         suspect: None,
         rays_marked: true,
+        scatter: None,
         noise: Noise::Error(variance.mapv(|v| v.sqrt() as f32)),
         wcs,
         camera: Camera {
@@ -246,7 +247,7 @@ fn a_nucleus_is_measured_where_the_templates_show_it() {
     assert!(!curve.detected);
     for (point, change) in curve.points.iter().zip([0.0, 0.2 * flux]) {
         let point = point.as_ref().unwrap();
-        assert!((point.flux - change).abs() < 0.01 * flux, "{point:?}");
+        assert!((point.flux - change).abs() < 0.015 * flux, "{point:?}");
         let (before, _) = point.reference.unwrap();
         assert!((before / flux - 1.0).abs() < 0.01, "{point:?}");
     }

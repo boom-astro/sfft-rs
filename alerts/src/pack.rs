@@ -63,6 +63,9 @@ pub struct Header {
     /// Whether the image told which pixels cosmic rays hit.
     #[serde(default = "marked")]
     pub rays_marked: bool,
+    /// How far the stars that gave the image its coordinates are from them, in arcseconds.
+    #[serde(default)]
+    pub scatter: Option<f64>,
     /// The flux that a source of flux 1 has at the nearest pixel, by where it is
     /// within the pixel.
     pub(crate) response: Vec<f64>,
