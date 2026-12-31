@@ -519,13 +519,30 @@ fn take_stars(
         if let Some((at, flux)) = around.star(exposure, at) {
             add_star(image, exposure, at, -flux);
             // The bad pixels that are left are not under it, so they hide little but its light.
-            for ((y, x), v) in image.indexed_iter_mut() {
-                let from = [
-                    (y + exposure.origin[0]) as f64 - at[0],
-                    (x + exposure.origin[1]) as f64 - at[1],
-                ];
-                if v.is_nan() && from[0].hypot(from[1]) <= 2.0 * CLEAN * exposure.psf.scale() {
-                    *v = 0.0;
+            let radius = 2.0 * CLEAN * exposure.psf.scale();
+            let radius2 = radius * radius;
+            let (ny, nx) = image.dim();
+            let y0 = (at[0] - radius - exposure.origin[0] as f64)
+                .floor()
+                .max(0.0) as usize;
+            let y1 = ((at[0] + radius - exposure.origin[0] as f64).ceil() as isize + 1)
+                .clamp(0, ny as isize) as usize;
+            let x0 = (at[1] - radius - exposure.origin[1] as f64)
+                .floor()
+                .max(0.0) as usize;
+            let x1 = ((at[1] + radius - exposure.origin[1] as f64).ceil() as isize + 1)
+                .clamp(0, nx as isize) as usize;
+            for y in y0..y1 {
+                let dy = (y + exposure.origin[0]) as f64 - at[0];
+                let dy2 = dy * dy;
+                for x in x0..x1 {
+                    let v = &mut image[[y, x]];
+                    if v.is_nan() {
+                        let dx = (x + exposure.origin[1]) as f64 - at[1];
+                        if dy2 + dx * dx <= radius2 {
+                            *v = 0.0;
+                        }
+                    }
                 }
             }
             stars.push((at, flux));

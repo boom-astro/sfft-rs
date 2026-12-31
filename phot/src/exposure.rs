@@ -1,4 +1,5 @@
-use ndarray::{Array2, s};
+use ndarray::{Array2, Axis, s};
+use rayon::prelude::*;
 
 use crate::psf::Psf;
 use crate::sky::Sky;
@@ -143,18 +144,27 @@ impl Exposure {
         let origin = [first(at[0], size.0, shape.0), first(at[1], size.1, shape.1)];
         let part = s![origin[0]..origin[0] + size.0, origin[1]..origin[1] + size.1];
         let noise = noisy(sky.noise(origin, size));
-        let mut cut = data.slice(part).to_owned();
-        let mut cut_error = error.slice(part).to_owned();
-        if let Some(spikes) = camera.spikes.filter(|_| !crowded) {
+        let hidden = camera.spikes.filter(|_| !crowded).map(|spikes| {
             let from = origin.map(|o| o.saturating_sub(BEYOND));
             let to = [origin[0] + size.0, origin[1] + size.1].map(|o| o + BEYOND);
             let to = [to[0].min(shape.0), to[1].min(shape.1)];
             let wide = data.slice(s![from[0]..to[0], from[1]..to[1]]);
             let found = spikes::find(wide, noise, &spikes);
             let found = found.slice(s![origin[0] - from[0].., origin[1] - from[1]..]);
-            let found = found.slice(s![..size.0, ..size.1]);
-            cut.zip_mut_with(&found, |v, is_spike| {
-                if *is_spike {
+            found.slice(s![..size.0, ..size.1]).to_owned()
+        });
+        let (mut cut, mut cut_error, suspect) = if size == shape {
+            (data, error, image.suspect)
+        } else {
+            (
+                data.slice(part).to_owned(),
+                error.slice(part).to_owned(),
+                image.suspect.map(|suspect| suspect.slice(part).to_owned()),
+            )
+        };
+        if let Some(hidden) = hidden {
+            cut.zip_mut_with(&hidden, |v, is_hidden| {
+                if *is_hidden {
                     *v = f32::NAN;
                 }
             });
@@ -163,11 +173,17 @@ impl Exposure {
         let scales = Scales::new(size, |[y, x]| {
             scale([y + origin[0] as f64, x + origin[1] as f64])
         });
-        for (p, v) in cut.indexed_iter_mut() {
-            let scale = scales.at(p);
-            *v *= scale;
-            cut_error[p] *= scale;
-        }
+        cut.axis_iter_mut(Axis(0))
+            .into_par_iter()
+            .zip(cut_error.axis_iter_mut(Axis(0)).into_par_iter())
+            .enumerate()
+            .for_each(|(y, (mut v_row, mut e_row))| {
+                for (x, (v, e)) in v_row.iter_mut().zip(e_row.iter_mut()).enumerate() {
+                    let s = scales.at((y, x));
+                    *v *= s;
+                    *e *= s;
+                }
+            });
         Ok(Exposure {
             camera,
             band: image.band,
@@ -179,7 +195,7 @@ impl Exposure {
             image: cut,
             error: cut_error,
             rays_marked: image.rays_marked,
-            suspect: image.suspect.map(|suspect| suspect.slice(part).to_owned()),
+            suspect,
             fit,
             psf,
             stars,

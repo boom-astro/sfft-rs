@@ -4,7 +4,7 @@
 //! pixel without errors that look like new sources. Images with different places of the
 //! pixels on the sky together tell what is in between.
 
-use ndarray::{Array2, ArrayView2, Zip, s};
+use ndarray::{Array2, ArrayView2, ArrayViewMut2, Axis, Zip, s};
 use rayon::prelude::*;
 use skydiff::Mapping;
 
@@ -61,19 +61,7 @@ impl Scene {
     ) -> Scene {
         let dark = dark(images);
         clean(shape, images, dark, judge);
-        let tiles = (shape.0.div_ceil(TILE), shape.1.div_ceil(TILE));
         let images = &*images;
-        let solved: Vec<Tile> = (0..tiles.0 * tiles.1)
-            .into_par_iter()
-            .map(|i| {
-                Tile::solve(
-                    [i / tiles.1 * TILE, i % tiles.1 * TILE],
-                    images,
-                    likeness,
-                    dark,
-                )
-            })
-            .collect();
         let mut scene = Scene {
             light: Array2::from_elem((FINE * shape.0, FINE * shape.1), f32::NAN),
             weight: Array2::zeros(shape),
@@ -81,24 +69,64 @@ impl Scene {
             misfit: Array2::zeros(shape),
             holes: Array2::zeros(shape),
         };
-        for (i, tile) in solved.iter().enumerate() {
-            let (y, x) = (i / tiles.1 * TILE, i % tiles.1 * TILE);
-            let (h, w) = (TILE.min(shape.0 - y), TILE.min(shape.1 - x));
-            let fine = s![FINE * y..FINE * (y + h), FINE * x..FINE * (x + w)];
-            let part = tile.light.slice(s![..FINE * h, ..FINE * w]);
-            scene.light.slice_mut(fine).assign(&part);
-            let coarse = s![y..y + h, x..x + w];
-            let part = tile.weight.slice(s![..h, ..w]);
-            scene.weight.slice_mut(coarse).assign(&part);
-            let part = tile.depth.slice(s![..h, ..w]);
-            scene.depth.slice_mut(coarse).assign(&part);
-            let part = tile.misfit.slice(s![..h, ..w]);
-            scene.misfit.slice_mut(coarse).assign(&part);
-            let part = tile.holes.slice(s![..h, ..w]);
-            scene.holes.slice_mut(coarse).assign(&part);
+        let mut tiles = Vec::new();
+        for (by, (mut l_band, mut w_band, mut d_band, mut m_band, mut h_band)) in zip_tile_bands(
+            scene.light.axis_chunks_iter_mut(Axis(0), FINE * TILE),
+            scene.weight.axis_chunks_iter_mut(Axis(0), TILE),
+            scene.depth.axis_chunks_iter_mut(Axis(0), TILE),
+            scene.misfit.axis_chunks_iter_mut(Axis(0), TILE),
+            scene.holes.axis_chunks_iter_mut(Axis(0), TILE),
+        )
+        .enumerate()
+        {
+            let y0 = by * TILE;
+            let mut x0 = 0;
+            while !w_band.is_empty() {
+                let w = TILE.min(w_band.ncols());
+                let (lt, lr) = l_band.split_at(Axis(1), FINE * w);
+                let (wt, wr) = w_band.split_at(Axis(1), w);
+                let (dt, dr) = d_band.split_at(Axis(1), w);
+                let (mt, mr) = m_band.split_at(Axis(1), w);
+                let (ht, hr) = h_band.split_at(Axis(1), w);
+                tiles.push((
+                    [y0, x0],
+                    TileOut {
+                        light: lt,
+                        weight: wt,
+                        depth: dt,
+                        misfit: mt,
+                        holes: ht,
+                    },
+                ));
+                l_band = lr;
+                w_band = wr;
+                d_band = dr;
+                m_band = mr;
+                h_band = hr;
+                x0 += w;
+            }
         }
+        tiles
+            .into_par_iter()
+            .for_each_init(TileWork::new, |work, (corner, out)| {
+                work.solve(corner, images, likeness, dark, out);
+            });
         scene
     }
+}
+
+fn zip_tile_bands<A, B, C, D, E>(
+    a: impl Iterator<Item = A>,
+    b: impl Iterator<Item = B>,
+    c: impl Iterator<Item = C>,
+    d: impl Iterator<Item = D>,
+    e: impl Iterator<Item = E>,
+) -> impl Iterator<Item = (A, B, C, D, E)> {
+    a.zip(b)
+        .zip(c)
+        .zip(d)
+        .zip(e)
+        .map(|((((a, b), c), d), e)| (a, b, c, d, e))
 }
 
 /// The light of the darkest places, next to the level of the sky: less than zero where
@@ -214,12 +242,163 @@ fn positions(
     }
 }
 
-struct Tile {
-    light: Array2<f32>,
-    weight: Array2<f32>,
-    depth: Array2<f32>,
-    misfit: Array2<f32>,
+struct TileOut<'a> {
+    light: ArrayViewMut2<'a, f32>,
+    weight: ArrayViewMut2<'a, f32>,
+    depth: ArrayViewMut2<'a, f32>,
+    misfit: ArrayViewMut2<'a, f32>,
+    holes: ArrayViewMut2<'a, u32>,
+}
+
+/// Thread-local reusable buffers for solving tiles with zero per-tile or per-CG heap churn.
+struct TileWork {
+    squares: Squares,
+    c: Vec<f32>,
+    u: Vec<f32>,
+    ap: Vec<f32>,
+    r: Vec<f32>,
+    z: Vec<f32>,
+    p: Vec<f32>,
+    q: Vec<f32>,
+    depth: Vec<f32>,
+    samples: Vec<Sample>,
+    kept_samples: Vec<Sample>,
+    out_samples: Vec<Sample>,
+    ends: Vec<usize>,
     holes: Array2<u32>,
+}
+
+impl TileWork {
+    fn new() -> Self {
+        TileWork {
+            squares: Squares::new(),
+            c: vec![0.0; NODES],
+            u: vec![0.0; NODES],
+            ap: vec![0.0; NODES],
+            r: vec![0.0; NODES],
+            z: vec![0.0; NODES],
+            p: vec![0.0; NODES],
+            q: vec![0.0; NODES],
+            depth: vec![0.0; NODES],
+            samples: Vec::new(),
+            kept_samples: Vec::new(),
+            out_samples: Vec::new(),
+            ends: Vec::new(),
+            holes: Array2::zeros((TILE, TILE)),
+        }
+    }
+
+    fn solve(
+        &mut self,
+        corner: [usize; 2],
+        images: &[Earlier],
+        likeness: &Likeness,
+        dark: f32,
+        mut out: TileOut<'_>,
+    ) {
+        let (h, w) = out.weight.dim();
+        self.holes.fill(0);
+        self.samples.clear();
+        self.ends.clear();
+        let origin = corner.map(|v| v as f32 - MARGIN as f32);
+        for (i, image) in images.iter().enumerate() {
+            collect(image, origin, &mut self.samples, |at| {
+                left_out(&mut self.holes, image, corner, at, i)
+            });
+            beyond(image, corner, |at| hole(&mut self.holes, at, i));
+            self.ends.push(self.samples.len());
+        }
+        out.holes.assign(&self.holes.slice(s![..h, ..w]));
+        let Some(typical) = self.samples.iter().map(|s| s.weight).reduce(f32::max) else {
+            return;
+        };
+        self.squares.clear();
+        for s in &self.samples {
+            self.squares.add(s, 1.0);
+        }
+        self.c.fill(0.0);
+        self.u.fill(0.0);
+        self.squares.least(
+            &mut self.c,
+            &mut self.u,
+            CgScratch {
+                ap: &mut self.ap,
+                r: &mut self.r,
+                z: &mut self.z,
+                p: &mut self.p,
+                q: &mut self.q,
+            },
+            likeness,
+            HOLD * typical,
+        );
+        self.out_samples.clear();
+        self.kept_samples.clear();
+        for (k, &s) in self.samples.iter().enumerate() {
+            let light = s.light(&self.c);
+            let error = s.variance + (INEXACT * (light - dark)).powi(2);
+            if (s.value - light).powi(2) > CLIP * CLIP * error {
+                let i = self.ends.partition_point(|end| *end <= k);
+                left_out(&mut self.holes, &images[i], corner, s.at(), i);
+                self.out_samples.push(s);
+            } else {
+                self.kept_samples.push(s);
+            }
+        }
+        if !self.out_samples.is_empty() {
+            out.holes.assign(&self.holes.slice(s![..h, ..w]));
+            for s in &self.out_samples {
+                self.squares.add(s, -1.0);
+            }
+            self.squares.least(
+                &mut self.c,
+                &mut self.u,
+                CgScratch {
+                    ap: &mut self.ap,
+                    r: &mut self.r,
+                    z: &mut self.z,
+                    p: &mut self.p,
+                    q: &mut self.q,
+                },
+                likeness,
+                HOLD * typical,
+            );
+        }
+        let first = FINE * MARGIN + 1;
+        const W: [f32; 3] = [1.0 / 6.0, 4.0 / 6.0, 1.0 / 6.0];
+        for y in 0..FINE * h {
+            for x in 0..FINE * w {
+                let g0 = node(first + y - 1, first + x - 1);
+                let r0 = W[0] * self.c[g0] + W[1] * self.c[g0 + 1] + W[2] * self.c[g0 + 2];
+                let g1 = g0 + STRIDE;
+                let r1 = W[0] * self.c[g1] + W[1] * self.c[g1 + 1] + W[2] * self.c[g1 + 2];
+                let g2 = g1 + STRIDE;
+                let r2 = W[0] * self.c[g2] + W[1] * self.c[g2 + 1] + W[2] * self.c[g2 + 2];
+                out.light[[y, x]] = W[0] * r0 + W[1] * r1 + W[2] * r2;
+            }
+        }
+        let around = |of: &[f32], y: usize, x: usize| -> f32 {
+            let g = node(first + FINE * y, first + FINE * x);
+            let sum = (of[g] + of[g])
+                + (of[g + 1] + of[g - 1])
+                + (of[g + STRIDE] + of[g - STRIDE])
+                + (of[g + STRIDE + 1] + of[g - STRIDE - 1]);
+            sum * (0.125 * (FINE * FINE) as f32)
+        };
+        std::mem::swap(&mut self.depth, &mut self.squares.count);
+        self.squares.count.fill(0.0);
+        for s in &mut self.kept_samples {
+            s.value = (s.value - s.light(&self.c)).powi(2) / s.variance;
+            s.count(&mut self.squares.count);
+        }
+        for y in 0..h {
+            for x in 0..w {
+                let d = around(&self.depth, y, x);
+                out.depth[[y, x]] = d;
+                out.weight[[y, x]] = d * typical;
+                out.misfit[[y, x]] = around(&self.squares.count, y, x) / d.max(0.1);
+            }
+        }
+    }
 }
 
 /// A pixel of an image within a tile.
@@ -268,6 +447,14 @@ fn spline(t: f32) -> [f32; 4] {
     ]
 }
 
+struct CgScratch<'a> {
+    ap: &'a mut [f32],
+    r: &'a mut [f32],
+    z: &'a mut [f32],
+    p: &'a mut [f32],
+    q: &'a mut [f32],
+}
+
 /// The sum of squares to make least, as a function of the spline's coefficients.
 struct Squares {
     /// For each row of nodes, a row for each of `NEAR`.
@@ -278,74 +465,6 @@ struct Squares {
 
 fn node(y: usize, x: usize) -> usize {
     (y + PAD) * STRIDE + PAD + x
-}
-
-impl Tile {
-    fn solve(corner: [usize; 2], images: &[Earlier], likeness: &Likeness, dark: f32) -> Tile {
-        let mut tile = Tile {
-            light: Array2::from_elem((FINE * TILE, FINE * TILE), f32::NAN),
-            weight: Array2::zeros((TILE, TILE)),
-            depth: Array2::zeros((TILE, TILE)),
-            misfit: Array2::zeros((TILE, TILE)),
-            holes: Array2::zeros((TILE, TILE)),
-        };
-        let origin = corner.map(|v| v as f32 - MARGIN as f32);
-        let mut samples = Vec::new();
-        let mut ends = Vec::new();
-        for (i, image) in images.iter().enumerate() {
-            collect(image, origin, &mut samples, |at| {
-                left_out(&mut tile.holes, image, corner, at, i)
-            });
-            beyond(image, corner, |at| hole(&mut tile.holes, at, i));
-            ends.push(samples.len());
-        }
-        let Some(typical) = samples.iter().map(|s| s.weight).reduce(f32::max) else {
-            return tile;
-        };
-        let mut squares = Squares::new();
-        samples.iter().for_each(|s| squares.add(s, 1.0));
-        let (mut c, mut u) = (vec![0.0; NODES], vec![0.0; NODES]);
-        squares.least(&mut c, &mut u, likeness, HOLD * typical);
-        let far = |s: &Sample| {
-            let light = s.light(&c);
-            let error = s.variance + (INEXACT * (light - dark)).powi(2);
-            (s.value - light).powi(2) > CLIP * CLIP * error
-        };
-        for (k, sample) in samples.iter().enumerate().filter(|(_, s)| far(s)) {
-            let i = ends.partition_point(|end| *end <= k);
-            left_out(&mut tile.holes, &images[i], corner, sample.at(), i);
-        }
-        let (out, mut samples): (Vec<Sample>, Vec<Sample>) = samples.into_iter().partition(far);
-        if !out.is_empty() {
-            out.iter().for_each(|s| squares.add(s, -1.0));
-            squares.least(&mut c, &mut u, likeness, HOLD * typical);
-        }
-        let first = FINE * MARGIN + 1;
-        for ((y, x), out) in tile.light.indexed_iter_mut() {
-            // The spline at its nodes.
-            const W: [f32; 3] = [1.0 / 6.0, 4.0 / 6.0, 1.0 / 6.0];
-            let row = |g: usize| (0..3).map(|k| W[k] * c[g + k]).sum::<f32>();
-            let row = |j: usize| W[j] * row(node(first + y + j - 1, first + x - 1));
-            *out = (0..3).map(row).sum();
-        }
-        // Each pixel of an image spreads its weight over the fine cells of a pixel.
-        let around = |of: &[f32], y: usize, x: usize| -> f32 {
-            let g = node(first + FINE * y, first + FINE * x);
-            let around = [0, 1, STRIDE, STRIDE + 1].map(|d| of[g + d] + of[g - d]);
-            around.iter().sum::<f32>() / 8.0 * (FINE * FINE) as f32
-        };
-        let depth = std::mem::replace(&mut squares.count, vec![0.0; NODES]);
-        for s in &mut samples {
-            s.value = (s.value - s.light(&c)).powi(2) / s.variance;
-            s.count(&mut squares.count);
-        }
-        for ((y, x), out) in tile.depth.indexed_iter_mut() {
-            *out = around(&depth, y, x);
-            tile.weight[[y, x]] = *out * typical;
-            tile.misfit[[y, x]] = around(&squares.count, y, x) / out.max(0.1);
-        }
-        tile
-    }
 }
 
 /// Notes that a pixel of image `i` is left out, at all pixels of a tile that it is the
@@ -486,27 +605,86 @@ impl Squares {
         }
     }
 
-    /// Adds a sample this many times.
+    fn clear(&mut self) {
+        self.pairs.fill(0.0);
+        self.target.fill(0.0);
+        self.count.fill(0.0);
+    }
+
+    /// Adds a sample this many times, writing contiguous `(dy, dx)` offset slices.
     fn add(&mut self, s: &Sample, times: f32) {
         let (wy, wx) = (spline(s.part[0]), spline(s.part[1]));
-        for j in 0..4 {
+        let (row0, col0) = (s.node / STRIDE, s.node % STRIDE);
+        let tw = times * s.weight;
+        let tv = tw * s.value;
+
+        for (j, &wyj) in wy.iter().enumerate() {
+            let c_row = times * wyj;
+            let t_row = tv * wyj;
+            let base = s.node + j * STRIDE;
+            let cnt = &mut self.count[base..base + 4];
+            let tgt = &mut self.target[base..base + 4];
             for k in 0..4 {
-                let here = s.node + j * STRIDE + k;
-                let part = times * wy[j] * wx[k];
-                self.count[here] += part;
-                let part = part * s.weight;
-                self.target[here] += part * s.value;
-                let (row, column) = (here / STRIDE, here % STRIDE);
-                let pairs = &mut self.pairs[row * NEAR.len() * STRIDE + column..];
-                // Each pair of a row counts once.
-                for l in k..4 {
-                    pairs[(l - k) * STRIDE] += part * wy[j] * wx[l];
+                cnt[k] += c_row * wx[k];
+                tgt[k] += t_row * wx[k];
+            }
+        }
+
+        // Group horizontal products by dx = l - k so pair updates are contiguous along x.
+        let wx_d0 = [wx[0] * wx[0], wx[1] * wx[1], wx[2] * wx[2], wx[3] * wx[3]];
+        let wx_d1 = [wx[0] * wx[1], wx[1] * wx[2], wx[2] * wx[3]];
+        let wx_d2 = [wx[0] * wx[2], wx[1] * wx[3]];
+        let wx_d3 = wx[0] * wx[3];
+
+        for j in 0..4 {
+            let row_base = (row0 + j) * NEAR.len() * STRIDE + col0;
+            // Same row (dy = 0): offsets 0, 1, 2, 3 (dx = 0, 1, 2, 3).
+            let w0 = tw * wy[j] * wy[j];
+            {
+                let p0 = &mut self.pairs[row_base..row_base + 4];
+                for k in 0..4 {
+                    p0[k] += w0 * wx_d0[k];
                 }
-                for (i, wy) in wy[j + 1..].iter().enumerate() {
-                    for (l, wx) in wx.iter().enumerate() {
-                        pairs[((i + 1) * ROW + l - k) * STRIDE] += part * wy * wx;
-                    }
+                let p1 = &mut self.pairs[row_base + STRIDE..row_base + STRIDE + 3];
+                for k in 0..3 {
+                    p1[k] += w0 * wx_d1[k];
                 }
+                let p2 = &mut self.pairs[row_base + 2 * STRIDE..row_base + 2 * STRIDE + 2];
+                p2[0] += w0 * wx_d2[0];
+                p2[1] += w0 * wx_d2[1];
+                self.pairs[row_base + 3 * STRIDE] += w0 * wx_d3;
+            }
+            // Subsequent rows (dy = 1..4-j): offset = dy * ROW + dx = dy * 7 + (l - k).
+            for dy in 1..4 - j {
+                let w = tw * wy[j] * wy[j + dy];
+                let off_c = row_base + dy * ROW * STRIDE; // dx = 0
+                // dx = -3: k = 3, l = 0
+                self.pairs[off_c - 3 * STRIDE + 3] += w * wx_d3;
+                // dx = -2: k = 2, 3; l = 0, 1
+                let pm2 = &mut self.pairs[off_c - 2 * STRIDE + 2..off_c - 2 * STRIDE + 4];
+                pm2[0] += w * wx_d2[0];
+                pm2[1] += w * wx_d2[1];
+                // dx = -1: k = 1, 2, 3; l = 0, 1, 2
+                let pm1 = &mut self.pairs[off_c - STRIDE + 1..off_c - STRIDE + 4];
+                for k in 0..3 {
+                    pm1[k] += w * wx_d1[k];
+                }
+                // dx = 0: k = 0, 1, 2, 3
+                let p0 = &mut self.pairs[off_c..off_c + 4];
+                for k in 0..4 {
+                    p0[k] += w * wx_d0[k];
+                }
+                // dx = +1: k = 0, 1, 2; l = 1, 2, 3
+                let pp1 = &mut self.pairs[off_c + STRIDE..off_c + STRIDE + 3];
+                for k in 0..3 {
+                    pp1[k] += w * wx_d1[k];
+                }
+                // dx = +2: k = 0, 1; l = 2, 3
+                let pp2 = &mut self.pairs[off_c + 2 * STRIDE..off_c + 2 * STRIDE + 2];
+                pp2[0] += w * wx_d2[0];
+                pp2[1] += w * wx_d2[1];
+                // dx = +3: k = 0, l = 3
+                self.pairs[off_c + 3 * STRIDE] += w * wx_d3;
             }
         }
     }
@@ -515,80 +693,121 @@ impl Squares {
     fn times(&self, x: &[f32], out: &mut [f32]) {
         out.fill(0.0);
         for y in PAD..PAD + SIDE {
-            let row = |of: &[f32], at: usize| *of[at..].first_chunk::<SIDE>().expect("a row");
-            let here = row(x, y * STRIDE + PAD);
-            let mut sum = [0.0; SIDE];
-            for (k, (rows, columns)) in NEAR.into_iter().enumerate() {
-                let pairs = &self.pairs[(y * NEAR.len() + k) * STRIDE + PAD..][..SIDE];
-                let there = ((y + rows) * STRIDE + PAD).wrapping_add_signed(columns);
-                let (x, out) = (&x[there..][..SIDE], &mut out[there..][..SIDE]);
+            let here_base = y * STRIDE + PAD;
+            let here: [f32; SIDE] = *x[here_base..].first_chunk::<SIDE>().expect("a row");
+            let mut sum = [0.0f32; SIDE];
+            // Diagonal (k = 0) updates only this row.
+            {
+                let pairs = &self.pairs[(y * NEAR.len()) * STRIDE + PAD..][..SIDE];
                 for i in 0..SIDE {
-                    sum[i] += pairs[i] * x[i];
-                }
-                if k != 0 {
-                    for i in 0..SIDE {
-                        out[i] += pairs[i] * here[i];
-                    }
+                    sum[i] = pairs[i] * here[i];
                 }
             }
-            let out = &mut out[y * STRIDE + PAD..][..SIDE];
-            out.iter_mut().zip(&sum).for_each(|(out, sum)| *out += sum);
+            // Off-diagonals accumulate both symmetric directions from a single load of `pairs`.
+            for (k, (rows, columns)) in NEAR.into_iter().enumerate().skip(1) {
+                let pairs = &self.pairs[(y * NEAR.len() + k) * STRIDE + PAD..][..SIDE];
+                let there = ((y + rows) * STRIDE + PAD).wrapping_add_signed(columns);
+                let x_row = &x[there..][..SIDE];
+                let out_row = &mut out[there..][..SIDE];
+                for i in 0..SIDE {
+                    let p = pairs[i];
+                    sum[i] += p * x_row[i];
+                    out_row[i] += p * here[i];
+                }
+            }
+            let out_here = &mut out[here_base..][..SIDE];
+            for i in 0..SIDE {
+                out_here[i] += sum[i];
+            }
         }
     }
 
     /// The coefficients of the least sum. They start from what `c` has, the likeness
     /// times `u`.
-    fn least(&self, c: &mut [f32], u: &mut [f32], likeness: &Likeness, hold: f32) {
+    fn least(
+        &self,
+        c: &mut [f32],
+        u: &mut [f32],
+        scratch: CgScratch<'_>,
+        likeness: &Likeness,
+        hold: f32,
+    ) {
         #[cfg(target_arch = "x86_64")]
-        if is_x86_feature_detected!("avx2") {
-            #[target_feature(enable = "avx2")]
-            fn wide(of: &Squares, c: &mut [f32], u: &mut [f32], likeness: &Likeness, hold: f32) {
-                of.descend(c, u, likeness, hold);
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            #[target_feature(enable = "avx2,fma")]
+            fn wide(
+                of: &Squares,
+                c: &mut [f32],
+                u: &mut [f32],
+                scratch: CgScratch<'_>,
+                likeness: &Likeness,
+                hold: f32,
+            ) {
+                of.descend(c, u, scratch, likeness, hold);
             }
             // SAFETY: the processor has these instructions.
-            return unsafe { wide(self, c, u, likeness, hold) };
+            return unsafe { wide(self, c, u, scratch, likeness, hold) };
         }
-        self.descend(c, u, likeness, hold);
+        self.descend(c, u, scratch, likeness, hold);
     }
 
     /// By conjugate gradients in steps that look like the sky.
     #[inline(always)]
-    fn descend(&self, c: &mut [f32], u: &mut [f32], likeness: &Likeness, hold: f32) {
+    fn descend(
+        &self,
+        c: &mut [f32],
+        u: &mut [f32],
+        scratch: CgScratch<'_>,
+        likeness: &Likeness,
+        hold: f32,
+    ) {
+        let CgScratch { ap, r, z, p, q } = scratch;
         let dot = |a: &[f32], b: &[f32]| -> f64 {
             let parts = a.chunks(256).zip(b.chunks(256));
             let sum = |(a, b): (&[f32], &[f32])| a.iter().zip(b).map(|(a, b)| a * b).sum::<f32>();
             parts.map(|part| f64::from(sum(part))).sum()
         };
-        let add = |a: &mut [f32], step: f32, b: &[f32]| {
-            a.iter_mut().zip(b).for_each(|(a, b)| *a += step * b);
-        };
-        let mut ap = vec![0.0; NODES];
-        self.times(c, &mut ap);
-        add(&mut ap, hold, u);
-        let mut r = self.target.clone();
-        add(&mut r, -1.0, &ap);
-        let mut z = vec![0.0; NODES];
-        likeness.times(&r, &mut z);
+        self.times(c, ap);
+        for i in 0..NODES {
+            let api = ap[i] + hold * u[i];
+            ap[i] = api;
+            r[i] = self.target[i] - api;
+        }
+        z.fill(0.0);
+        likeness.times(r, z);
         // `p` is the likeness times `q`.
-        let (mut p, mut q) = (z.clone(), r.clone());
-        let mut size = dot(&r, &z);
+        p.copy_from_slice(z);
+        q.copy_from_slice(r);
+        let mut size = dot(r, z);
         let small = 1e-8 * size;
         for _ in 0..ITERATIONS {
             if size <= small {
                 break;
             }
-            self.times(&p, &mut ap);
-            add(&mut ap, hold, &q);
-            let step = (size / dot(&p, &ap)) as f32;
-            add(c, step, &p);
-            add(u, step, &q);
-            add(&mut r, -step, &ap);
-            likeness.times(&r, &mut z);
-            let next = dot(&r, &z);
+            self.times(p, ap);
+            let mut pap = 0.0f64;
+            for ((ap_c, q_c), p_c) in ap.chunks_mut(256).zip(q.chunks(256)).zip(p.chunks(256)) {
+                let mut acc = 0.0f32;
+                for i in 0..ap_c.len() {
+                    let api = ap_c[i] + hold * q_c[i];
+                    ap_c[i] = api;
+                    acc += p_c[i] * api;
+                }
+                pap += f64::from(acc);
+            }
+            let step = (size / pap) as f32;
+            let neg_step = -step;
+            for i in 0..NODES {
+                c[i] += step * p[i];
+                u[i] += step * q[i];
+                r[i] += neg_step * ap[i];
+            }
+            likeness.times(r, z);
+            let next = dot(r, z);
             let part = (next / size) as f32;
-            for ((p, z), (q, r)) in p.iter_mut().zip(&z).zip(q.iter_mut().zip(&r)) {
-                *p = z + part * *p;
-                *q = r + part * *q;
+            for i in 0..NODES {
+                p[i] = z[i] + part * p[i];
+                q[i] = r[i] + part * q[i];
             }
             size = next;
         }
@@ -635,20 +854,55 @@ impl Likeness {
 
     #[inline(always)]
     fn times(&self, x: &[f32], out: &mut [f32]) {
-        let mut rows = vec![0.0; NODES];
+        // Symmetric 15-tap separable convolution applied row by row.
+        let t0 = self.0[REACH];
+        let t1 = self.0[REACH + 1];
+        let t2 = self.0[REACH + 2];
+        let t3 = self.0[REACH + 3];
+        let t4 = self.0[REACH + 4];
+        let t5 = self.0[REACH + 5];
+        let t6 = self.0[REACH + 6];
+        let t7 = self.0[REACH + 7];
+        let mut buf = [0.0f32; SIDE + 2 * REACH];
         for y in 0..SIDE {
-            let out = &mut rows[node(y, 0)..node(y, SIDE)];
-            for (i, tap) in self.0.iter().enumerate() {
-                let x = &x[(y + PAD + i - REACH) * STRIDE + PAD..][..SIDE];
-                out.iter_mut().zip(x).for_each(|(out, x)| *out += tap * x);
+            let cy = y + PAD;
+            let r0 = &x[cy * STRIDE + PAD..][..SIDE];
+            let rm1 = &x[(cy - 1) * STRIDE + PAD..][..SIDE];
+            let rp1 = &x[(cy + 1) * STRIDE + PAD..][..SIDE];
+            let rm2 = &x[(cy - 2) * STRIDE + PAD..][..SIDE];
+            let rp2 = &x[(cy + 2) * STRIDE + PAD..][..SIDE];
+            let rm3 = &x[(cy - 3) * STRIDE + PAD..][..SIDE];
+            let rp3 = &x[(cy + 3) * STRIDE + PAD..][..SIDE];
+            let rm4 = &x[(cy - 4) * STRIDE + PAD..][..SIDE];
+            let rp4 = &x[(cy + 4) * STRIDE + PAD..][..SIDE];
+            let rm5 = &x[(cy - 5) * STRIDE + PAD..][..SIDE];
+            let rp5 = &x[(cy + 5) * STRIDE + PAD..][..SIDE];
+            let rm6 = &x[(cy - 6) * STRIDE + PAD..][..SIDE];
+            let rp6 = &x[(cy + 6) * STRIDE + PAD..][..SIDE];
+            let rm7 = &x[(cy - 7) * STRIDE + PAD..][..SIDE];
+            let rp7 = &x[(cy + 7) * STRIDE + PAD..][..SIDE];
+            let mid = &mut buf[REACH..REACH + SIDE];
+            for i in 0..SIDE {
+                mid[i] = t0 * r0[i]
+                    + t1 * (rm1[i] + rp1[i])
+                    + t2 * (rm2[i] + rp2[i])
+                    + t3 * (rm3[i] + rp3[i])
+                    + t4 * (rm4[i] + rp4[i])
+                    + t5 * (rm5[i] + rp5[i])
+                    + t6 * (rm6[i] + rp6[i])
+                    + t7 * (rm7[i] + rp7[i]);
             }
-        }
-        out.fill(0.0);
-        for y in 0..SIDE {
-            let out = &mut out[node(y, 0)..node(y, SIDE)];
-            for (i, tap) in self.0.iter().enumerate() {
-                let x = &rows[node(y, 0) + i - REACH..][..SIDE];
-                out.iter_mut().zip(x).for_each(|(out, x)| *out += tap * x);
+            let out_row = &mut out[cy * STRIDE + PAD..][..SIDE];
+            for (i, dst) in out_row.iter_mut().enumerate() {
+                let c = i + REACH;
+                *dst = t0 * buf[c]
+                    + t1 * (buf[c - 1] + buf[c + 1])
+                    + t2 * (buf[c - 2] + buf[c + 2])
+                    + t3 * (buf[c - 3] + buf[c + 3])
+                    + t4 * (buf[c - 4] + buf[c + 4])
+                    + t5 * (buf[c - 5] + buf[c + 5])
+                    + t6 * (buf[c - 6] + buf[c + 6])
+                    + t7 * (buf[c - 7] + buf[c + 7]);
             }
         }
     }
@@ -657,6 +911,78 @@ impl Likeness {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn squares_times_and_likeness_match_direct_sums() {
+        let mut sq = Squares::new();
+        let samples = [
+            Sample {
+                node: node(10, 12),
+                part: [0.3, 0.7],
+                value: 12.5,
+                variance: 4.0,
+                weight: 0.25,
+            },
+            Sample {
+                node: node(11, 13),
+                part: [0.8, 0.2],
+                value: -3.0,
+                variance: 2.0,
+                weight: 0.5,
+            },
+        ];
+        for s in &samples {
+            sq.add(s, 1.0);
+        }
+        let mut x = vec![0.0f32; NODES];
+        for y in 0..SIDE {
+            for col in 0..SIDE {
+                x[node(y, col)] = ((y * 13 + col * 7) % 29) as f32 * 0.1 - 1.0;
+            }
+        }
+        let mut got = vec![0.0f32; NODES];
+        sq.times(&x, &mut got);
+        // Check `x^T A x == sum_s w_s * (s.light(x))^2`.
+        let quad: f64 = x
+            .iter()
+            .zip(&got)
+            .map(|(a, b)| f64::from(*a) * f64::from(*b))
+            .sum();
+        let expected: f64 = samples
+            .iter()
+            .map(|s| f64::from(s.weight) * f64::from(s.light(&x)).powi(2))
+            .sum();
+        assert!((quad - expected).abs() < 1e-5 * expected.abs().max(1.0));
+
+        // Check `Likeness::times` is symmetric: `x^T L y == y^T L x`.
+        let mut taps = [0.0f32; 2 * REACH + 1];
+        for d in 0..=REACH {
+            let v = (-(d as f32 * 0.4).powi(2)).exp();
+            taps[REACH + d] = v;
+            taps[REACH - d] = v;
+        }
+        let likeness = Likeness(taps);
+        let mut y_vec = vec![0.0f32; NODES];
+        for r in 0..SIDE {
+            for col in 0..SIDE {
+                y_vec[node(r, col)] = ((r * 5 + col * 11) % 23) as f32 * 0.1 - 0.8;
+            }
+        }
+        let (mut lx, mut ly) = (vec![0.0f32; NODES], vec![0.0f32; NODES]);
+        likeness.times(&x, &mut lx);
+        likeness.times(&y_vec, &mut ly);
+        let a: f64 = y_vec
+            .iter()
+            .zip(&lx)
+            .map(|(u, v)| f64::from(*u) * f64::from(*v))
+            .sum();
+        let b: f64 = x
+            .iter()
+            .zip(&ly)
+            .map(|(u, v)| f64::from(*u) * f64::from(*v))
+            .sum();
+        assert!((a - b).abs() < 1e-4 * a.abs().max(1.0));
+    }
 
     const WIDTH: f64 = 0.45;
 
