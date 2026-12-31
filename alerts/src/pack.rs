@@ -4,9 +4,9 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
-use flate2::Compression;
 use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
+use flate2::{Compress, Compression, FlushCompress, Status};
 use ndarray::{Array2, Axis, s};
 use phot::Exposure;
 use rayon::prelude::*;
@@ -150,8 +150,8 @@ impl Pack {
         header.response = (0..PHASES * PHASES)
             .map(|i| shape.response([phase(i / PHASES), phase(i % PHASES)]))
             .collect();
-        let least = smallest(&stack.error);
-        header.depth = f64::from(median(&stack.error));
+        let (least, depth) = smallest_and_median(&stack.error);
+        header.depth = f64::from(depth);
         let ratio = ndarray::Zip::from(&stack.flux)
             .and(&stack.error)
             .par_map_collect(|flux, error| {
@@ -167,9 +167,11 @@ impl Pack {
                 };
                 code.round().copysign(ratio) as i16
             });
-        let error = stack.error.mapv(|error| {
+        let inv_least = 1.0 / least;
+        let inv_log_step = 1.0 / LOG_STEP;
+        let error = ndarray::Zip::from(&stack.error).par_map_collect(|&error| {
             if error.is_finite() && error > 0.0 {
-                (1.0 + (error / least).ln() / LOG_STEP)
+                (1.0 + (error * inv_least).ln() * inv_log_step)
                     .round()
                     .clamp(1.0, 255.0) as u8
             } else {
@@ -180,11 +182,19 @@ impl Pack {
         header.response.push(f64::from(least));
         let part = |i: usize| i as f64 / (ACROSS - 1) as f64 - 0.5;
         let step = |i: usize| i as isize - HALF as isize;
-        let core = (0..ACROSS.pow(4)).map(|i| {
-            let [v, u, y, x] = [3, 2, 1, 0].map(|k| i / ACROSS.pow(k) % ACROSS);
-            let light = shape.light([step(y), step(x)], [part(v), part(u)]);
-            light.powi(2) as f32
-        });
+        let psf_reach = shape.reach();
+        let mut core = Vec::with_capacity(ACROSS.pow(4));
+        for v in 0..ACROSS {
+            for u in 0..ACROSS {
+                let around = shape.around([part(v), part(u)]);
+                for y in 0..ACROSS {
+                    for x in 0..ACROSS {
+                        let light = around.pixel_light([step(y), step(x)], psf_reach);
+                        core.push((light * light) as f32);
+                    }
+                }
+            }
+        }
         Pack {
             header,
             ratio,
@@ -192,7 +202,7 @@ impl Pack {
             cutouts,
             holes: subtracted.holes.clone(),
             weights: subtracted.weights.clone(),
-            core: core.collect(),
+            core,
         }
     }
 
@@ -218,26 +228,61 @@ impl Pack {
         let corners =
             (0..ny.div_ceil(TILE)).flat_map(|y| (0..nx.div_ceil(TILE)).map(move |x| (y, x)));
         let corners: Vec<(usize, usize)> = corners.collect();
-        let tiles: Vec<Vec<u8>> = corners.par_iter().map(|at| self.tile(*at)).collect();
+        let tiles: Vec<Vec<u8>> = corners
+            .par_iter()
+            .map_init(
+                || {
+                    (
+                        Vec::with_capacity(3 * TILE * TILE),
+                        Compress::new(Compression::new(4), false),
+                    )
+                },
+                |(scratch, compressor), at| self.tile(*at, scratch, compressor),
+            )
+            .collect();
         let holes = match self.weights.is_empty() {
             true => Vec::new(),
-            false => corners.par_iter().map(|at| self.missing(*at)).collect(),
+            false => corners
+                .par_iter()
+                .map_init(
+                    || {
+                        (
+                            Vec::with_capacity(
+                                (TILE + 2 * HALF)
+                                    * (TILE + 2 * HALF)
+                                    * self.weights.len().div_ceil(8),
+                            ),
+                            Compress::new(Compression::new(4), false),
+                        )
+                    },
+                    |(scratch, compressor), at| self.missing(*at, scratch, compressor),
+                )
+                .collect(),
         };
         let noise = self.header.noise as f32;
-        let cutouts = self.cutouts.par_iter().map(|c| {
-            // Steps grow with the light, as its noise does.
-            let steps = c.values.iter().map(|v| match (v / noise).asinh() * FINE {
-                v if v.is_finite() => v.round() as i16,
-                _ => i16::MIN,
-            });
-            let bytes: Vec<u8> = steps.flat_map(i16::to_le_bytes).collect();
-            if bytes.is_empty() {
-                bytes
-            } else {
-                deflated(&bytes)
-            }
-        });
-        let cutouts: Vec<Vec<u8>> = cutouts.collect();
+        let cutouts: Vec<Vec<u8>> = self
+            .cutouts
+            .par_iter()
+            .map_init(
+                || (Vec::new(), Compress::new(Compression::new(4), false)),
+                |(scratch, compressor), c| {
+                    if c.values.is_empty() {
+                        return Vec::new();
+                    }
+                    // Steps grow with the light, as its noise does.
+                    scratch.clear();
+                    scratch.reserve(2 * c.values.len());
+                    for &v in &c.values {
+                        let step = match (v / noise).asinh() * FINE {
+                            s if s.is_finite() => s.round() as i16,
+                            _ => i16::MIN,
+                        };
+                        scratch.extend_from_slice(&step.to_le_bytes());
+                    }
+                    deflated_with(compressor, scratch)
+                },
+            )
+            .collect();
         let header = deflated(&serde_json::to_vec(&self.header)?);
         let sizes = |blocks: &[Vec<u8>]| blocks.iter().map(Vec::len).collect();
         let past = self.header.references.iter();
@@ -258,8 +303,11 @@ impl Pack {
             core: self.core.clone(),
             references: past.collect(),
         };
-        let blocks = [vec![header], tiles, cutouts, holes].concat();
-        write_blocks(path, &front, &blocks)
+        let blocks = std::iter::once(header.as_slice())
+            .chain(tiles.iter().map(Vec::as_slice))
+            .chain(cutouts.iter().map(Vec::as_slice))
+            .chain(holes.iter().map(Vec::as_slice));
+        write_blocks(path, &front, blocks)
     }
 
     /// Writes a file of the old format again in this one, with the same values. `false` if
@@ -321,31 +369,60 @@ impl Pack {
     }
 
     /// The differences between neighbours, which are alike, take less space.
-    fn tile(&self, (y, x): (usize, usize)) -> Vec<u8> {
+    fn tile(
+        &self,
+        (y, x): (usize, usize),
+        bytes: &mut Vec<u8>,
+        compressor: &mut Compress,
+    ) -> Vec<u8> {
         let (ny, nx) = self.ratio.dim();
         let ends = |i: usize, n: usize| i * TILE..((i + 1) * TILE).min(n);
         let part = s![ends(y, ny), ends(x, nx)];
-        let mut bytes = Vec::with_capacity(3 * TILE * TILE);
-        let mut put = |values: &mut dyn Iterator<Item = u8>| {
-            let mut last = 0_u8;
-            bytes.extend(values.map(|v| v.wrapping_sub(std::mem::replace(&mut last, v))));
-        };
         let ratio = self.ratio.slice(part);
-        put(&mut ratio.iter().map(|v| v.to_le_bytes()[0]));
-        put(&mut ratio.iter().map(|v| v.to_le_bytes()[1]));
-        put(&mut self.error.slice(part).iter().copied());
-        deflated(&bytes)
+        let error = self.error.slice(part);
+        let count = ratio.len();
+        bytes.clear();
+        bytes.resize(3 * count, 0);
+        let (low_out, rest) = bytes.split_at_mut(count);
+        let (high_out, err_out) = rest.split_at_mut(count);
+        let (mut last_lo, mut last_hi, mut last_err) = (0_u8, 0_u8, 0_u8);
+        let mut idx = 0;
+        for (r_row, e_row) in ratio.rows().into_iter().zip(error.rows()) {
+            for (&r, &e) in r_row.iter().zip(e_row.iter()) {
+                let [lo, hi] = r.to_le_bytes();
+                low_out[idx] = lo.wrapping_sub(last_lo);
+                last_lo = lo;
+                high_out[idx] = hi.wrapping_sub(last_hi);
+                last_hi = hi;
+                err_out[idx] = e.wrapping_sub(last_err);
+                last_err = e;
+                idx += 1;
+            }
+        }
+        deflated_with(compressor, bytes)
     }
 
     /// The holes of a square, with some pixels around it.
-    fn missing(&self, (y, x): (usize, usize)) -> Vec<u8> {
+    fn missing(
+        &self,
+        (y, x): (usize, usize),
+        bytes: &mut Vec<u8>,
+        compressor: &mut Compress,
+    ) -> Vec<u8> {
         let (ny, nx) = self.holes.dim();
         let part = self.holes.slice(s![wide(y, ny), wide(x, nx)]);
-        let planes = (0..self.weights.len().div_ceil(8)).flat_map(|k| {
-            let bytes = part.iter().map(move |v| v.to_le_bytes()[k]);
-            bytes.collect::<Vec<u8>>()
-        });
-        deflated(&planes.collect::<Vec<u8>>())
+        let n_planes = self.weights.len().div_ceil(8);
+        bytes.clear();
+        bytes.reserve(n_planes * part.len());
+        for k in 0..n_planes {
+            let shift = 8 * k;
+            for row in part.rows() {
+                for &v in row {
+                    bytes.push((v >> shift) as u8);
+                }
+            }
+        }
+        deflated_with(compressor, bytes)
     }
 }
 
@@ -529,6 +606,21 @@ impl Packed {
         let empty = || Array2::from_elem((ny, nx), f32::NAN);
         let (mut flux, mut error) = (empty(), empty());
         let across = nx.div_ceil(TILE);
+        let response = self.response([0.0; 2]);
+        let least = self.front.response[PHASES * PHASES];
+        let error_lut: [f64; 256] = std::array::from_fn(|e| {
+            if e == 0 {
+                0.0
+            } else {
+                least * f64::from(f32::from((e - 1) as u8) * LOG_STEP).exp() / response
+            }
+        });
+        let mut tile_offsets = Vec::with_capacity(self.front.tiles.len());
+        let mut acc = self.start + self.front.header;
+        for &len in &self.front.tiles {
+            tile_offsets.push(acc);
+            acc += len;
+        }
         let tiles = flux.axis_chunks_iter_mut(Axis(0), TILE).into_par_iter();
         tiles
             .zip(error.axis_chunks_iter_mut(Axis(0), TILE))
@@ -537,16 +629,32 @@ impl Packed {
                 let flux = flux.axis_chunks_iter_mut(Axis(1), TILE);
                 let error = error.axis_chunks_iter_mut(Axis(1), TILE);
                 for (x, (mut flux, mut error)) in flux.zip(error).enumerate() {
-                    let bytes = self.tile(y * across + x)?;
+                    let tile_idx = y * across + x;
+                    let bytes = self.tile_at(
+                        tile_idx,
+                        *tile_offsets
+                            .get(tile_idx)
+                            .ok_or_else(|| Error::Input("an image is cut short".into()))?,
+                    )?;
                     let size = flux.len();
                     if bytes.len() != 3 * size {
                         return Err(Error::Input("an image is cut short".into()));
                     }
                     for (k, (flux, error)) in flux.iter_mut().zip(&mut error).enumerate() {
                         let ratio = i16::from_le_bytes([bytes[k], bytes[size + k]]);
-                        if let Some(one) = self.flux(ratio, bytes[2 * size + k], [0.0; 2]) {
-                            (*flux, *error) = (one.flux as f32, one.error as f32);
+                        let err_code = bytes[2 * size + k];
+                        if ratio == NONE || err_code == 0 {
+                            continue;
                         }
+                        let over = f32::from(ratio.abs()) - LIMIT / STEP;
+                        let mag = if over > 0.0 {
+                            LIMIT * (over * FAR_STEP).exp()
+                        } else {
+                            f32::from(ratio.abs()) * STEP
+                        };
+                        let signed_ratio = f64::from(mag.copysign(f32::from(ratio)));
+                        let err_val = error_lut[usize::from(err_code)];
+                        (*flux, *error) = ((signed_ratio * err_val) as f32, err_val as f32);
                     }
                 }
                 Ok(())
@@ -557,9 +665,14 @@ impl Packed {
     /// The low and high bytes of the ratios and the errors of a square, one after another.
     fn tile(&self, tile: usize) -> Result<Vec<u8>, Error> {
         let short = || Error::Input("an image is cut short".into());
-        let length = *self.front.tiles.get(tile).ok_or_else(short)?;
+        let _ = *self.front.tiles.get(tile).ok_or_else(short)?;
         let before: usize = self.front.tiles[..tile].iter().sum();
-        let start = self.start + self.front.header + before;
+        self.tile_at(tile, self.start + self.front.header + before)
+    }
+
+    fn tile_at(&self, tile: usize, start: usize) -> Result<Vec<u8>, Error> {
+        let short = || Error::Input("an image is cut short".into());
+        let length = *self.front.tiles.get(tile).ok_or_else(short)?;
         let mut bytes = inflated(&bytes(&self.file, start, length)?)?;
         let size = bytes.len() / 3;
         for plane in bytes.chunks_exact_mut(size.max(1)) {
@@ -625,11 +738,15 @@ impl Packed {
             header: header.len(),
             ..self.front
         };
-        write_blocks(path, &front, &[header, rest])
+        write_blocks(path, &front, [header.as_slice(), rest.as_slice()])
     }
 }
 
-fn write_blocks(path: &Path, front: &Front, blocks: &[Vec<u8>]) -> Result<(), Error> {
+fn write_blocks<'a>(
+    path: &Path,
+    front: &Front,
+    blocks: impl IntoIterator<Item = &'a [u8]>,
+) -> Result<(), Error> {
     let front = deflated(&serde_json::to_vec(front)?);
     let part = path.with_extension("part");
     let mut out = BufWriter::new(File::create(&part)?);
@@ -666,23 +783,96 @@ fn deflated(bytes: &[u8]) -> Vec<u8> {
         .expect("a vector can be written to")
 }
 
+/// Raw-deflate compresses `bytes` reusing `compressor` across tiles.
+fn deflated_with(compressor: &mut Compress, bytes: &[u8]) -> Vec<u8> {
+    compressor.reset();
+    let mut out = Vec::with_capacity(bytes.len() / 3 + 64);
+    loop {
+        let consumed = compressor.total_in() as usize;
+        if out.len() == out.capacity() {
+            out.reserve((bytes.len() - consumed).max(1024));
+        }
+        match compressor
+            .compress_vec(&bytes[consumed..], &mut out, FlushCompress::Finish)
+            .expect("raw deflate into Vec")
+        {
+            Status::StreamEnd => break,
+            Status::Ok | Status::BufError => {}
+        }
+    }
+    out
+}
+
 fn inflated(bytes: &[u8]) -> Result<Vec<u8>, Error> {
     let mut out = Vec::new();
     DeflateDecoder::new(bytes).read_to_end(&mut out)?;
     Ok(out)
 }
 
-fn smallest(values: &Array2<f32>) -> f32 {
-    let values = values.iter().copied().filter(|v| v.is_finite() && *v > 0.0);
-    let least = values.fold(f32::INFINITY, f32::min);
-    if least.is_finite() { least } else { 1.0 }
+fn smallest_and_median(values: &Array2<f32>) -> (f32, f32) {
+    let (least, mut finite) = if let Some(slice) = values.as_slice() {
+        let parts: Vec<(f32, Vec<f32>)> = slice
+            .par_chunks(65_536)
+            .map(|c| {
+                let mut min_pos = f32::INFINITY;
+                let mut finite = Vec::with_capacity(c.len());
+                for &v in c {
+                    if v.is_finite() {
+                        finite.push(v);
+                        if v > 0.0 && v < min_pos {
+                            min_pos = v;
+                        }
+                    }
+                }
+                (min_pos, finite)
+            })
+            .collect();
+        let least = parts.iter().map(|(m, _)| *m).fold(f32::INFINITY, f32::min);
+        let total: usize = parts.iter().map(|(_, v)| v.len()).sum();
+        let mut out = Vec::with_capacity(total);
+        for (_, chunk) in parts {
+            out.extend_from_slice(&chunk);
+        }
+        (least, out)
+    } else {
+        let mut min_pos = f32::INFINITY;
+        let mut out = Vec::new();
+        for &v in values {
+            if v.is_finite() {
+                out.push(v);
+                if v > 0.0 && v < min_pos {
+                    min_pos = v;
+                }
+            }
+        }
+        (min_pos, out)
+    };
+    let least = if least.is_finite() { least } else { 1.0 };
+    if finite.is_empty() {
+        return (least, f32::NAN);
+    }
+    let k = finite.len() / 2;
+    let med = *finite.select_nth_unstable_by(k, f32::total_cmp).1;
+    (least, med)
 }
 
-fn median(values: &Array2<f32>) -> f32 {
-    let mut values: Vec<f32> = values.iter().copied().filter(|v| v.is_finite()).collect();
-    let k = values.len() / 2;
-    if values.is_empty() {
-        return f32::NAN;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reusable_compressor_roundtrips_and_stats_match() {
+        let mut comp = Compress::new(Compression::new(4), false);
+        for len in [0usize, 17, 1024, 3 * TILE * TILE] {
+            let src: Vec<u8> = (0..len).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+            let packed = deflated_with(&mut comp, &src);
+            assert_eq!(inflated(&packed).unwrap(), src);
+        }
+        let mut arr = Array2::from_shape_fn((200, 200), |(y, x)| (y * 200 + x + 1) as f32 * 0.5);
+        arr[[0, 0]] = f32::NAN;
+        arr[[1, 1]] = 0.0;
+        let (least, med) = smallest_and_median(&arr);
+        assert_eq!(least, 1.0);
+        assert!((med - 10000.5).abs() <= 1.0, "{med}");
     }
-    *values.select_nth_unstable_by(k, f32::total_cmp).1
 }

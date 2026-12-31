@@ -1,8 +1,9 @@
 use ndarray::ArrayView2;
 use phot::{CatalogStar, Source, find_sources};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::look::{PARTS, parts};
+use crate::look::PARTS;
 use crate::{Plate, Shape};
 
 /// Stars and galaxies are looked for this far from a detection, in pixels (5
@@ -90,12 +91,13 @@ impl<'a> Neighbors<'a> {
             sources: find_sources(image, noise, shape.scale),
             star: 1.0,
         };
-        let shares = stars.iter().filter_map(|star| {
-            let profile = neighbors.profile(star.at, &[], REACH[0]);
-            let (share, error) = neighbors.core(star.at, &profile);
-            (error < INEXACT).then_some(share)
-        });
-        let mut shares: Vec<f64> = shares.collect();
+        let mut shares: Vec<f64> = stars
+            .par_iter()
+            .filter_map(|star| {
+                let (share, error) = neighbors.core_direct(star.at);
+                (error < INEXACT).then_some(share)
+            })
+            .collect();
         if shares.len() >= STARS {
             let middle = shares.len() / 2;
             neighbors.star = *shares.select_nth_unstable_by(middle, f64::total_cmp).1;
@@ -105,12 +107,21 @@ impl<'a> Neighbors<'a> {
 
     /// The nearest stars and galaxies, nearest first.
     pub fn around(&self, at: [f64; 2], plate: &Plate) -> Vec<Neighbor> {
-        let distance = |s: &Source| (s.at[0] - at[0]).hypot(s.at[1] - at[1]);
+        let dist2 = |s: &Source| {
+            let dy = s.at[0] - at[0];
+            let dx = s.at[1] - at[1];
+            dy * dy + dx * dx
+        };
         let start = |y: f64| self.sources.partition_point(|s| s.at[0] < y);
         // Those farther still can be what a near one is a part of.
-        let near = &self.sources[start(at[0] - 2.0 * RADIUS)..start(at[0] + 2.0 * RADIUS)];
-        let near = near.iter().filter(|s| distance(s) < 2.0 * RADIUS);
-        let mut near: Vec<(&Source, f64)> = near.map(|s| (s, self.level(s.at))).collect();
+        let far = 2.0 * RADIUS;
+        let far2 = far * far;
+        let near = &self.sources[start(at[0] - far)..start(at[0] + far)];
+        let mut near: Vec<(&Source, f64)> = near
+            .iter()
+            .filter(|s| dist2(s) < far2)
+            .map(|s| (s, self.level(s.at)))
+            .collect();
         near.sort_by(|a, b| b.1.total_cmp(&a.1));
         let mut own: Vec<(&Source, f64)> = Vec::new();
         for (source, level) in near {
@@ -121,11 +132,16 @@ impl<'a> Neighbors<'a> {
                 own.push((source, level));
             }
         }
-        own.sort_by(|a, b| distance(a.0).total_cmp(&distance(b.0)));
+        own.sort_by(|a, b| dist2(a.0).total_cmp(&dist2(b.0)));
+        let r2 = RADIUS * RADIUS;
         let mut found: Vec<Neighbor> = Vec::new();
-        for (source, _) in own.iter().take_while(|(s, _)| distance(s) < RADIUS) {
-            let others = own.iter().map(|(s, _)| s.at).filter(|o| *o != source.at);
-            let Some(neighbor) = self.measure(source.at, &others.collect::<Vec<_>>(), plate) else {
+        for (source, _) in own.iter().take_while(|(s, _)| dist2(s) < r2) {
+            let others: Vec<[f64; 2]> = own
+                .iter()
+                .map(|(s, _)| s.at)
+                .filter(|o| *o != source.at)
+                .collect();
+            let Some(neighbor) = self.measure(source.at, &others, plate) else {
                 continue;
             };
             let alike = |n: &&Neighbor| (n.point < 0.5) == (neighbor.point < 0.5);
@@ -148,9 +164,26 @@ impl<'a> Neighbors<'a> {
 
     /// The mean of the pixels around a position.
     fn level(&self, [y, x]: [f64; 2]) -> f64 {
-        let near = (0..9)
-            .filter_map(|i| self.value(y + f64::from(i / 3) - 1.0, x + f64::from(i % 3) - 1.0));
-        let (sum, n) = near.fold((0.0, 0.0), |(sum, n), v| (sum + v, n + 1.0));
+        let (iy, ix) = (y.round() as isize, x.round() as isize);
+        let (ny, nx) = self.image.dim();
+        let (mut sum, mut n) = (0.0, 0.0);
+        for dy in -1..=1 {
+            let py = iy + dy;
+            if py < 0 || py >= ny as isize {
+                continue;
+            }
+            for dx in -1..=1 {
+                let px = ix + dx;
+                if px < 0 || px >= nx as isize {
+                    continue;
+                }
+                let v = f64::from(self.image[[py as usize, px as usize]]);
+                if v.is_finite() {
+                    sum += v;
+                    n += 1.0;
+                }
+            }
+        }
         if n > 0.0 { sum / n } else { 0.0 }
     }
 
@@ -158,73 +191,138 @@ impl<'a> Neighbors<'a> {
     fn apart(&self, at: [f64; 2], level: f64, other: [f64; 2]) -> bool {
         let to = [other[0] - at[0], other[1] - at[1]];
         let length = to[0].hypot(to[1]);
-        let steps = 1..length.ceil() as usize;
-        let lowest = steps
-            .map(|i| i as f64 / length)
-            .map(|part| self.level([at[0] + part * to[0], at[1] + part * to[1]]))
-            .fold(level, f64::min);
-        level - lowest > (DIP * level).max(CLEAR * self.noise * self.shared / 3.0)
+        let dip = (DIP * level).max(CLEAR * self.noise * self.shared / 3.0);
+        let inv_len = 1.0 / length;
+        (1..length.ceil() as usize).any(|i| {
+            let part = i as f64 * inv_len;
+            level - self.level([at[0] + part * to[0], at[1] + part * to[1]]) > dip
+        })
     }
 
-    fn profile(&self, at: [f64; 2], others: &[[f64; 2]], reach: isize) -> Profile {
+    /// Extends `profile` from its current bin count out to `reach`, skipping pixels
+    /// entirely inside the existing radius or entirely outside the new radius.
+    fn extend_profile(
+        &self,
+        profile: &mut Profile,
+        at: [f64; 2],
+        others: &[[f64; 2]],
+        reach: isize,
+    ) {
+        const SUBS: [f64; PARTS] = [-0.4, -0.2, 0.0, 0.2, 0.4];
         let pixel = at.map(f64::round);
         let offset = [at[0] - pixel[0], at[1] - pixel[1]];
-        let bins = (reach as f64 / STEP) as usize;
-        let mut profile = Profile {
-            light: vec![0.0; bins],
-            area: vec![0.0; bins],
-            moments: vec![[0.0; 3]; bins],
-            others: vec![false; bins],
-            missing: vec![false; bins],
-        };
+        let old_bins = profile.light.len();
+        let new_bins = (reach as f64 / STEP) as usize;
+        profile.light.resize(new_bins, 0.0);
+        profile.area.resize(new_bins, 0.0);
+        profile.moments.resize(new_bins, [0.0; 3]);
+        profile.others.resize(new_bins, false);
+        profile.missing.resize(new_bins, false);
+
         let limit = 2.0 * reach as f64;
-        let near = |o: &&[f64; 2]| (o[0] - at[0]).hypot(o[1] - at[1]) < limit;
-        let others: Vec<[f64; 2]> = others.iter().filter(near).copied().collect();
-        let mut last = ([isize::MAX; 2], None, false);
-        for (step, [y, x]) in parts(reach, offset) {
-            let bin = (y.hypot(x) / STEP) as usize;
-            if bin >= bins {
+        let limit2 = limit * limit;
+        let near_others: Vec<[f64; 2]> = others
+            .iter()
+            .filter(|o| {
+                let dy = o[0] - at[0];
+                let dx = o[1] - at[1];
+                dy * dy + dx * dx < limit2
+            })
+            .copied()
+            .collect();
+
+        let old_r = old_bins as f64 * STEP;
+        let old_r2 = old_r * old_r;
+        let new_r = new_bins as f64 * STEP;
+        let new_r2 = new_r * new_r;
+        let inv_step = 1.0 / STEP;
+
+        for sy in -reach..=reach {
+            let dy = sy as f64 - offset[0];
+            let near_y = (dy.abs() - 0.5).max(0.0);
+            let near_y2 = near_y * near_y;
+            if near_y2 >= new_r2 {
                 continue;
             }
-            if step != last.0 {
-                let p = [0, 1].map(|i| pixel[i] + step[i] as f64);
-                let from = |o: &[f64; 2]| (p[0] - o[0]).hypot(p[1] - o[1]);
-                let foreign = others.iter().any(|o| from(o) < from(&at));
-                let own = self.value(p[0], p[1]).filter(|_| !foreign);
+            let far_y = dy.abs() + 0.5;
+            let far_y2 = far_y * far_y;
+            let py = pixel[0] + sy as f64;
+            let ys = SUBS.map(|s| dy + s);
+            let ys2 = ys.map(|v| v * v);
+            for sx in -reach..=reach {
+                let dx = sx as f64 - offset[1];
+                let near_x = (dx.abs() - 0.5).max(0.0);
+                if near_y2 + near_x * near_x >= new_r2 {
+                    continue;
+                }
+                let far_x = dx.abs() + 0.5;
+                if old_bins > 0 && far_y2 + far_x * far_x < old_r2 {
+                    continue;
+                }
+                let px = pixel[1] + sx as f64;
+                let d2_at = (py - at[0]).powi(2) + (px - at[1]).powi(2);
+                let foreign = near_others
+                    .iter()
+                    .any(|o| (py - o[0]).powi(2) + (px - o[1]).powi(2) < d2_at);
+                let own = if foreign { None } else { self.value(py, px) };
                 // What is of another source, or missing, is as on the other side.
-                let across = || self.value(2.0 * at[0] - p[0], 2.0 * at[1] - p[1]);
-                last = (step, own.or_else(across), foreign);
-                profile.missing[bin] |= !foreign && own.is_none();
+                let val = own.or_else(|| self.value(2.0 * at[0] - py, 2.0 * at[1] - px));
+                let is_missing = !foreign && own.is_none();
+                let xs = SUBS.map(|s| dx + s);
+                let xs2 = xs.map(|v| v * v);
+                let mut marked_missing = false;
+                for iy in 0..PARTS {
+                    let y = ys[iy];
+                    let y2 = ys2[iy];
+                    for ix in 0..PARTS {
+                        let r2 = y2 + xs2[ix];
+                        if r2 >= new_r2 {
+                            continue;
+                        }
+                        let bin = (r2.sqrt() * inv_step) as usize;
+                        if bin < old_bins || bin >= new_bins {
+                            continue;
+                        }
+                        if is_missing && !marked_missing {
+                            profile.missing[bin] = true;
+                            marked_missing = true;
+                        }
+                        if foreign {
+                            profile.others[bin] = true;
+                        }
+                        if let Some(v) = val {
+                            let x = xs[ix];
+                            let vp = v * PART;
+                            profile.light[bin] += vp;
+                            profile.area[bin] += PART;
+                            let moments = &mut profile.moments[bin];
+                            moments[0] += vp * x * x;
+                            moments[1] += vp * y * y;
+                            moments[2] += vp * x * y;
+                        }
+                    }
+                }
             }
-            profile.others[bin] |= last.2;
-            let Some(v) = last.1 else {
-                continue;
-            };
-            let v = v * PART;
-            profile.light[bin] += v;
-            profile.area[bin] += PART;
-            let moments = &mut profile.moments[bin];
-            *moments = [
-                moments[0] + v * x * x,
-                moments[1] + v * y * y,
-                moments[2] + v * x * y,
-            ];
         }
-        profile
     }
 
     /// `None` if it is not clearly there.
     fn measure(&self, at: [f64; 2], others: &[[f64; 2]], plate: &Plate) -> Option<Neighbor> {
         let noise = self.noise * self.shared;
         let ring = (1.0 / STEP) as usize;
-        let (mut profile, mut end) = (self.profile(at, others, REACH[0]), None);
+        let mut profile = Profile {
+            light: Vec::new(),
+            area: Vec::new(),
+            moments: Vec::new(),
+            others: Vec::new(),
+            missing: Vec::new(),
+        };
+        let mut end = None;
         for reach in REACH {
             if end.is_some() {
                 break;
             }
-            if reach != REACH[0] {
-                profile = self.profile(at, others, reach);
-            }
+            self.extend_profile(&mut profile, at, others, reach);
             let rings = profile.light.chunks(ring).zip(profile.area.chunks(ring));
             let dark = |(light, area): (&[f64], &[f64])| {
                 let area = area.iter().sum::<f64>();
@@ -292,29 +390,131 @@ impl<'a> Neighbors<'a> {
 
     /// The light that a PSF finds over that around, and the error of it.
     fn core(&self, at: [f64; 2], profile: &Profile) -> (f64, f64) {
+        let radius = 4.0 * self.shape.scale;
+        let bins = (radius / STEP) as usize;
+        let around_light: f64 = profile.light[..bins].iter().sum();
+        let around_area: f64 = profile.area[..bins].iter().sum();
+        self.core_from_sums(at, around_light, around_area)
+    }
+
+    /// Computes `core` directly within `4 * scale` without building a full 15-pixel profile.
+    fn core_direct(&self, at: [f64; 2]) -> (f64, f64) {
+        const SUBS: [f64; PARTS] = [-0.4, -0.2, 0.0, 0.2, 0.4];
+        let pixel = at.map(f64::round);
+        let offset = [at[0] - pixel[0], at[1] - pixel[1]];
+        let radius = 4.0 * self.shape.scale;
+        let bins = (radius / STEP) as usize;
+        let bin_r = bins as f64 * STEP;
+        let bin_r2 = bin_r * bin_r;
+        let reach = radius.ceil() as isize + 1;
+        let (mut around_light, mut around_area) = (0.0, 0.0);
+        for sy in -reach..=reach {
+            let dy = sy as f64 - offset[0];
+            let near_y = (dy.abs() - 0.5).max(0.0);
+            if near_y * near_y >= bin_r2 {
+                continue;
+            }
+            let far_y = dy.abs() + 0.5;
+            let py = pixel[0] + sy as f64;
+            let ys2 = SUBS.map(|s| (dy + s).powi(2));
+            for sx in -reach..=reach {
+                let dx = sx as f64 - offset[1];
+                let near_x = (dx.abs() - 0.5).max(0.0);
+                if near_y * near_y + near_x * near_x >= bin_r2 {
+                    continue;
+                }
+                let far_x = dx.abs() + 0.5;
+                let count = if far_y * far_y + far_x * far_x < bin_r2 {
+                    PARTS * PARTS
+                } else {
+                    let xs2 = SUBS.map(|s| (dx + s).powi(2));
+                    let mut c = 0usize;
+                    for &y2 in &ys2 {
+                        for &x2 in &xs2 {
+                            if y2 + x2 < bin_r2 {
+                                c += 1;
+                            }
+                        }
+                    }
+                    c
+                };
+                if count == 0 {
+                    continue;
+                }
+                let px = pixel[1] + sx as f64;
+                if let Some(v) = self
+                    .value(py, px)
+                    .or_else(|| self.value(2.0 * at[0] - py, 2.0 * at[1] - px))
+                {
+                    let frac = count as f64 * PART;
+                    around_light += v * frac;
+                    around_area += frac;
+                }
+            }
+        }
+        self.core_from_sums(at, around_light, around_area)
+    }
+
+    fn core_from_sums(&self, at: [f64; 2], around_light: f64, around_area: f64) -> (f64, f64) {
+        const SUBS: [f64; PARTS] = [-0.4, -0.2, 0.0, 0.2, 0.4];
         let noise = self.noise * self.shared;
         let pixel = at.map(f64::round);
         let offset = [at[0] - pixel[0], at[1] - pixel[1]];
         let core = (2.0 * self.shape.scale).round() as isize;
         let radius = 4.0 * self.shape.scale;
+        let radius2 = radius * radius;
+        let around_psf = self.shape.around(offset);
+        let psf_reach = self.shape.reach();
         let (mut top, mut bottom) = (0.0, 0.0);
-        for step in (-core..=core).flat_map(|y| (-core..=core).map(move |x| [y, x])) {
-            let p = [0, 1].map(|i| pixel[i] + step[i] as f64);
-            if let Some(v) = self.value(p[0], p[1]) {
-                let light = self.shape.light(step, offset);
-                top += v * light;
-                bottom += light * light;
+        for sy in -core..=core {
+            let py = pixel[0] + sy as f64;
+            for sx in -core..=core {
+                let px = pixel[1] + sx as f64;
+                if let Some(v) = self.value(py, px) {
+                    let light = around_psf.pixel_light([sy, sx], psf_reach);
+                    top += v * light;
+                    bottom += light * light;
+                }
             }
         }
-        let inside = parts(radius.ceil() as isize + 1, offset);
-        let inside = inside.filter(|(_, [y, x])| y.hypot(*x) < radius);
-        let share = inside
-            .map(|(step, _)| self.shape.light(step, offset) * PART)
-            .sum::<f64>();
-        let bins = (radius / STEP) as usize;
-        let around = profile.light[..bins].iter().sum::<f64>() / share;
-        let area = profile.area[..bins].iter().sum::<f64>();
-        let errors = [1.0 / bottom.sqrt(), area.sqrt() / share].map(|e| e * noise / around);
+        let reach = radius.ceil() as isize + 1;
+        let mut share = 0.0;
+        for sy in -reach..=reach {
+            let dy = sy as f64 - offset[0];
+            let near_y = (dy.abs() - 0.5).max(0.0);
+            if near_y * near_y >= radius2 {
+                continue;
+            }
+            let far_y = dy.abs() + 0.5;
+            let ys2 = SUBS.map(|s| (dy + s).powi(2));
+            for sx in -reach..=reach {
+                let dx = sx as f64 - offset[1];
+                let near_x = (dx.abs() - 0.5).max(0.0);
+                if near_y * near_y + near_x * near_x >= radius2 {
+                    continue;
+                }
+                let far_x = dx.abs() + 0.5;
+                let count = if far_y * far_y + far_x * far_x < radius2 {
+                    PARTS * PARTS
+                } else {
+                    let xs2 = SUBS.map(|s| (dx + s).powi(2));
+                    let mut c = 0usize;
+                    for &y2 in &ys2 {
+                        for &x2 in &xs2 {
+                            if y2 + x2 < radius2 {
+                                c += 1;
+                            }
+                        }
+                    }
+                    c
+                };
+                if count > 0 {
+                    share += around_psf.pixel_light([sy, sx], psf_reach) * (count as f64 * PART);
+                }
+            }
+        }
+        let around = around_light / share;
+        let errors = [1.0 / bottom.sqrt(), around_area.sqrt() / share].map(|e| e * noise / around);
         (top / bottom / around, errors[0].hypot(errors[1]))
     }
 
@@ -351,4 +551,106 @@ fn spread(values: impl Iterator<Item = f64>) -> f64 {
         *values.select_nth_unstable_by(k, f64::total_cmp).1
     };
     at(0.5) - at(0.158_655)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ndarray::Array2;
+    use phot::{Light, Psf, Star};
+
+    #[test]
+    fn incremental_profile_and_core_direct_match_full_profile() {
+        let side = 128;
+        let at = [64.23, 63.71];
+        let mut image = Array2::<f32>::zeros((side, side));
+        for y in 0..side {
+            for x in 0..side {
+                let (dy, dx) = (y as f64 - at[0], x as f64 - at[1]);
+                image[[y, x]] = (500.0 * (-0.5 * (dy * dy + dx * dx) / 4.0).exp()) as f32;
+            }
+        }
+        image[[64, 65]] = f32::NAN;
+        let error = Array2::<f32>::ones((side, side));
+        let stars: Vec<Star> = (0..12)
+            .map(|k| Star {
+                at: [64.0 + (k % 3) as f64 * 0.1, 64.0 + (k / 3) as f64 * 0.1],
+                flux: 1000.0,
+            })
+            .collect();
+        let (psf, _) = Psf::from_stars(image.view(), error.view(), &stars, 1.0, Light::All)
+            .unwrap_or_else(|_| {
+                let mut g = Array2::<f32>::zeros((side, side));
+                let mut s = Vec::new();
+                for iy in 0..4 {
+                    for ix in 0..4 {
+                        let cy = 22.0 + iy as f64 * 26.0 + iy as f64 * 0.17;
+                        let cx = 22.0 + ix as f64 * 26.0 + ix as f64 * 0.13;
+                        s.push(Star {
+                            at: [cy, cx],
+                            flux: 5000.0,
+                        });
+                        for y in 0..side {
+                            for x in 0..side {
+                                let (dy, dx) = (y as f64 - cy, x as f64 - cx);
+                                g[[y, x]] += (5000.0 / (2.0 * std::f64::consts::PI)
+                                    * (-0.5 * (dy * dy + dx * dx)).exp())
+                                    as f32;
+                            }
+                        }
+                    }
+                }
+                Psf::from_stars(g.view(), error.view(), &s, 1.0, Light::All).unwrap()
+            });
+        let shape = Shape::new(&psf);
+        let neighbors = Neighbors {
+            image: image.view(),
+            shape: &shape,
+            noise: 1.0,
+            shared: 1.0,
+            sources: Vec::new(),
+            star: 1.0,
+        };
+        let others = [[75.0, 72.0]];
+        let mut inc = Profile {
+            light: Vec::new(),
+            area: Vec::new(),
+            moments: Vec::new(),
+            others: Vec::new(),
+            missing: Vec::new(),
+        };
+        neighbors.extend_profile(&mut inc, at, &others, REACH[0]);
+        neighbors.extend_profile(&mut inc, at, &others, REACH[1]);
+        let mut full = Profile {
+            light: Vec::new(),
+            area: Vec::new(),
+            moments: Vec::new(),
+            others: Vec::new(),
+            missing: Vec::new(),
+        };
+        neighbors.extend_profile(&mut full, at, &others, REACH[1]);
+        for i in 0..full.light.len() {
+            assert!(
+                (inc.light[i] - full.light[i]).abs() < 1e-10,
+                "bin {i}: {} vs {}",
+                inc.light[i],
+                full.light[i]
+            );
+            assert!((inc.area[i] - full.area[i]).abs() < 1e-12);
+            assert_eq!(inc.others[i], full.others[i]);
+            assert_eq!(inc.missing[i], full.missing[i]);
+        }
+        let mut p0 = Profile {
+            light: Vec::new(),
+            area: Vec::new(),
+            moments: Vec::new(),
+            others: Vec::new(),
+            missing: Vec::new(),
+        };
+        neighbors.extend_profile(&mut p0, at, &[], REACH[0]);
+        let (s_prof, e_prof) = neighbors.core(at, &p0);
+        let (s_dir, e_dir) = neighbors.core_direct(at);
+        assert!((s_prof - s_dir).abs() < 1e-12, "{s_prof} vs {s_dir}");
+        assert!((e_prof - e_dir).abs() < 1e-12, "{e_prof} vs {e_dir}");
+    }
 }
