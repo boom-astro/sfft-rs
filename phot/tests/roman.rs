@@ -92,6 +92,7 @@ fn image(sources: &[Source], origin: [usize; 2], shift: [f64; 2], seed: u64) -> 
             kernel_degree: 0,
             interpolation: Interpolation::Bilinear,
             sharp: true,
+            dark_defects: false,
             farthest: 5.5,
         },
         band: "F158".into(),
@@ -103,6 +104,7 @@ fn image(sources: &[Source], origin: [usize; 2], shift: [f64; 2], seed: u64) -> 
             radius: 10.0,
             share: WITHIN_10,
         },
+        model: None,
     }
 }
 
@@ -114,14 +116,18 @@ fn a_transient_is_measured_where_it_is() {
     let asked = [truth[0], truth[1] - 0.03 / 3600.0];
     let with = |flux: f64| [stars.as_slice(), &[(truth, flux)]].concat();
 
-    let mut hidden = image(&with(900.0), [1700, 1700], [0.0, 0.0], 14);
-    hidden.data[[321, 321]] = f32::NAN;
+    let without = |pixel: [usize; 2]| {
+        let mut image = image(&with(900.0), [1700, 1700], [0.0, 0.0], 14);
+        image.data[pixel] = f32::NAN;
+        image
+    };
     let exposures = [
         image(&with(900.0), [1712, 1691], [0.0, 0.0], 11),
         // Its coordinates are three pixels off.
         image(&with(450.0), [1695, 1704], [1.7, -2.4], 12),
         image(&stars, [1700, 1700], [0.0, 0.0], 13),
-        hidden,
+        without([321, 321]),
+        without([320, 320]),
     ]
     .map(|image| Exposure::new(image, asked).unwrap());
     let template = Exposure::new(image(&stars, [1706, 1698], [0.4, 0.3], 15), asked).unwrap();
@@ -135,7 +141,7 @@ fn a_transient_is_measured_where_it_is() {
     let expected = on_template.sky([place[0] + 0.4, place[1] + 0.3]);
     let off = separation(unit_vector(curve.position), unit_vector(expected));
     assert!(off < 0.008 && curve.detected, "{off} arcseconds off");
-    for (point, flux) in curve.points.iter().zip([900.0, 450.0, 0.0]) {
+    for (point, flux) in curve.points.iter().zip([900.0, 450.0, 0.0, 900.0]) {
         let point = point.as_ref().unwrap();
         let off = (point.flux - flux) / point.error;
         assert!(off.abs() < 3.0, "{point:?}, and {flux} was put in");
@@ -146,7 +152,7 @@ fn a_transient_is_measured_where_it_is() {
         let (offset, stars) = point.zero_point.unwrap();
         assert!(offset.abs() < 0.01 && stars > 60, "{point:?}");
     }
-    assert_eq!(curve.points[3], Err(LeftOut::BadPixels));
+    assert_eq!(curve.points[4], Err(LeftOut::BadPixels));
 
     let curve = light_curve(&exposures, &[elsewhere], asked, false);
     assert!(curve.points.iter().all(|p| *p == Err(LeftOut::NoMatch)));

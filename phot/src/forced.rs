@@ -1,5 +1,5 @@
-use ndarray::{Array2, ArrayView2};
-use skydiff::{Basis, Mapping, Model, Scaling, match_pair};
+use ndarray::{Array2, ArrayView2, s};
+use skydiff::{Basis, Mapping, Model, Scaling, match_calibrated_pair, match_pair};
 
 use crate::psf::{Psf, solve3};
 use crate::sky::median;
@@ -9,12 +9,20 @@ use crate::{Error, Exposure, Tie, separation, unit_vector};
 /// Pixels around the source that the kernel is not fitted to, as its change
 /// would pass for a mismatch.
 const SOURCE: f64 = 10.0;
+/// Fewer pixels of sources do not tell the kernel.
+const FITTED: usize = 500;
 /// The flux is fitted in a box of this half-width, above the sky between these
 /// distances from the source.
 const FIT: f64 = 2.0;
 const SKY: std::ops::Range<f64> = 15.0..25.0;
-/// Without a missing pixel this close to it, a source can be measured.
+/// Without a missing pixel this close to it, a source can be placed.
 const CLEAN: f64 = 3.0;
+/// A source can be measured if missing pixels hide no more than this part of what tells
+/// its flux.
+const HIDDEN: f64 = 0.1;
+/// A missing pixel is like its neighbours if they differ by no more than this many times
+/// their noise.
+const SMOOTH: f64 = 3.0;
 
 /// Images show the same sky when they share this many stars, and this part of
 /// those they should.
@@ -25,6 +33,9 @@ const SCALE: f64 = 0.2;
 /// The largest error in an exposure's zero point next to the others, in
 /// magnitudes.
 const ZERO_POINT: f64 = 0.1;
+
+/// So many neighbours tell what a pixel would show.
+const NEIGHBOURS: usize = 4;
 
 /// The least signal-to-noise ratio that a source is centred at.
 const CENTRED: f64 = 10.0;
@@ -100,7 +111,14 @@ pub fn light_curve(
     let trusted: Vec<usize> = (0..templates.len())
         .filter(|&j| is_trusted(ties.iter().filter_map(|t| t[j])))
         .collect();
-    let Some(&frame) = trusted.first() else {
+    // Where the sky of each of them is on the exposures.
+    let places: Vec<Vec<Option<[f64; 2]>>> = trusted
+        .iter()
+        .map(|&j| exposures.iter().map(|e| shift(&templates[j], e)).collect())
+        .collect();
+    let tied = |k: &usize| places[*k].iter().flatten().count();
+    // The first of those that most exposures can be compared with.
+    let Some(best) = (0..trusted.len()).min_by_key(|k| std::cmp::Reverse(tied(k))) else {
         return LightCurve {
             points: vec![Err(LeftOut::NoMatch); exposures.len()],
             position,
@@ -108,15 +126,27 @@ pub fn light_curve(
             detected: false,
         };
     };
+    let frame = trusted[best];
+    // An exposure that cannot be compared with that one can be with another.
+    let through = |i: usize| {
+        let on = &exposures[i];
+        trusted.iter().zip(&places).find_map(|(&j, places)| {
+            let (other, there) = (&templates[j], shift(&templates[frame], &templates[j])?);
+            let at = other.wcs.sky(moved(other.wcs.pixel(position)?, there));
+            let at = moved(on.wcs.pixel(at)?, places[i]?);
+            let from = on.wcs.pixel(position)?;
+            Some([at[0] - from[0], at[1] - from[1]])
+        })
+    };
     let zero_points = zero_points(ties.iter().map(|t| t[frame]));
     let measured: Vec<Placed> = exposures
         .iter()
         .zip(&ties)
-        .map(|(exposure, ties)| {
-            let tie = compared(&templates[frame], exposure).filter(is_same_sky);
+        .enumerate()
+        .map(|(i, (exposure, ties))| {
             let mut placed = Placed {
                 exposure,
-                shift: tie.map_or([0.0; 2], |tie| tie.shift),
+                shift: places[best][i].or_else(|| through(i)).unwrap_or_default(),
                 pairs: Vec::new(),
                 failed: false,
             };
@@ -129,7 +159,7 @@ pub fn light_curve(
         })
         .collect();
 
-    let found = measured
+    let mut found: Vec<(&Placed, &Pair, f64)> = measured
         .iter()
         .flat_map(|placed| placed.pairs.iter().map(move |pair| (placed, pair)))
         .filter_map(|(placed, pair)| {
@@ -137,16 +167,17 @@ pub fn light_curve(
             Some((placed, pair, flux / error))
         })
         .filter(|(.., snr)| *snr >= CENTRED)
-        .max_by(|a, b| a.2.total_cmp(&b.2))
-        .and_then(|(placed, pair, _)| {
-            let Exposure { psf, camera, .. } = placed.exposure;
-            let near = placed.at(position)?;
-            let at = pair.around.center(psf, near, camera.farthest)?;
-            // Bad pixels hide its flux, not its place.
-            let flux = pair.flux(placed.exposure, at);
-            let is_there = flux.is_none_or(|(flux, error)| flux >= CENTRED * error);
-            is_there.then(|| placed.sky(at))
-        });
+        .collect();
+    found.sort_by(|a, b| b.2.total_cmp(&a.2));
+    let found = found.into_iter().find_map(|(placed, pair, _)| {
+        let Exposure { psf, camera, .. } = placed.exposure;
+        let near = placed.at(position)?;
+        let at = pair.around.center(psf, near, camera.farthest)?;
+        // Bad pixels hide its flux, not its place.
+        let flux = pair.flux(placed.exposure, at);
+        let is_there = flux.is_none_or(|(flux, error)| flux >= CENTRED * error);
+        is_there.then(|| placed.sky(at))
+    });
     let detected = found.is_some();
     let found = found.or_else(|| {
         let stars = measured.iter().filter_map(|placed| placed.star(position));
@@ -172,9 +203,18 @@ fn compared(first: &Exposure, second: &Exposure) -> Option<Tie> {
     Tie::between(first, second).filter(|tie| tie.expected >= STARS)
 }
 
+/// Where the sky of the first image is on the second, less where the coordinates place it.
+fn shift(first: &Exposure, second: &Exposure) -> Option<[f64; 2]> {
+    let tie = compared(first, second).filter(is_same_sky);
+    tie.map(|tie| tie.shift)
+}
+
+fn moved(at: [f64; 2], shift: [f64; 2]) -> [f64; 2] {
+    [at[0] + shift[0], at[1] + shift[1]]
+}
+
 fn is_same_sky(tie: &Tie) -> bool {
-    tie.found >= STARS
-        && tie.found as f64 >= STARS_SHARE * tie.expected as f64
+    tie.is_same_sky(STARS, STARS_SHARE)
         && tie
             .ratio
             .is_none_or(|(ratio, stars)| stars < STARS || (ratio - 1.0).abs() <= SCALE)
@@ -217,8 +257,7 @@ struct Placed<'a> {
 
 impl<'a> Placed<'a> {
     fn at(&self, position: [f64; 2]) -> Option<[f64; 2]> {
-        let at = self.exposure.wcs.pixel(position)?;
-        Some([at[0] + self.shift[0], at[1] + self.shift[1]])
+        Some(moved(self.exposure.wcs.pixel(position)?, self.shift))
     }
 
     fn sky(&self, at: [f64; 2]) -> [f64; 2] {
@@ -350,6 +389,7 @@ impl<'a> Pair<'a> {
             add_star(&mut steady, exposure, here, flux / ratio);
             stars.push(here);
         }
+        fill(&mut rest, &template.error);
         let left = &exposure.image - &steady;
         let corner = |e: &Exposure| e.origin.map(|o| o as f64);
         let (first, target) = (corner(exposure), corner(template));
@@ -380,14 +420,17 @@ impl<'a> Pair<'a> {
             background: None,
             regularization: None,
         };
-        let matched = match_pair(
-            &model,
-            &science.view(exposure, left.view(), sources.view()),
-            &reference.view(template, rest.view(), template.fit.view()),
-            Some(&to_template),
-            exposure.camera.interpolation,
-            None,
-        )?;
+        let science = science.view(exposure, left.view(), sources.view());
+        let reference = reference.view(template, rest.view(), template.fit.view());
+        let (map, interpolation) = (Some(&to_template), exposure.camera.interpolation);
+        let matched = match_pair(&model, &science, &reference, map, interpolation, None);
+        let matched = match matched {
+            Ok(matched) if matched.fitted >= FITTED => matched,
+            Ok(_) | Err(skydiff::Error::Weights) => {
+                match_calibrated_pair(&science, &reference, map, interpolation)?
+            }
+            Err(e) => return Err(e.into()),
+        };
 
         let place = Place::new(exposure, at, wide);
         let (rows, columns) = place.on(shape);
@@ -523,6 +566,31 @@ fn take_stars(
     stars
 }
 
+/// Gives missing pixels the mean of their neighbours where those are alike.
+fn fill(image: &mut Array2<f32>, error: &Array2<f32>) {
+    let (ny, nx) = image.dim();
+    let mean = |(y, x): (usize, usize)| {
+        let part = s![
+            y.saturating_sub(1)..(y + 2).min(ny),
+            x.saturating_sub(1)..(x + 2).min(nx)
+        ];
+        let near = image.slice(part);
+        let near = near.iter().zip(error.slice(part));
+        let near: Vec<(f64, f64)> = near
+            .filter(|(v, e)| !v.is_nan() && e.is_finite())
+            .map(|(v, e)| (f64::from(*v), f64::from(*e)))
+            .collect();
+        let mean = near.iter().map(|(v, _)| v).sum::<f64>() / near.len() as f64;
+        let alike = near.iter().all(|(v, e)| (v - mean).abs() <= SMOOTH * e);
+        (near.len() >= NEIGHBOURS && alike).then_some(((y, x), mean as f32))
+    };
+    let missing = image.indexed_iter().filter(|(_, v)| v.is_nan());
+    let filled: Vec<_> = missing.filter_map(|(p, _)| mean(p)).collect();
+    for (p, v) in filled {
+        image[p] = v;
+    }
+}
+
 /// Adds a star to an image of an exposure.
 fn add_star(image: &mut Array2<f32>, exposure: &Exposure, at: [f64; 2], flux: f64) {
     let near = at.map(f64::round);
@@ -563,11 +631,19 @@ impl Around {
     /// if there are bad pixels under it.
     fn flux(&self, psf: &Psf, at: [f64; 2]) -> Option<(f64, f64)> {
         let sky = self.sky(at)?;
-        let (mut top, mut bottom, mut noise) = (0.0, 0.0, 0.0);
+        let (mut top, mut bottom, mut noise, mut hidden) = (0.0, 0.0, 0.0, 0.0);
         for (p, model) in self.model(psf, at, &self.spread) {
-            top += model * (self.image.get(p)? - sky);
+            let v = self.image.get(p)? - sky;
+            if v.is_nan() {
+                hidden += model * model;
+                continue;
+            }
+            top += model * v;
             bottom += model * model;
             noise += model * model * self.variance.get(p)?;
+        }
+        if hidden > HIDDEN * (bottom + hidden) {
+            return None;
         }
         let (flux, error) = (top / bottom, noise.sqrt() / bottom);
         (flux.is_finite() && error > 0.0).then_some((flux, error))
@@ -578,6 +654,9 @@ impl Around {
     fn star(&self, exposure: &Exposure, near: [f64; 2]) -> Option<([f64; 2], f64)> {
         let psf = &exposure.psf;
         let at = self.center(psf, near, CLOSE * self.wide)?;
+        if !self.is_clean(at) {
+            return None;
+        }
         let (mut flux, error) = self.flux(psf, at)?;
         let sky = self.sky(at)?;
         let reach = (3.0 * HOST * self.wide).ceil() as i32;
@@ -598,21 +677,24 @@ impl Around {
         (flux > CENTRED * error).then_some((at, flux))
     }
 
-    /// The level around a source; `None` if there are bad pixels under it.
+    /// The level around a source.
     fn sky(&self, at: [f64; 2]) -> Option<f64> {
-        let mut around = Vec::new();
-        for (p, v) in self.image.indexed_iter() {
-            let place = self.place(p);
-            let r = (place[0] - at[0]).hypot(place[1] - at[1]);
-            if v.is_nan() {
-                if r <= CLEAN * self.wide {
-                    return None;
-                }
-            } else if SKY.contains(&(r / self.wide)) {
-                around.push(*v);
-            }
-        }
-        Some(median(&mut around))
+        let far = |p| SKY.contains(&(self.distance(p, at) / self.wide));
+        let around = self.image.indexed_iter();
+        let around = around.filter(|(p, v)| !v.is_nan() && far(*p));
+        let mut around: Vec<f64> = around.map(|(_, v)| *v).collect();
+        (!around.is_empty()).then(|| median(&mut around))
+    }
+
+    fn distance(&self, p: (usize, usize), at: [f64; 2]) -> f64 {
+        let place = self.place(p);
+        (place[0] - at[0]).hypot(place[1] - at[1])
+    }
+
+    /// Whether there are no bad pixels under a source.
+    fn is_clean(&self, at: [f64; 2]) -> bool {
+        let mut bad = self.image.indexed_iter().filter(|(_, v)| v.is_nan());
+        bad.all(|(p, _)| self.distance(p, at) > CLEAN * self.wide)
     }
 
     /// The pixels that a flux is fitted in and the PSF there of a source at a
@@ -674,7 +756,10 @@ impl Around {
             let (mut a, mut b) = ([[0.0; 3]; 3], [0.0; 3]);
             for (k, (p, model)) in model.iter().enumerate() {
                 let terms = [*model, slopes[0][k], slopes[1][k]];
-                let v = self.image.get(*p).filter(|v| !v.is_nan())? - sky;
+                let v = self.image.get(*p)? - sky;
+                if v.is_nan() {
+                    continue;
+                }
                 for i in 0..3 {
                     b[i] += terms[i] * v;
                     (0..3).for_each(|j| a[i][j] += terms[i] * terms[j]);
@@ -721,5 +806,23 @@ impl Noise {
             sky_sigma: from.noise,
             sources,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn holes_are_filled_where_the_light_is_even() {
+        let mut image = Array2::from_shape_fn((9, 20), |(y, x)| {
+            let r2 = (y as f32 - 4.0).powi(2) + (x as f32 - 14.0).powi(2);
+            2.0 + 100.0 * (-r2 / 2.0).exp()
+        });
+        image[[4, 3]] = f32::NAN;
+        image[[4, 14]] = f32::NAN;
+        fill(&mut image, &Array2::ones((9, 20)));
+        assert!((image[[4, 3]] - 2.0).abs() < 1e-3);
+        assert!(image[[4, 14]].is_nan());
     }
 }

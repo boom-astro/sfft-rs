@@ -19,6 +19,7 @@ const CAMERA: Camera = Camera {
     kernel_degree: 2,
     interpolation: Interpolation::Lanczos3,
     sharp: false,
+    dark_defects: false,
     farthest: 1.5,
 };
 /// Bits of the mask that make a pixel useless: a satellite's track, an odd
@@ -77,6 +78,7 @@ pub fn open(path: &Path, mut fits: Fits) -> Result<Image, Error> {
         nominal_area: None,
         linear: (LINEAR * header.number("SATURATE")?) as f32,
         light,
+        model: None,
     })
 }
 

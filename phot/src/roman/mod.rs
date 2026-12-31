@@ -33,6 +33,7 @@ const CAMERA: Camera = Camera {
     kernel_degree: 0,
     interpolation: Interpolation::Bilinear,
     sharp: true,
+    dark_defects: false,
     // 0.6 arcseconds.
     farthest: 5.5,
 };
@@ -85,6 +86,7 @@ pub fn open(path: &Path) -> Result<Image, Error> {
         njy: number("photometry.conversion_megajanskys")? * nominal_area * NJY_PER_MJY,
         nominal_area: Some(nominal_area),
         linear: LINEAR,
+        model: None,
     })
 }
 

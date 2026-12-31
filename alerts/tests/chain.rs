@@ -84,6 +84,7 @@ fn exposure(sources: &[Source], shift: [f64; 2], mjd: f64, seed: u64) -> Exposur
             kernel_degree: 0,
             interpolation: Interpolation::Bilinear,
             sharp: true,
+            dark_defects: false,
             farthest: 5.5,
         },
         band: "F158".into(),
@@ -92,6 +93,7 @@ fn exposure(sources: &[Source], shift: [f64; 2], mjd: f64, seed: u64) -> Exposur
         nominal_area: None,
         linear: 1e6,
         light: Light::All,
+        model: None,
     };
     Exposure::whole(image).unwrap()
 }

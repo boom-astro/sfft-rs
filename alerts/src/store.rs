@@ -12,6 +12,12 @@ use crate::{Candidate, Error, Forced, Header, Name, Pack, Packed, Reference};
 /// or, if larger, this many times the error of the position.
 const SAME: f64 = 0.09 / 3600.0;
 const SAME_SIGMA: f64 = 4.0;
+/// A new detection is of an object at most this far away, in degrees, or as above if
+/// that is further. An outlier of a star must not begin a second object.
+const LINK: f64 = 0.135 / 3600.0;
+/// One that is likely false is of an object up to this far away, which it does not move:
+/// what is left of a star must not begin a second object either.
+const LEFT: f64 = 0.2 / 3600.0;
 /// Objects are found by strips of this height in declination, in degrees.
 const ZONE: f64 = 1.0 / 3600.0;
 /// Objects, detections and images are numbered from here, where RAPID's numbers do not
@@ -154,6 +160,8 @@ pub struct Source {
     pub trust: f64,
     /// Degrees per day north and east, if others of the same time show that it moves.
     pub motion: Option<[f64; 2]>,
+    /// Whether an alert was sent for it.
+    pub sent: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -417,7 +425,9 @@ impl Store {
         drop(shown);
         let objects = places(&work, &sources)?;
         let names: HashMap<&str, i64> = images.iter().map(|i| (&*i.name, i.id)).collect();
-        // The flux of each object, by its place in the list, in each image.
+        // Pass 1: measure ONLY compact forced fluxes (16 bytes/entry, no `pack.shares()` or
+        // heap-allocated `Past` vectors) for all objects. `Past` is only needed for the small
+        // fraction of `kept` objects after `conclude`.
         let fluxes = |(k, image): (usize, &Stored)| {
             let here = |spot: &Spot| separation(spot.at, image.middle) < REACH;
             let own = objects.iter().enumerate().filter(|(_, spot)| here(spot));
@@ -425,29 +435,34 @@ impl Store {
             if own.is_empty() {
                 return Ok(Vec::new());
             }
-            let measured = measure(image, &spots, &names)?;
-            let of = |(o, measured): (usize, Option<Measured>)| {
-                let Measured { forced, past } = measured?;
+            let measured = measure_fluxes(image, &spots)?;
+            let of = |(o, forced): (usize, Option<Forced>)| {
+                let forced = forced?;
                 let flux = [forced.flux, forced.error].map(|v| v as f32);
-                Some((o as u32, k as u32, flux, past))
+                Some((o as u32, k as u32, flux))
             };
             Ok(own.into_iter().zip(measured).filter_map(of).collect())
         };
-        let fluxes = images.par_iter().enumerate().map(fluxes);
-        let fluxes =
-            fluxes.collect::<Result<Vec<Vec<(u32, u32, [f32; 2], Option<Past>)>>, Error>>()?;
-        let mut fluxes: Vec<_> = fluxes.into_iter().flatten().collect();
-        fluxes.par_sort_unstable_by_key(|(object, image, ..)| (*object, *image));
+        let per_image = images.par_iter().enumerate().map(fluxes);
+        let per_image = per_image.collect::<Result<Vec<Vec<(u32, u32, [f32; 2])>>, Error>>()?;
+        let total_fluxes: usize = per_image.iter().map(Vec::len).sum();
+        let mut fluxes = Vec::with_capacity(total_fluxes);
+        for chunk in per_image {
+            fluxes.extend(chunk);
+        }
+        fluxes.par_sort_unstable_by_key(|&(object, image, _)| (object, image));
         sources.sort_unstable_by_key(|(id, object)| (*object, *id));
         let mut here = 0;
+        let mut kept_objects: Vec<(i64, u32, usize, usize)> = Vec::new();
         for of_object in sources.chunk_by(|a, b| a.1 == b.1) {
             let id = of_object[0].1;
             let o = objects.partition_point(|spot| spot.id < id) as u32;
             let first = fluxes.partition_point(|f| f.0 < o);
             let number = fluxes[first..].partition_point(|f| f.0 == o);
-            let fluxes = &fluxes[first..first + number];
-            let points = fluxes.iter();
-            let points = points.map(|(_, k, flux, _)| (&images[*k as usize], flux.map(f64::from)));
+            let obj_fluxes = &fluxes[first..first + number];
+            let points = obj_fluxes
+                .iter()
+                .map(|&(_, k, flux)| (&images[k as usize], flux.map(f64::from)));
             let mut kept = false;
             for (id, _) in of_object {
                 let source = source(&work, *id)?;
@@ -460,11 +475,54 @@ impl Store {
                 }
             }
             if kept {
-                let mut put = work.prepare_cached(FLUX)?;
+                kept_objects.push((id, o, first, number));
+            }
+        }
+        // Pass 2: compute `pack.shares()` / `Past` ONLY for `kept` objects on images where
+        // `spot.first <= image.mjd`, avoiding both OOM (~50x less RAM) and unnecessary disk I/O.
+        if !kept_objects.is_empty() {
+            let mut per_image_queries: Vec<Vec<(u32, Spot)>> = vec![Vec::new(); images.len()];
+            for &(_, o, first, number) in &kept_objects {
+                let spot = objects[o as usize];
+                for &(_, k, _) in &fluxes[first..first + number] {
+                    if spot.first <= images[k as usize].mjd {
+                        per_image_queries[k as usize].push((o, spot));
+                    }
+                }
+            }
+            let past_per_image: Vec<Vec<((u32, u32), Past)>> = per_image_queries
+                .into_par_iter()
+                .enumerate()
+                .map(|(k, queries)| {
+                    if queries.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    let image = &images[k];
+                    let back = image.offset.map(|v| -v);
+                    let places: Vec<[f64; 2]> =
+                        queries.iter().map(|(_, s)| moved(s.at, back)).collect();
+                    let pack = Packed::open(&image.pack)?;
+                    let shares = pack.shares(&places)?;
+                    let mut out = Vec::with_capacity(queries.len());
+                    for ((o, spot), share) in queries.into_iter().zip(shares) {
+                        if let Some(share) = share {
+                            let past = Past::new(pack.references(), &share, spot.first, &names);
+                            out.push(((o, k as u32), past));
+                        }
+                    }
+                    Ok(out)
+                })
+                .collect::<Result<Vec<_>, Error>>()?;
+            let past_map: HashMap<(u32, u32), Past> =
+                past_per_image.into_iter().flatten().collect();
+            let mut put = work.prepare_cached(FLUX)?;
+            for (id, o, first, number) in kept_objects {
                 let mut known = HashMap::new();
-                for ((image, [flux, error]), (.., past)) in points.zip(fluxes) {
-                    let held = match past {
-                        Some(past) => past.held(error, |id| Ok(known.get(&id).copied()))?,
+                for &(_, k, flux) in &fluxes[first..first + number] {
+                    let image = &images[k as usize];
+                    let [flux, error] = flux.map(f64::from);
+                    let held = match past_map.get(&(o, k)) {
+                        Some(past) => past.held(error, |img_id| Ok(known.get(&img_id).copied()))?,
                         None => None,
                     };
                     if let Some(held) = &held {
@@ -561,7 +619,7 @@ impl Store {
 const IMAGE: &str =
     "i.id, i.name, i.band, i.detector, i.mjd, i.ra, i.dec, i.north, i.east, i.depth, i.pack";
 const FLUX: &str = "INSERT OR REPLACE INTO forced VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
-const SOURCE: &str = "s.id, s.object, s.candidate, s.ra, s.dec, s.flux, s.error, s.score, coalesce(s.total, s.score), s.trust, s.north, s.east, f.held, f.whole";
+const SOURCE: &str = "s.id, s.object, s.candidate, s.ra, s.dec, s.flux, s.error, s.score, coalesce(s.total, s.score), s.trust, s.north, s.east, f.held, f.whole, coalesce(s.sent, 0) > 0";
 const SOURCES: &str = "sources s JOIN images i ON i.id = s.image
     LEFT JOIN forced f ON f.object = s.object AND f.image = s.image";
 
@@ -607,7 +665,8 @@ fn as_source(row: &Row) -> rusqlite::Result<Source> {
             .get::<_, Option<f64>>(10)?
             .zip(row.get::<_, Option<f64>>(11)?)
             .map(<[f64; 2]>::from),
-        image: stored(row, 14)?,
+        sent: row.get(14)?,
+        image: stored(row, 15)?,
     })
 }
 
@@ -725,8 +784,8 @@ fn separation(a: [f64; 2], b: [f64; 2]) -> f64 {
     (east * a[1].to_radians().cos()).hypot(a[1] - b[1])
 }
 
-/// Links a candidate, by its place in the image, to the nearest object or to a new one.
-/// `scale` is that of a pixel, in degrees.
+/// Links a candidate, by its place in the image, to the best known object around it that
+/// the image does not show yet, or to a new one. `scale` is that of a pixel, in degrees.
 fn link(
     work: &Transaction,
     image: &Stored,
@@ -739,14 +798,30 @@ fn link(
         .hypot(candidate.at_error[1])
         .hypot(0.05)
         * scale;
-    let near = same(error);
     let zone = (sky[1] / ZONE).floor() as i64;
-    let nearest = self::near(work, sky, near)?
-        .into_iter()
-        .min_by(|a, b| a.0.total_cmp(&b.0));
+    let close = same(error).max(LINK);
+    let most = if candidate.score.is_some_and(|score| score < LIKELY) {
+        close.max(LEFT)
+    } else {
+        close
+    };
+    let mut around = near(work, sky, most)?;
+    around.sort_by(|a, b| b.1.2.total_cmp(&a.1.2));
+    let mut known = None;
+    for (far, object) in around {
+        // The detections of an image follow each other.
+        let sql = "SELECT image FROM sources WHERE object = ?1 ORDER BY id DESC LIMIT 1";
+        let mut ask = work.prepare_cached(sql)?;
+        let last: Option<i64> = ask.query_row([object.0], |row| row.get(0)).optional()?;
+        if last != Some(image.id) {
+            known = Some((far, object));
+            break;
+        }
+    }
     let weight = 1.0 / (error * 3600.0).powi(2);
-    let object = match nearest {
-        Some((_, (id, at, old))) => {
+    let object = match known {
+        Some((far, (id, at, old))) => {
+            let weight = if far > close { 0.0 } else { weight };
             let part = weight / (old + weight);
             let east = (sky[0] - at[0] + 540.0).rem_euclid(360.0) - 180.0;
             let at = [
@@ -882,6 +957,14 @@ struct Held {
     /// The error of the object's whole flux, and the part of it from the references.
     error: f64,
     base: f64,
+}
+
+/// Measures only forced fluxes of objects in an image, without loading reference shares.
+fn measure_fluxes(image: &Stored, spots: &[Spot]) -> Result<Vec<Option<Forced>>, Error> {
+    let back = image.offset.map(|v| -v);
+    let places: Vec<[f64; 2]> = spots.iter().map(|spot| moved(spot.at, back)).collect();
+    let pack = Packed::open(&image.pack)?;
+    pack.fluxes(&places)
 }
 
 /// Measures objects in an image. `images` has the numbers of the others.
@@ -1292,6 +1375,7 @@ mod tests {
             total: score,
             trust,
             motion: None,
+            sent: false,
         }
     }
 
@@ -1472,6 +1556,50 @@ mod tests {
             store.db.execute(sql, params![id, at]).unwrap();
         }
         store
+    }
+
+    /// The objects that detections are linked to, by image, arcseconds east and score.
+    fn linked(detections: &[(i64, f64, f64)]) -> Vec<i64> {
+        let mut store = stored_objects(0, &[]);
+        let work = store.db.transaction().unwrap();
+        let mut objects = Vec::new();
+        for (i, (id, east, score)) in detections.iter().enumerate() {
+            let image = image(*id, 0.0);
+            let sql =
+                "INSERT OR IGNORE INTO images VALUES (?1, ?1, 'F158', 1, 0, 0, 0, 0, 0, 0, '')";
+            work.execute(sql, [id]).unwrap();
+            let mut one = candidate(10.0, 10.0, 1.0);
+            one.sky = moved(one.sky, [0.0, east / 3600.0]);
+            one.score = Some(*score);
+            let (_, object) = link(&work, &image, (i, &one), 0.11 / 3600.0).unwrap();
+            objects.push(object - FIRST);
+        }
+        objects
+    }
+
+    #[test]
+    fn a_star_stays_one_object_after_an_outlier() {
+        let star = [0.0, 0.02, 0.12, 0.07, 0.09];
+        let star: Vec<_> = (1..).zip(star).map(|(i, east)| (i, east, 0.9)).collect();
+        assert_eq!(linked(&star), [1; 5]);
+        // What began apart: the better known one takes what is closer to the other.
+        let two = [(1, 0.0, 0.9), (2, 0.01, 0.9), (3, 0.16, 0.9), (4, 0.1, 0.9)];
+        assert_eq!(linked(&two), [1, 1, 2, 1]);
+    }
+
+    #[test]
+    fn a_poor_detection_beside_a_star_neither_begins_an_object_nor_moves_it() {
+        // The third would be too far away if the second had moved the star.
+        let star = [(1, 0.0, 0.9), (2, 0.18, 0.1), (3, -0.13, 0.9)];
+        assert_eq!(linked(&star), [1; 3]);
+        assert_eq!(linked(&[(1, 0.0, 0.9), (2, 0.18, 0.9)]), [1, 2]);
+        assert_eq!(linked(&[(1, 0.0, 0.9), (2, 0.25, 0.1)]), [1, 2]);
+    }
+
+    #[test]
+    fn two_detections_in_an_image_are_two_objects() {
+        let pair = [(1, 0.0, 0.9), (1, 0.12, 0.9), (2, 0.0, 0.9), (2, 0.12, 0.9)];
+        assert_eq!(linked(&pair), [1, 2, 1, 2]);
     }
 
     #[test]

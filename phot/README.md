@@ -5,6 +5,7 @@ Light curves of supernovae and other transients in public images. It reads calib
 | Camera | Images | Beside them |
 |---|---|---|
 | Roman, Wide Field Instrument | calibrated (L2) images, `*_cal.asdf` | |
+| [JWST](https://mast.stsci.edu), NIRCam | calibrated exposures of one detector, `*_cal.fits` | |
 | [ZTF](https://irsa.ipac.caltech.edu/ibe/docs/ztf) | exposures, `*_sciimg.fits`, and references, `*_refimg.fits` | the mask of each exposure, `*_mskimg.fits` |
 | [DECam](https://astroarchive.noirlab.edu) | InstCal images, `*_ooi_*.fits.fz` | the mask of each, `*_ood_*.fits.fz` |
 | [ATLAS](https://catch.astro.umd.edu) | cutouts of the exposures, 0.4° wide around the source | |
@@ -25,13 +26,13 @@ Each command takes a line and is answered with a line of JSON, so that a program
 
 ## How a flux is measured
 
-1. **Sky.** Each image's sky is measured in cells over the whole detector and subtracted. For ZTF, DECam and ATLAS its scatter is the noise, with the noise of the sources' own light from the gain; Roman's files have the noise of each pixel.
-2. **PSF.** Bright, isolated stars of the detector give its PSF, as a smooth curve on a grid finer than the pixels. ZTF, DECam and ATLAS use the 100 stars nearest to the source, because stars change across their detectors. It takes 12 stars, which give fluxes within 1% of those with 50 or 150; where few are bright, fainter ones count too.
-3. **Same sky.** The same stars tell whether another image shows the same place, by how much their coordinates differ, and whether their zero points agree. A template that does not match is not used, and pointing errors are taken out.
-4. **Subtraction.** The part of the image around the source is aligned, matched and subtracted with a small kernel, which for ZTF and DECam varies over the field. It is fitted to sources without saturated stars, and not to the transient itself. Roman's stars are too sharp to be aligned without a trace, so those of the template near the source are measured there and taken out of both images first, each with its own PSF.
-5. **Flux.** The PSF is fitted at the position in the difference. If a source is detected there with a signal-to-noise ratio of 10 or more, all images are measured at its centre. If not, they are measured at the star of the templates within a pixel of the position, if there is one. When another filter shows where the source is, give that position followed by `known`, and the star is not used. Fluxes against several templates are averaged, and so are their errors, because they share the exposure's noise. For Roman, 2% of the flux in the template is added to the error, because the same star or galaxy differs by about that much between two images. The same fit in the templates gives the `reference` flux, with any light of a galaxy under the source. Added to the difference, it gives the brightness of an AGN or a variable star.
+1. **Sky.** Each image's sky is measured in cells over the whole detector and subtracted. For ZTF, DECam and ATLAS its scatter is the noise, with the noise of the sources' own light from the gain; the files of Roman and JWST have the noise of each pixel. The stripes that slow noise leaves along NIRCam's rows are taken out, and the spikes of its bright stars are left out.
+2. **PSF.** Bright, isolated stars of the detector give its PSF, as a smooth curve on a grid finer than the pixels. ZTF, DECam and ATLAS use the 100 stars nearest to the source, because stars change across their detectors. It takes 12 stars, which give fluxes within 1% of those with 50 or 150; where few are bright, fainter ones count too. NIRCam's images of empty fields have fewer than that, so its PSFs come from [STPSF](https://stpsf.readthedocs.io), as shapes for each detector and filter that the program holds, and the stars that there are correct them by up to a tenth.
+3. **Same sky.** The same stars tell whether another image shows the same place, by how much their coordinates differ, and whether their zero points agree. A template that does not match is not used, and pointing errors are taken out. Where stars are few, the brightest sources of all kinds do this, and an image that has too few in common with one template is placed through another.
+4. **Subtraction.** The part of the image around the source is aligned, matched and subtracted with a small kernel, which for ZTF and DECam varies over the field. It is fitted to sources without saturated stars, and not to the transient itself. With too few sources for a fit, each image is convolved with the PSF of the other. Roman's stars are too sharp to be aligned without a trace, so those of the template near the source are measured there and taken out of both images first, each with its own PSF.
+5. **Flux.** The PSF is fitted at the position in the difference. If a source is detected there with a signal-to-noise ratio of 10 or more, all images are measured at its centre. If not, they are measured at the star of the templates within a pixel of the position, if there is one. When another filter shows where the source is, give that position followed by `known`, and the star is not used. Fluxes against several templates are averaged, and so are their errors, because they share the exposure's noise. For Roman and JWST, 2% of the flux in the template is added to the error, because the same star or galaxy differs by about that much between two images. The same fit in the templates gives the `reference` flux, with any light of a galaxy under the source. Added to the difference, it gives the brightness of an AGN or a variable star.
 
-An exposure is left out, with the reason, if it has a bad pixel within 3 pixels of the source (more where stars are wider than Roman's), if its zero point is off by more than 0.1 magnitudes, if no template matches it, or if it has too few stars.
+An exposure is left out, with the reason, if bad pixels hide more than a tenth of the source, if its zero point is off by more than 0.1 magnitudes, if no template matches it, or if it has too few stars.
 
 If no exposure is left, because the templates have a bad pixel there or do not match, other templates can be tried with another `measure`.
 
@@ -40,6 +41,7 @@ If no exposure is left, because the templates have a bad pixel there or do not m
 A zero point holds for a certain part of a star's light, and the PSF is scaled to that part:
 
 - **Roman**: all of it. The share within 10 pixels is that of the [STPSF](https://stpsf.readthedocs.io) model in the image's filter. The same stars in 99 images of all 18 detectors agree to 0.025 mag.
+- **JWST**: all of it, as the STPSF models have it.
 - **ZTF**: the flux of IPAC's PSF fits, which the header compares with the light within 7 pixels.
 - **DECam**: all of it. NOIRLab does not say so, and it is not quite right: in one r-band image, 464 stars on ten detectors came out 0.059 mag brighter than in DES DR2, by the same amount at every brightness and colour and with a scatter of 0.013 mag between detectors. Compare fluxes with a catalogue before you rely on them to better than this. The versions for the Legacy Surveys (`_ls9`, `_ls10`) have no zero point and are refused; take `_v1`, `_v2` or `_vx`.
 
@@ -57,6 +59,8 @@ Real stars were dimmed and added to real images at empty places, and measured ag
 | DECam, one pair, 12 stars | 0.990 |
 
 For ATLAS, the fluxes of 14 transients are 1.01 times those of the [ATLAS forced photometry server](https://fallingstar-data.com/forcedphot), with a scatter of 0.05. Where there is no transient, those of 19 places scatter 10% less than the server's.
+
+For JWST, six supernovae in COSMOS were measured in F115W and F150W, a year after or before the templates. Next to the [published](https://arxiv.org/abs/2601.08931) magnitudes, which are those at the brightest, five are within 0.3 mag, and the sixth is 0.3 mag fainter in F150W and 1.7 in F115W. Fluxes from different exposures of a visit scatter by 1.2 times their errors.
 
 A ZTF light curve of five nights takes 9 s on one core and 0.6 GB of memory.
 

@@ -3,7 +3,7 @@ name = "forced-phot"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
-description = "Forced photometry by image subtraction, on images of Roman, ZTF, DECam and ATLAS"
+description = "Forced photometry by image subtraction, on images of Roman, JWST, ZTF, DECam and ATLAS"
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/boom-astro/skydiff"
@@ -12,6 +12,7 @@ repository = "https://github.com/boom-astro/skydiff"
 name = "phot"
 
 [dependencies]
+flate2 = "1.1.9"
 half = "2.7.1"
 lz4_flex = "1.0.1"
 ndarray = { version = "0.17.2", features = ["rayon"] }

@@ -21,8 +21,10 @@ const BANDS: [&str; 8] = [
 ];
 /// Zero point of nanojanskys (AB).
 const ZERO_POINT: f64 = 31.4;
-/// The most detections and points of an object's history.
+/// An alert has at least this many earlier detections and points of its object, if there
+/// are, and all since the alert before it, up to a number that fits in a message.
 const HISTORY: usize = 200;
+const MOST: usize = 4000;
 /// The most headers of images in memory, of a few megabytes each.
 const HEADERS: usize = 1000;
 
@@ -92,7 +94,9 @@ impl Packets {
             .iter()
             .filter(|s| s.id != source.id && past(s.image.mjd))
             .collect();
-        before.drain(..before.len().saturating_sub(HISTORY));
+        let last = before.iter().rposition(|s| s.sent);
+        let told = last.map(|k| before[k].image.mjd);
+        before.drain(..known(before.len(), last.map_or(0, |k| k + 1)));
         let dates = detections.iter().map(|s| s.image.mjd);
         let first = dates.fold(f64::MAX, f64::min);
         let history = before
@@ -101,7 +105,8 @@ impl Packets {
             .collect::<Result<Vec<serde_json::Value>, Error>>()?;
         let seen: Vec<&Source> = detections.iter().filter(|s| past(s.image.mjd)).collect();
         let points: Vec<&Point> = points.iter().filter(|p| past(p.image.mjd)).collect();
-        let recent = &points[points.len().saturating_sub(HISTORY)..];
+        let old = points.partition_point(|p| told.is_some_and(|told| p.image.mjd <= told));
+        let recent = &points[known(points.len(), old)..];
         let alert = json!({
             "schemaVersion": VERSION,
             "pipelineVersion": concat!("skydiff-alerts ", env!("CARGO_PKG_VERSION")),
@@ -304,6 +309,12 @@ fn fill(schema: &mut serde_json::Value, parts: &mut HashMap<String, serde_json::
         }
         _ => {}
     }
+}
+
+/// How many of the oldest entries of a history to leave out, if earlier alerts had `told`.
+fn known(all: usize, told: usize) -> usize {
+    told.min(all.saturating_sub(HISTORY))
+        .max(all.saturating_sub(MOST))
 }
 
 fn finite(v: f64) -> Option<f64> {
