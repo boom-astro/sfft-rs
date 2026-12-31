@@ -43,6 +43,7 @@ const REST: [f64; 2] = [3.0, 4.0];
 const STRONGEST: f64 = 0.6;
 const CHI2: f64 = 3.0;
 const MISFIT: f64 = 2.0;
+const WIDEST: f64 = 1.25;
 /// The least part of its flux that is left without a flaw of the references.
 const KEPT: f64 = 0.7;
 /// The largest part of the variance from known sources where the sky is blank.
@@ -147,6 +148,26 @@ pub struct Span {
     /// The best total score of a detection there in one of the images.
     #[serde(default)]
     pub known: f64,
+}
+
+impl Span {
+    /// How likely a candidate with this flux is to be real, by a rule that stands in for a
+    /// model: it stays without the images at any one place of a detector, looks like a
+    /// source, does not change more than its errors tell, and is not a flaw of the
+    /// references. What gets fainter on blank sky most often is one.
+    pub fn score(&self, flux: f64) -> f64 {
+        let kind = usize::from(self.doubt > DARK);
+        let steady = self.rest > REST[kind] && self.strongest < STRONGEST && self.chi2 < CHI2;
+        let sharp = self.misfit < MISFIT && self.widths[0] < WIDEST;
+        let kept = self
+            .theirs
+            .is_none_or(|[theirs, _]| 1.0 + theirs / flux > KEPT);
+        if steady && sharp && kept && (kind == 1 || flux > 0.0) {
+            SCORES[kind]
+        } else {
+            UNLIKELY
+        }
+    }
 }
 
 /// The values of a square of an image, with the error of blank sky in it.
@@ -415,7 +436,7 @@ pub fn stack(
     candidates.sort_by(|a, b| a.at[0].total_cmp(&b.at[0]));
     sum.compare(&mut candidates, earlier)?;
     for one in &mut candidates {
-        one.score = one.span.as_ref().map(|span| score(span, one.flux));
+        one.score = one.span.as_ref().map(|span| span.score(one.flux));
     }
     let cutouts = candidates.iter().map(|one| sum.cutouts(one.at)).collect();
     let times: Vec<f64> = sum.layers.iter().map(|layer| layer.mjd).collect();
@@ -588,15 +609,12 @@ impl Sum {
             let light = f64::from(*self.flux.get((v, u))? / own);
             light.is_finite().then_some(light)
         };
-        // Along each axis, the logarithm of its light is a parabola.
         let along = |step: [isize; 2]| {
             let [before, after] = [-2, 2].map(|k| light(k * step[0], k * step[1]));
-            let [before, after] = [before?, after?].map(|v| v.max(0.05).ln());
-            let bend = -(before + after) / 4.0;
-            (bend > 0.01).then(|| (((after - before) / 4.0 / bend / 2.0).clamp(-1.0, 1.0), bend))
+            peak([before?, after?])
         };
         let (rows, columns) = (along([1, 0]), along([0, 1]));
-        let off = [rows, columns].map(|a| a.map_or(0.0, |a| a.0));
+        let off = [rows, columns].map(|a| a.map_or(0.0, |a| a[0]));
         let at = [y as f64 + off[0], x as f64 + off[1]];
         let left = self.light(off).max(0.5);
         let (flux, error) = (f64::from(own) / left, error / left);
@@ -679,8 +697,7 @@ impl Sum {
         });
         let (count, squares) = off_by.fold((0, 0.0), |(n, sum), v| (n + 1, sum + v));
         let misfit = f64::from(own.abs()) * (squares / f64::from(count)).sqrt();
-        // Four pixels of the logarithm are between the two that give the bend.
-        let width = |a: Option<(f64, f64)>| a.map_or(9.0, |a| (2.0 / a.1).sqrt() / self.width);
+        let width = |a: Option<[f64; 2]>| a.map_or(9.0, |a| a[1] / self.width);
         let widths = [width(rows), width(columns)];
         let position = self.width * error / flux.abs();
         let span = Span {
@@ -755,21 +772,14 @@ struct Place {
     weight: f64,
 }
 
-/// How likely a candidate is to be real, by a rule that stands in for a model: it stays
-/// without the images at any one place of a detector, looks like a source, does not
-/// change more than its errors tell, and is not a flaw of the references. What gets fainter
-/// on blank sky most often is one.
-fn score(span: &Span, flux: f64) -> f64 {
-    let kind = usize::from(span.doubt > DARK);
-    let steady = span.rest > REST[kind] && span.strongest < STRONGEST && span.chi2 < CHI2;
-    let kept = span
-        .theirs
-        .is_none_or(|[theirs, _]| 1.0 + theirs / flux > KEPT);
-    if steady && kept && span.misfit < MISFIT && (kind == 1 || flux > 0.0) {
-        SCORES[kind]
-    } else {
-        UNLIKELY
-    }
+/// Where a source peaks between the pixels, and its width as that of a Gaussian, from its
+/// light two pixels before and after a pixel over the light there. `None` if it has no end.
+fn peak(sides: [f64; 2]) -> Option<[f64; 2]> {
+    // The logarithm of a Gaussian is a parabola.
+    let [before, after] = sides.map(|v| v.max(0.05).ln());
+    let bend = -(before + after) / 8.0;
+    let at = ((after - before) / 8.0 / bend).clamp(-1.0, 1.0);
+    (bend > 0.005).then(|| [at, (0.5 / bend).sqrt()])
 }
 
 /// A square part of a stack.
@@ -861,6 +871,16 @@ mod tests {
     }
 
     #[test]
+    fn a_source_peaks_between_the_pixels() {
+        for (at, width) in [(0.4, 1.3), (-0.3, 1.8), (0.0, 1.0)] {
+            let light = |x: f64| (-0.5 * ((x - at) / width).powi(2)).exp();
+            let [found, wide] = peak([-2.0, 2.0].map(|x| light(x) / light(0.0))).unwrap();
+            assert!((found - at).abs() < 1e-9 && (wide - width).abs() < 1e-9);
+        }
+        assert!(peak([1.0, 1.0]).is_none());
+    }
+
+    #[test]
     fn what_the_references_have_with_the_other_sign_is_not_likely() {
         let span = Span {
             images: 12,
@@ -874,20 +894,25 @@ mod tests {
             places: 3,
             rest: 6.0,
             misfit: 1.0,
-            widths: [1.1, 1.0],
+            widths: [1.0, 0.9],
             doubt: 0.1,
             scatter: 1.2,
             theirs: Some([-10.0, 10.0]),
             known: 0.0,
         };
-        assert_eq!(score(&span, 100.0), SCORES[0]);
+        assert_eq!(span.score(100.0), SCORES[0]);
         let flaw = Span {
             theirs: Some([-50.0, 10.0]),
             ..span
         };
-        assert_eq!(score(&flaw, 100.0), UNLIKELY);
+        assert_eq!(flaw.score(100.0), UNLIKELY);
+        let broad = Span {
+            widths: [1.4, 1.1],
+            ..span
+        };
+        assert_eq!(broad.score(100.0), UNLIKELY);
         // A source that is gone, not a flaw.
         let galaxy = Span { doubt: 0.9, ..flaw };
-        assert_eq!(score(&galaxy, -100.0), SCORES[1]);
+        assert_eq!(galaxy.score(-100.0), SCORES[1]);
     }
 }

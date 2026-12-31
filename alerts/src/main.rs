@@ -146,7 +146,11 @@ fn run(arguments: &[&str]) -> Result<(), Error> {
                 let (noise, marked) = (header.noise, header.rays_marked);
                 let all = header.candidates.par_iter_mut().enumerate();
                 all.try_for_each(|(i, one)| {
-                    one.score = Some(model.score(one, &pack.cutouts(i)?, noise, marked));
+                    one.score = Some(match &one.span {
+                        Some(span) if span.known >= model.threshold => 0.0,
+                        Some(span) => span.score(one.flux),
+                        None => model.score(one, &pack.cutouts(i)?, noise, marked),
+                    });
                     Ok::<(), Error>(())
                 })?;
                 pack.rewrite(path, &header)?;
