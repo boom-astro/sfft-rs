@@ -33,6 +33,7 @@ const CAMERA: Camera = Camera {
     kernel_degree: 0,
     interpolation: Interpolation::Bilinear,
     sharp: true,
+    dark_defects: false,
     // 0.6 arcseconds.
     farthest: 5.5,
 };

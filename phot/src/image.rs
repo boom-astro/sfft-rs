@@ -78,6 +78,8 @@ pub struct Camera {
     /// Whether stars are too sharp for `interpolation`, so that those of the templates are
     /// taken out of both images before.
     pub sharp: bool,
+    /// Whether pixels that are bad without a flag can also be too dark.
+    pub dark_defects: bool,
     /// How far a source may be from the position asked for.
     pub farthest: f64,
 }

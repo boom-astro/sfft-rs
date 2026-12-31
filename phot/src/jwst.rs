@@ -130,6 +130,7 @@ fn camera(width: f64, pixel: f64) -> Camera {
         kernel_degree: 0,
         interpolation: Interpolation::Bilinear,
         sharp: true,
+        dark_defects: true,
         farthest: FARTHEST / pixel,
     }
 }

@@ -19,6 +19,7 @@ const CAMERA: Camera = Camera {
     kernel_degree: 2,
     interpolation: Interpolation::Lanczos3,
     sharp: false,
+    dark_defects: false,
     farthest: 3.0,
 };
 /// The share of the saturation level up to which pixels respond linearly.

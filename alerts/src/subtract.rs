@@ -309,7 +309,9 @@ impl Subtraction<'_> {
             point.at = [point.at[0] + moved[0], point.at[1] + moved[1]];
         }
         let likeness = Likeness::new(|offset| science.psf.stamp(offset));
-        let scene = Scene::new(science.image.view(), &mut self.references, &likeness);
+        let judge = Some(science.image.view()).filter(|_| science.camera.dark_defects);
+        let size = science.image.dim();
+        let scene = Scene::new(size, &mut self.references, &likeness, judge);
         let old = |at: [f64; 2]| {
             let light = self.shapes.iter().zip(&turns).map(|(shape, turn)| {
                 let along = |i: usize| turn[i][0] * at[0] + turn[i][1] * at[1];
