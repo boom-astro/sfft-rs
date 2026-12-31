@@ -24,8 +24,8 @@ const LEAST: f64 = 0.5;
 pub struct Mosaic<P = f64> {
     /// NaN where the tiles so far have no value.
     pub image: Array2<P>,
-    /// The noise that neighbouring pixels share is left out of it, so that the noise of
-    /// a star's flux is right. Pixels scatter less than it says.
+    /// The noise that neighbouring pixels share is left out of it, so that the error of
+    /// a star's flux is right or up to a fifth too large. Pixels scatter less than it says.
     pub variance: Array2<P>,
     missing: Array2<f32>,
     smoothing: f64,
@@ -54,15 +54,22 @@ impl<P: Pixel> Mosaic<P> {
     ) -> Result<(), Error> {
         check_shape("the variance", variance.dim(), image.dim())?;
         check_shape("the mapping", to_tile.shape, self.image.dim())?;
-        let middle = [self.image.nrows(), self.image.ncols()].map(|n| n as f64 / 2.0);
-        let width = self.smoothing * area(to_tile, middle).sqrt();
-        if !width.is_nan() && width < LEAST {
+        let smoothing = self.smoothing;
+        if !(smoothing.is_finite() && smoothing > 0.0) {
+            let reason = format!("a smoothing of {smoothing} pixels");
+            return Err(Error::Model(reason));
+        }
+        // The tile may cover only a part of the mosaic.
+        let (ny, nx) = self.image.dim();
+        let blocks = |n: usize| (0..n).step_by(BLOCK).map(move |first| middle(first, n));
+        let places = blocks(ny).flat_map(|y| blocks(nx).map(move |x| [y, x]));
+        let smallest = places.map(|at| area(to_tile, at)).fold(f64::NAN, f64::min);
+        let width = smoothing * smallest.sqrt();
+        if width < LEAST {
             return Err(Error::Model(format!(
-                "a smoothing of {} pixels is {width:.2} pixels of a tile, less than {LEAST}",
-                self.smoothing
+                "a smoothing of {smoothing} pixels is {width:.2} pixels of a tile, less than {LEAST}"
             )));
         }
-        let smoothing = self.smoothing;
         let rows = (
             self.image.axis_iter_mut(Axis(0)),
             self.variance.axis_iter_mut(Axis(0)),
@@ -74,7 +81,7 @@ impl<P: Pixel> Mosaic<P> {
                 let mut size = f64::NAN;
                 for x in 0..out.len() {
                     if x % BLOCK == 0 {
-                        size = area(to_tile, [y as f64, (x + BLOCK / 2) as f64]);
+                        size = area(to_tile, [y as f64, middle(x, out.len())]);
                     }
                     if missing[x] == 0.0 || !size.is_finite() {
                         continue;
@@ -84,7 +91,7 @@ impl<P: Pixel> Mosaic<P> {
                     let Some(mean) = Mean::around(image, variance, at, sigma, weights) else {
                         continue;
                     };
-                    if mean.missing <= MISSING && mean.missing < missing[x] {
+                    if mean.missing < missing[x] && mean.is_known(size) {
                         missing[x] = mean.missing;
                         out[x] = P::from_value(size * mean.value);
                         out_variance[x] = P::from_value(size * mean.variance);
@@ -94,6 +101,11 @@ impl<P: Pixel> Mosaic<P> {
         );
         Ok(())
     }
+}
+
+/// The middle of the block of pixels that begins at `first`, of `n` in all.
+fn middle(first: usize, n: usize) -> f64 {
+    (first + (first + BLOCK).min(n) - 1) as f64 / 2.0
 }
 
 /// The pixels of a tile that a pixel of the mosaic covers.
@@ -108,9 +120,18 @@ struct Mean {
     variance: f64,
     /// The share of the weights on pixels that have no value or are outside.
     missing: f32,
+    /// The brightest pixel that has a value.
+    highest: f64,
 }
 
 impl Mean {
+    /// Whether what is missing cannot matter in a pixel of a size: it is a small share, and
+    /// if it is as bright as the pixels near it, as in a saturated star, less than the noise.
+    fn is_known(&self, size: f64) -> bool {
+        let light = f64::from(self.missing) * (self.highest - self.value);
+        self.missing <= MISSING && light <= (self.variance / size).sqrt()
+    }
+
     /// `None` where the image is out of reach.
     fn around<P: Pixel>(
         image: ArrayView2<P>,
@@ -140,16 +161,18 @@ impl Mean {
             }
         }
         let (mut sum, mut light, mut noise) = (0.0, 0.0, 0.0);
+        let mut highest = f64::NEG_INFINITY;
         let columns = first[1]..first[1] + weights[1].len();
         for (y, wy) in (first[0]..).zip(&weights[0]) {
             let mut row = [0.0; 3];
             let pixels = columns.clone().zip(&weights[1]);
             for (x, wx) in pixels {
                 let (v, variance) = (image[[y, x]].value(), variance[[y, x]].value());
-                if v.is_finite() && variance.is_finite() {
+                if v.is_finite() && variance.is_finite() && variance >= 0.0 {
                     row[0] += wx;
                     row[1] += wx * v;
                     row[2] += wx * variance;
+                    highest = highest.max(v);
                 }
             }
             sum += wy * row[0];
@@ -162,6 +185,7 @@ impl Mean {
             variance: noise / sum,
             // Rounding leaves less than this of a complete one.
             missing: if missing < 1e-9 { 0.0 } else { missing as f32 },
+            highest,
         })
     }
 }
@@ -287,10 +311,51 @@ mod tests {
     }
 
     #[test]
+    fn the_light_around_a_saturated_star_is_whole_or_missing() {
+        let at = [100.0, 120.0];
+        let flux = 1e4;
+        let whole = star((240, 240), at) * flux;
+        let mut tile = whole.clone();
+        tile.iter_mut()
+            .filter(|v| **v > 200.0)
+            .for_each(|v| *v = f64::NAN);
+        assert!(tile.iter().any(|v| v.is_nan()));
+        let variance = Array2::from_elem((240, 240), 0.01);
+        let map = to_tile((40, 40), 0.0);
+        let [seen, expected] = [&tile, &whole].map(|image| {
+            let mut mosaic = Mosaic::<f64>::new((40, 40), 0.7);
+            mosaic.add(image.view(), variance.view(), &map).unwrap();
+            mosaic.image
+        });
+        let left = |image: &Array2<f64>| image.iter().filter(|v| v.is_finite()).count();
+        assert!((9..80).contains(&(left(&expected) - left(&seen))));
+        for (v, expected) in seen.iter().zip(&expected) {
+            assert!(v.is_nan() || (v - expected).abs() < 0.5, "{v} {expected}");
+        }
+    }
+
+    #[test]
+    fn the_last_pixels_of_a_row_have_their_own_size() {
+        let map = Mapping::new((40, 70), |[y, x]| Some([4.0 * y, 4.0 * x + 0.01 * x * x]));
+        let tile = Array2::<f64>::ones((200, 400));
+        let mut mosaic = Mosaic::<f64>::new((40, 70), 0.7);
+        mosaic.add(tile.view(), tile.view(), &map).unwrap();
+        let size = 4.0 * (4.0 + 0.02 * 66.5);
+        assert!((mosaic.image[[20, 66]] / size - 1.0).abs() < 1e-3);
+    }
+
+    #[test]
     fn a_smoothing_smaller_than_the_pixels_of_a_tile_is_refused() {
         let tile = Array2::<f64>::ones((50, 50));
         let same = Mapping::new((50, 50), Some);
-        let mut mosaic = Mosaic::new((50, 50), 0.3);
-        assert!(mosaic.add(tile.view(), tile.view(), &same).is_err());
+        for smoothing in [0.3, 0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let mut mosaic = Mosaic::new((50, 50), smoothing);
+            assert!(mosaic.add(tile.view(), tile.view(), &same).is_err());
+        }
+        // A tile that does not reach the middle.
+        let corner = |p: [f64; 2]| (p[0] < 80.0 && p[1] < 80.0).then_some(p);
+        let mut mosaic = Mosaic::new((200, 200), 0.3);
+        let map = Mapping::new((200, 200), corner);
+        assert!(mosaic.add(tile.view(), tile.view(), &map).is_err());
     }
 }
