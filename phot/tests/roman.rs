@@ -93,6 +93,7 @@ fn image(sources: &[Source], origin: [usize; 2], shift: [f64; 2], seed: u64) -> 
             interpolation: Interpolation::Bilinear,
             sharp: true,
             dark_defects: false,
+            spikes: None,
             farthest: 5.5,
         },
         band: "F158".into(),
