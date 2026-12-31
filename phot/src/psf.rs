@@ -36,6 +36,10 @@ const REMAINS: f64 = 0.1;
 const WORSE: f64 = 1.1;
 /// All light is taken to fall within this many pixels, where the scale is 1.
 const ALL: f64 = 10.0;
+/// How far a PSF may be from the model of it, as a share of its brightness there.
+const DRIFT: f64 = 0.1;
+/// A source whose core differs more than this from the model, beyond its noise, is not a star.
+const UNLIKE: f64 = 0.15;
 
 /// Lengths in pixels suit stars up to one pixel wide, and are to be multiplied by
 /// this for others.
@@ -164,6 +168,80 @@ impl Psf {
         psf.settle(stamps, light, false)
     }
 
+    /// A model of the PSF, from its nodes.
+    pub(crate) fn from_nodes(scale: f64, nodes: Array2<f64>) -> Result<Psf, Error> {
+        let grid = Grid::new(scale);
+        if nodes.dim() != (grid.side(), grid.side()) {
+            return Err(Error::Psf("the model has another size".into()));
+        }
+        let mut psf = Psf {
+            grid,
+            nodes,
+            middle: [0.0; 2],
+        };
+        psf.middle = psf.off_center();
+        Ok(psf)
+    }
+
+    /// How many nodes a PSF has along an axis.
+    pub(crate) fn nodes_along(reach: usize, fine: usize) -> usize {
+        2 * (reach * fine + MARGIN) + 1
+    }
+
+    /// This model of the PSF, changed as far as the stars of an image ask for it, and those
+    /// stars. It holds without any.
+    pub fn adjusted(
+        self,
+        image: ArrayView2<f32>,
+        error: ArrayView2<f32>,
+        stars: &[Star],
+    ) -> (Psf, Vec<Star>) {
+        let cut = |star: &Star| Stamp::cut(image, error, star, self.reach());
+        let mut stamps: Vec<Stamp> = stars.iter().take(MOST_STARS).filter_map(cut).collect();
+        let light = self.light_within(ALL * self.grid.scale);
+        let mut psf = self.clone();
+        for _ in 0..ROUNDS / 2 {
+            stamps.par_iter_mut().for_each(|stamp| stamp.fit(&psf));
+            stamps.retain(|stamp| stamp.is_placed() && stamp.unlike(&self) < UNLIKE);
+            psf = self.moved(&stamps, &psf);
+            psf.middle = psf.off_center();
+            psf.nodes *= light / psf.light_within(ALL * self.grid.scale);
+        }
+        stamps.par_iter_mut().for_each(|stamp| stamp.fit(&psf));
+        (psf, stamps.iter().map(Stamp::star).collect())
+    }
+
+    /// The PSF near this one that fits every stamp best. The stars are where the `last` one
+    /// has them.
+    fn moved(&self, stamps: &[Stamp], last: &Psf) -> Psf {
+        let mut system = System::new(self.grid);
+        for stamp in stamps {
+            for (p, &data) in stamp.data.indexed_iter() {
+                let offset = stamp.offset(p);
+                if data.is_nan() || offset.iter().any(|o| o.abs() > self.reach() as f64 + 0.5) {
+                    continue;
+                }
+                let (value, model) = (data / stamp.flux, last.value(offset));
+                let error2 = stamp.variance[p] / stamp.flux.powi(2) + (VARIATION * model).powi(2);
+                let far = OUTLIER * OUTLIER * (error2 + (DRIFT * model).powi(2));
+                if (value - model).powi(2) <= far {
+                    system.add_pixel(offset, value - self.value(offset), 1.0 / error2);
+                }
+            }
+        }
+        let brightness: Vec<f64> = self.brightness().iter().map(|b| b * DRIFT).collect();
+        system.add_smoothness(&brightness);
+        system.add_level(&brightness);
+        let change = system.solve(&Array2::zeros(self.nodes.dim()));
+        let mut psf = Psf {
+            grid: self.grid,
+            nodes: &self.nodes + &change,
+            middle: self.middle,
+        };
+        psf.even_out();
+        psf
+    }
+
     /// The same PSF without the light of the stars' neighbours, which are among the
     /// `sources` of the image, in the order of their rows, as far as taking it out helps.
     pub fn without_neighbours(
@@ -239,12 +317,7 @@ impl Psf {
         if level && (last.is_nan() || last > WORSE * first) {
             return Err(Error::Psf("the stars fit it worse and worse".into()));
         }
-        let stars = stamps.iter().map(|stamp| Star {
-            at: [0, 1].map(|i| (stamp.first[i] as f64) + stamp.center[i]),
-            flux: stamp.flux,
-        });
-        let stars = stars.collect();
-        Ok((self, stars))
+        Ok((self, stamps.iter().map(Stamp::star).collect()))
     }
 
     /// The PSF of a source `[y, x]` pixels from the centre of the stamp's middle
@@ -575,6 +648,26 @@ impl Stamp {
         self.flux > 0.0 && self.center.iter().all(|c| near(*c))
     }
 
+    fn star(&self) -> Star {
+        Star {
+            at: [0, 1].map(|i| (self.first[i] as f64) + self.center[i]),
+            flux: self.flux,
+        }
+    }
+
+    /// Like `misfit`, without what the noise adds to it.
+    fn unlike(&self, psf: &Psf) -> f64 {
+        let mut all = 0.0;
+        let mut off = 0.0;
+        for p in self.core(psf.grid) {
+            let model = psf.value(self.offset(p));
+            let own = (self.data[p] / self.flux - model).powi(2);
+            off += own - self.variance[p] / self.flux.powi(2);
+            all += model * model;
+        }
+        (off / all).max(0.0).sqrt()
+    }
+
     /// The difference from the PSF in the core, as a share of the PSF.
     fn misfit(&self, psf: &Psf) -> f64 {
         let (mut off, mut all) = (0.0, 0.0);
@@ -643,6 +736,16 @@ impl System {
                     }
                 }
             }
+        }
+    }
+
+    /// Asks the nodes themselves to be small next to the PSF.
+    fn add_level(&mut self, brightness: &[f64]) {
+        let side = self.grid.side();
+        for (node, row) in self.matrix.iter_mut().enumerate() {
+            let r = self.grid.distance((node / side, node % side));
+            let scale = brightness[(r.round() as usize).min(brightness.len() - 1)];
+            row[24] += scale.powi(-2);
         }
     }
 
@@ -896,7 +999,7 @@ mod tests {
         let sources = crate::find_sources(image.view(), 1.0, SHARP);
         assert!(crate::stars::are_crowded(&sources, image.len(), SHARP));
         let view = image.view();
-        let stars = crate::find_stars(view, 1.0, &sources, SHARP);
+        let stars = crate::find_stars(view, 1.0, &sources, SHARP, None);
         let (crowded, _) = Psf::from_stars(view, error.view(), &stars, SHARP, Light::All).unwrap();
         let mut plenty = crate::stars::find_plenty(view, 1.0, &sources, SHARP);
         // Fits can move stars this near the edges.

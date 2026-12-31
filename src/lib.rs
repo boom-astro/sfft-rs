@@ -64,7 +64,8 @@ pub use fit::{Noise, Solution};
 pub use fits::{Fits, Header};
 pub use model::{Model, Regularization, Scaling};
 pub use pair::{
-    Changes, Exposure, MatchedPair, PairDifference, match_pair, residual, residuals, subtract_pair,
+    Changes, Exposure, MatchedPair, PairDifference, match_calibrated_pair, match_pair, residual,
+    residuals, subtract_pair,
 };
 pub use pixel::Pixel;
 pub use sources::{Selection, find_sources, grow};

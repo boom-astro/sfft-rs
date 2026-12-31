@@ -32,6 +32,23 @@ pub struct Solution {
     iterations: usize,
 }
 
+impl Solution {
+    /// That a reference looks like the science image as it is.
+    pub(crate) fn unchanged(model: &Model, shape: [usize; 2]) -> Solution {
+        let order = model.unknowns();
+        let mut unknowns = vec![0.0; order.len()];
+        unknowns[order.n_pixels()] = 1.0;
+        Solution {
+            model: model.clone(),
+            shape,
+            grid: shape.map(|n| fast_size(n + 2 * model.half_width)),
+            unknowns,
+            scale_covariance: None,
+            iterations: 0,
+        }
+    }
+}
+
 impl Model {
     /// Fits the model over the pixels of nonzero weight, by weighted least
     /// squares.

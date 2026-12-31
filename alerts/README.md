@@ -73,6 +73,8 @@ skydiff-alerts alerts store.sqlite alerts                      # write what was 
 
 Only `measure` takes long, and its jobs do not depend on each other. [`osg`](osg) runs them on HTCondor. Each needs about 2 GB of images, which it gets from the archive. `batch` measures a list of jobs, several at a time, and goes on where it was if it is started again.
 
+`measure` also takes exposures of JWST's NIRCam, by the paths of their files (`*_cal.fits`). The search of the archive and the model that scores detections are for Roman alone. Where only two older images of NIRCam cover a place and disagree, the new one decides, as bad pixels can be dark there; a source that is already in one of the two is then missed.
+
 `alerts` with `--each` writes one message per file in a folder for each day, as [BOOM](https://github.com/boom-astro/boom) reads them.
 
 ## A large part of the sky
