@@ -1092,57 +1092,6 @@ impl Sample {
     }
 }
 
-/// Solves a 4x4 symmetric positive definite system (lower triangle in column-major
-/// order) on the stack, falling back to `Factor` if nearly indefinite.
-fn solve_4x4(matrix: &[f64; 16], rhs: &[f64; 4]) -> Result<[f64; 4], Error> {
-    let mut scale = [0.0; 4];
-    for i in 0..4 {
-        let d = matrix[i * 4 + i];
-        if !(d > 0.0 && d.is_finite()) {
-            return Err(Error::Singular);
-        }
-        scale[i] = 1.0 / d.sqrt();
-    }
-    let mut l = [[0.0; 4]; 4];
-    for i in 0..4 {
-        for j in 0..=i {
-            let mut sum = matrix[j * 4 + i] * scale[i] * scale[j];
-            for (lik, ljk) in l[i][..j].iter().zip(&l[j][..j]) {
-                sum -= lik * ljk;
-            }
-            if i == j {
-                if sum <= 1e-12 {
-                    let solved = Factor::new(matrix.to_vec(), 4)?.solve(rhs);
-                    return Ok([solved[0], solved[1], solved[2], solved[3]]);
-                }
-                l[i][i] = sum.sqrt();
-            } else {
-                l[i][j] = sum / l[j][j];
-            }
-        }
-    }
-    let mut y = [0.0; 4];
-    for i in 0..4 {
-        let mut sum = rhs[i] * scale[i];
-        for k in 0..i {
-            sum -= l[i][k] * y[k];
-        }
-        y[i] = sum / l[i][i];
-    }
-    let mut x = [0.0; 4];
-    for i in (0..4).rev() {
-        let mut sum = y[i];
-        for k in i + 1..4 {
-            sum -= l[k][i] * x[k];
-        }
-        x[i] = sum / l[i][i];
-    }
-    for i in 0..4 {
-        x[i] *= scale[i];
-    }
-    Ok(x)
-}
-
 /// The scale, background and slopes that fit the samples best, by Tukey's biweight,
 /// and the number of samples that are not too far off.
 fn solve(samples: &[Sample]) -> Result<([f64; 4], usize), Error> {
@@ -1150,10 +1099,17 @@ fn solve(samples: &[Sample]) -> Result<([f64; 4], usize), Error> {
         return Err(Error::Singular);
     }
     // From the median, which a few bright sources that changed do not pull.
-    let (sum_sci, sum_ref) = samples
-        .par_iter()
-        .map(|s| (s.science, s.reference))
-        .reduce(|| (0.0, 0.0), |(a0, b0), (a1, b1)| (a0 + a1, b0 + b1));
+    let pair_partials: Vec<(f64, f64)> = samples
+        .par_chunks(8192)
+        .map(|chunk| {
+            chunk
+                .iter()
+                .fold((0.0, 0.0), |(a, b), s| (a + s.science, b + s.reference))
+        })
+        .collect();
+    let (sum_sci, sum_ref) = pair_partials
+        .into_iter()
+        .fold((0.0, 0.0), |(a0, b0), (a1, b1)| (a0 + a1, b0 + b1));
     let about = sum_sci / sum_ref;
     let mut ratios: Vec<f64> = samples
         .par_iter()
@@ -1183,7 +1139,7 @@ fn solve(samples: &[Sample]) -> Result<([f64; 4], usize), Error> {
         let usual = median(&mut scratch).unwrap_or(0.0);
         let most = (CLIP * 1.4826 * usual).max(f64::MIN_POSITIVE);
         let inv_most = 1.0 / most;
-        let (matrix, sums, kept_cur) = samples
+        let partials: Vec<([f64; 16], [f64; 4], usize)> = samples
             .par_chunks(8192)
             .zip(off.par_chunks(8192))
             .map(|(s_chunk, o_chunk)| {
@@ -1209,28 +1165,54 @@ fn solve(samples: &[Sample]) -> Result<([f64; 4], usize), Error> {
                 }
                 (m, b, k)
             })
-            .reduce(
-                || ([0.0; 16], [0.0; 4], 0usize),
-                |(mut m0, mut b0, k0), (m1, b1, k1)| {
-                    for i in 0..16 {
-                        m0[i] += m1[i];
-                    }
-                    for i in 0..4 {
-                        b0[i] += b1[i];
-                    }
-                    (m0, b0, k0 + k1)
-                },
-            );
+            .collect();
+        let (mut matrix, mut sums, mut kept_cur) = ([0.0; 16], [0.0; 4], 0usize);
+        for (m, b, k) in partials {
+            for i in 0..16 {
+                matrix[i] += m[i];
+            }
+            for i in 0..4 {
+                sums[i] += b[i];
+            }
+            kept_cur += k;
+        }
         kept = kept_cur;
-        let found = solve_4x4(&matrix, &sums)?;
+        let found = Factor::new(matrix.to_vec(), 4)?.solve(&sums);
         if !(found[0] > 0.0 && found.iter().all(|v| v.is_finite())) {
             return Err(Error::Singular);
         }
         let settled = (found[0] / x[0] - 1.0).abs() < SETTLED;
-        x = found;
+        x = [found[0], found[1], found[2], found[3]];
         if settled {
             break;
         }
     }
     Ok((x, kept))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn solve_is_repeatable() {
+        let samples: Vec<Sample> = (0..20_000usize)
+            .map(|i| {
+                let reference = ((i * 17) % 1000) as f64 + 50.0;
+                let dy = (((i * 13) % 97) as f64 - 48.0) * 0.2;
+                let dx = (((i * 29) % 89) as f64 - 44.0) * 0.2;
+                let noise = (((i * 7) % 19) as f64 - 9.0) * 0.05;
+                Sample {
+                    science: 1.2 * reference + 3.5 + 0.15 * dy - 0.1 * dx + noise,
+                    reference,
+                    slope: [dy, dx],
+                    variances: [100.0, 80.0],
+                }
+            })
+            .collect();
+        let first = solve(&samples).unwrap();
+        for _ in 0..4 {
+            assert_eq!(solve(&samples).unwrap(), first);
+        }
+    }
 }
