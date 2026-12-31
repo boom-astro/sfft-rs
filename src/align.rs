@@ -40,6 +40,12 @@ impl Interpolation {
     }
 }
 
+/// The six Lanczos-3 weights for fractional offset `t` in `[0, 1)`.
+#[inline]
+pub(crate) fn lanczos_weights(t: f64) -> [f64; 6] {
+    lanczos(&[t]).map(|[w]| w)
+}
+
 /// The weights of the six pixels around each position `t` past the third.
 #[inline(always)]
 fn lanczos<const N: usize>(t: &[f64; N]) -> [[f64; N]; 6] {
