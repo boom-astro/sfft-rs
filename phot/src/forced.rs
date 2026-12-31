@@ -44,6 +44,8 @@ const CENTRED: f64 = 10.0;
 const HOST: f64 = 1.5;
 /// How far a star may be from where it was found, or from the source to be the source.
 const CLOSE: f64 = 1.0;
+/// How far a nucleus may be from the position asked for.
+const NUCLEUS: f64 = 3.0;
 /// The error of a flux next to the same light in another image, that of a star or a galaxy.
 const INEXACT: f64 = 0.02;
 
@@ -91,18 +93,30 @@ pub struct LightCurve {
     pub detected: bool,
 }
 
+/// What the position asked for is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Aim {
+    /// Close to the source.
+    Near,
+    /// The source's own, found in another filter.
+    Known,
+    /// That of an AGN, which is at the brightest light of the templates within three pixels.
+    Nucleus,
+}
+
 /// Measures a source at a position, `[right ascension, declination]` in degrees,
 /// in every exposure, against templates of the same band.
 ///
 /// The position is on the coordinates of the first template that shows the same
 /// sky as the exposures; the stars tell where that is on each exposure. A source
 /// that is well detected is measured where it is, and another at the star of the
-/// templates that is next to it, unless its position is `known`.
+/// templates that is next to it, unless its position is known. A nucleus is measured
+/// where the templates show it.
 pub fn light_curve(
     exposures: &[Exposure],
     templates: &[Exposure],
     position: [f64; 2],
-    known: bool,
+    aim: Aim,
 ) -> LightCurve {
     let ties: Vec<Vec<Option<Tie>>> = exposures
         .iter()
@@ -127,6 +141,17 @@ pub fn light_curve(
         };
     };
     let frame = trusted[best];
+    let nucleus = |j: usize| {
+        let (template, there) = (&templates[j], shift(&templates[frame], &templates[j])?);
+        let near = moved(template.wcs.pixel(position)?, there);
+        let at = Around::of(template, &template.image, near).nucleus(&template.psf, near)?;
+        Some(template.wcs.sky([at[0] - there[0], at[1] - there[1]]))
+    };
+    let first = std::iter::once(frame).chain(trusted.iter().copied());
+    let nucleus = (aim == Aim::Nucleus)
+        .then(|| first.into_iter().find_map(nucleus))
+        .flatten();
+    let (asked, position) = (position, nucleus.unwrap_or(position));
     // An exposure that cannot be compared with that one can be with another.
     let through = |i: usize| {
         let on = &exposures[i];
@@ -178,13 +203,14 @@ pub fn light_curve(
         let is_there = flux.is_none_or(|(flux, error)| flux >= CENTRED * error);
         is_there.then(|| placed.sky(at))
     });
+    let found = found.filter(|_| nucleus.is_none());
     let detected = found.is_some();
-    let found = found.or_else(|| {
+    let found = found.or(nucleus).or_else(|| {
         let stars = measured.iter().filter_map(|placed| placed.star(position));
         let nearest = stars.min_by(|a, b| a.1.total_cmp(&b.1));
-        nearest.filter(|_| !known).map(|star| star.0)
+        nearest.filter(|_| aim != Aim::Known).map(|star| star.0)
     });
-    let offset = found.map(|found| separation(unit_vector(found), unit_vector(position)));
+    let offset = found.map(|found| separation(unit_vector(found), unit_vector(asked)));
     let position = found.unwrap_or(position);
     LightCurve {
         points: measured
@@ -647,6 +673,13 @@ impl Around {
         }
         let (flux, error) = (top / bottom, noise.sqrt() / bottom);
         (flux.is_finite() && error > 0.0).then_some((flux, error))
+    }
+
+    /// Where the brightest source within some pixels is, if there is one.
+    fn nucleus(&self, psf: &Psf, near: [f64; 2]) -> Option<[f64; 2]> {
+        let at = self.center(psf, near, NUCLEUS * self.wide)?;
+        let (flux, error) = self.flux(psf, at)?;
+        (flux > CENTRED * error).then_some(at)
     }
 
     /// The position and the flux of the star or nucleus at a position, without the light
