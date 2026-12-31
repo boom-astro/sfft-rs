@@ -332,3 +332,37 @@ fn a_faint_transient_next_to_a_star_is_measured_where_it_is_known_to_be() {
     assert!((known - 180.0).abs() < 9.0, "{known}");
     assert!(unknown < 0.8 * 180.0, "{unknown}");
 }
+
+#[test]
+fn a_spike_that_turns_does_not_spoil_the_match() {
+    // Too faint for the kernel, and not for the PSF.
+    let faint: Vec<Source> = stars(7).iter().map(|s| (s.0, 80.0 * s.1.ln())).collect();
+    let on = wcs([1700, 1700]);
+    let (at, bright) = (on.sky([320.3, 319.6]), on.sky([320.0, 440.0]));
+    let seen = |flux: f64, origin, angle: f64, seed| {
+        let sources = [faint.as_slice(), &[(at, flux)]].concat();
+        let mut image = image(&sources, origin, [0.0; 2], seed);
+        let from = wcs(origin).pixel(bright).unwrap();
+        for ((y, x), v) in image.data.indexed_iter_mut() {
+            let [y, x] = [y as f64 - from[0], x as f64 - from[1]];
+            let across = y * angle.cos() - x * angle.sin();
+            let light = 3.0 * (-0.5 * (across / 2.0).powi(2)).exp();
+            *v += if y.hypot(x) < 100.0 {
+                light as f32
+            } else {
+                0.0
+            };
+        }
+        Exposure::new(image, at).unwrap()
+    };
+    let exposures = [
+        seen(1500.0, [1712, 1691], 0.0, 61),
+        seen(1000.0, [1695, 1704], 0.1, 62),
+    ];
+    let templates = [seen(1000.0, [1706, 1698], 1.2, 63)];
+    let curve = light_curve(&exposures, &templates, at, Aim::Known);
+    for (point, change) in curve.points.iter().zip([500.0, 0.0]) {
+        let point = point.as_ref().unwrap();
+        assert!((point.flux - change).abs() < 3.0 * point.error, "{point:?}");
+    }
+}
