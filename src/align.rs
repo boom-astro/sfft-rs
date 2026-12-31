@@ -40,6 +40,12 @@ impl Interpolation {
     }
 }
 
+/// The six Lanczos-3 weights for fractional offset `t` in `[0, 1)`.
+#[inline]
+pub(crate) fn lanczos_weights(t: f64) -> [f64; 6] {
+    lanczos(&[t]).map(|[w]| w)
+}
+
 /// The weights of the six pixels around each position `t` past the third.
 #[inline(always)]
 fn lanczos<const N: usize>(t: &[f64; N]) -> [[f64; N]; 6] {
@@ -346,6 +352,7 @@ enum Sampler<'a, P> {
     Lanczos3 {
         image: ArrayView2<'a, P>,
         filled: CowArray<'a, P, Ix2>,
+        has_nan: bool,
     },
 }
 
@@ -353,10 +360,15 @@ impl<'a, P: Pixel> Sampler<'a, P> {
     fn new(image: ArrayView2<'a, P>, interpolation: Interpolation) -> Self {
         match interpolation {
             Interpolation::Bilinear => Sampler::Bilinear(image),
-            Interpolation::Lanczos3 => Sampler::Lanczos3 {
-                image,
-                filled: fill(image, 3),
-            },
+            Interpolation::Lanczos3 => {
+                let filled = fill(image, 3);
+                let has_nan = filled.is_owned();
+                Sampler::Lanczos3 {
+                    image,
+                    filled,
+                    has_nan,
+                }
+            }
         }
     }
 
@@ -364,8 +376,12 @@ impl<'a, P: Pixel> Sampler<'a, P> {
         let out = contiguous(&mut out);
         match self {
             Sampler::Bilinear(image) => bilinear_row(*image, places, out),
-            Sampler::Lanczos3 { image, filled } => {
-                lanczos_row(*image, filled.view(), places, out);
+            Sampler::Lanczos3 {
+                image,
+                filled,
+                has_nan,
+            } => {
+                lanczos_row(*image, filled.view(), *has_nan, places, out);
             }
         }
     }
@@ -405,9 +421,14 @@ fn bilinear_row[P: Pixel](image: ArrayView2<P>, places: &[Place], out: &mut [P])
 fn lanczos_row[P: Pixel](
     image: ArrayView2<P>,
     filled: ArrayView2<P>,
+    has_nan: bool,
     places: &[Place],
     out: &mut [P],
 ) {
+    let dim = image.dim();
+    let img_pixels = image.as_slice();
+    let filled_pixels = filled.as_slice();
+    let nx = filled.ncols();
     for (out, places) in out.chunks_mut(BLOCK).zip(places.chunks(BLOCK)) {
         let mut past = [[0.0; BLOCK]; 2];
         for (p, place) in places.iter().enumerate() {
@@ -416,10 +437,31 @@ fn lanczos_row[P: Pixel](
         }
         let weights = [lanczos(&past[0]), lanczos(&past[1])];
         for (p, (out, place)) in out.iter_mut().zip(places).enumerate() {
-            *out = P::from_value(if place.bilinear(&image, P::value).is_nan() {
+            let missing = if !has_nan {
+                if place.first(dim, 2, 0).is_some() {
+                    false
+                } else {
+                    place.bilinear(&image, P::value).is_nan()
+                }
+            } else if let (Some([y, x]), Some(pixels)) = (place.first(dim, 2, 0), img_pixels) {
+                let r0 = y * nx + x;
+                let r1 = r0 + nx;
+                let sum = pixels[r0].value()
+                    + pixels[r0 + 1].value()
+                    + pixels[r1].value()
+                    + pixels[r1 + 1].value();
+                if sum.is_finite() {
+                    false
+                } else {
+                    place.bilinear(&image, P::value).is_nan()
+                }
+            } else {
+                place.bilinear(&image, P::value).is_nan()
+            };
+            *out = P::from_value(if missing {
                 f64::NAN
             } else {
-                place.lanczos(&filled, &weights, p)
+                place.lanczos(&filled, filled_pixels, nx, &weights, p)
             });
         }
     }
@@ -513,22 +555,42 @@ impl Place {
     fn lanczos<P: Pixel>(
         &self,
         image: &ArrayView2<P>,
+        pixels: Option<&[P]>,
+        nx: usize,
         weights: &[[[f64; BLOCK]; 6]; 2],
         p: usize,
     ) -> f64 {
-        let (Some([y, x]), Some(pixels)) = (self.first(image.dim(), 6, 2), image.as_slice()) else {
+        let (Some([y, x]), Some(pixels)) = (self.first(image.dim(), 6, 2), pixels) else {
             return self.lanczos_at_edge(image);
         };
-        let mut columns = [0.0; 6];
-        for (i, wy) in weights[0].iter().enumerate() {
-            let row = &pixels[(y + i) * image.ncols() + x..][..6];
-            for (column, v) in columns.iter_mut().zip(row) {
-                *column += wy[p] * v.value();
+        let wy = [
+            weights[0][0][p],
+            weights[0][1][p],
+            weights[0][2][p],
+            weights[0][3][p],
+            weights[0][4][p],
+            weights[0][5][p],
+        ];
+        let wx = [
+            weights[1][0][p],
+            weights[1][1][p],
+            weights[1][2][p],
+            weights[1][3][p],
+            weights[1][4][p],
+            weights[1][5][p],
+        ];
+        let mut columns = [0.0f64; 6];
+        let mut base = y * nx + x;
+        for w in wy {
+            let row = &pixels[base..base + 6];
+            for j in 0..6 {
+                columns[j] += w * row[j].value();
             }
+            base += nx;
         }
         let mut sum = 0.0;
-        for (column, wx) in columns.iter().zip(&weights[1]) {
-            sum += column * wx[p];
+        for j in 0..6 {
+            sum += columns[j] * wx[j];
         }
         sum
     }

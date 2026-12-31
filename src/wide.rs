@@ -11,8 +11,8 @@ macro_rules! with_avx2 {
             fn narrow $(<$($generic)*>)? ($($arg: $type),*) $(-> $out)? $body
 
             #[cfg(target_arch = "x86_64")]
-            if is_x86_feature_detected!("avx2") {
-                #[target_feature(enable = "avx2")]
+            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                #[target_feature(enable = "avx2,fma")]
                 fn wide $(<$($generic)*>)? ($($arg: $type),*) $(-> $out)? {
                     narrow($($arg),*)
                 }

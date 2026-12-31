@@ -1,4 +1,4 @@
-use ndarray::{Array1, Array2, ArrayView2, Axis, s};
+use ndarray::{Array1, Array2, ArrayView2, ArrayViewMut2, Axis};
 use serde::Deserialize;
 
 use crate::{Cutouts, Error};
@@ -77,55 +77,121 @@ impl Network {
         if cutouts.side != self.side {
             return None;
         }
-        let light = |v: &f32| match (v / noise as f32).asinh() / SCALE {
-            v if v.is_finite() => v,
-            _ => 0.0,
-        };
+        let inv_noise = 1.0 / noise as f32;
         let mut side = self.side;
-        let values = cutouts.values.iter().map(light).collect();
-        let mut image = Array2::from_shape_vec((3, side * side), values).ok()?;
-        for (i, Layer(weights, plus)) in self.convolutions.iter().enumerate() {
-            image = weights.dot(&around(image.view(), side));
-            for (mut row, plus) in image.outer_iter_mut().zip(plus) {
-                row.mapv_inplace(|v| bend(v + plus));
-            }
-            if self.pools.contains(&i) {
-                (image, side) = (largest(image.view(), side), side / 2);
-            }
-        }
-        let middle = side / 2 * side + side / 2;
-        let mut seen = image.mean_axis(Axis(1))?.to_vec();
-        seen.extend(image.column(middle));
-
-        let mut known: Vec<f32> = features
+        let mut channels = 3usize;
+        let mut buf_a: Vec<f32> = cutouts
+            .values
             .iter()
-            .map(|v| {
-                if v.is_finite() {
-                    v.abs().ln_1p().copysign(*v)
-                } else {
-                    0.0
-                }
+            .map(|&v| {
+                let y = (v * inv_noise).asinh() / SCALE;
+                if y.is_finite() { y } else { 0.0 }
             })
             .collect();
-        known.push(f32::from(u8::from(features.iter().any(|v| !v.is_finite()))));
-        let known = &Array1::from(known) * &self.scales.row(0) + self.scales.row(1);
-        let known = self
-            .features
-            .iter()
-            .fold(known, |x, layer| layer.of(&x).mapv(bend));
-        seen.extend(known);
+        if buf_a.len() != channels * side * side {
+            return None;
+        }
+        let mut col_buf: Vec<f32> = Vec::new();
+        let mut buf_b: Vec<f32> = Vec::new();
+        for (i, Layer(weights, plus)) in self.convolutions.iter().enumerate() {
+            let pixels = side * side;
+            let col_rows = 9 * channels;
+            col_buf.clear();
+            col_buf.resize(col_rows * pixels, 0.0);
+            around_into(&buf_a, channels, side, &mut col_buf);
+            let out_ch = weights.nrows();
+            buf_b.resize(out_ch * pixels, 0.0);
+            let col_view = ArrayView2::from_shape((col_rows, pixels), &col_buf).ok()?;
+            let mut out_view = ArrayViewMut2::from_shape((out_ch, pixels), &mut buf_b).ok()?;
+            ndarray::linalg::general_mat_mul(1.0, weights, &col_view, 0.0, &mut out_view);
+            let plus_slice = plus.as_slice().expect("contiguous bias");
+            for (row, &bias) in buf_b.chunks_exact_mut(pixels).zip(plus_slice) {
+                for v in row {
+                    *v = bend(*v + bias);
+                }
+            }
+            std::mem::swap(&mut buf_a, &mut buf_b);
+            channels = out_ch;
+            if self.pools.contains(&i) {
+                let half = side / 2;
+                buf_b.resize(channels * half * half, 0.0);
+                largest_into(&buf_a, channels, side, &mut buf_b);
+                std::mem::swap(&mut buf_a, &mut buf_b);
+                side = half;
+            }
+        }
+        let pixels = side * side;
+        if pixels == 0 {
+            return None;
+        }
+        let middle = side / 2 * side + side / 2;
+        let inv_pixels = 1.0 / pixels as f32;
+        let mut seen = Vec::with_capacity(2 * channels + 64);
+        for row in buf_a.chunks_exact(pixels) {
+            seen.push(row.iter().copied().sum::<f32>() * inv_pixels);
+        }
+        for row in buf_a.chunks_exact(pixels) {
+            seen.push(row[middle]);
+        }
+
+        let s0 = self.scales.row(0);
+        let s1 = self.scales.row(1);
+        let mut known_a = Vec::with_capacity(features.len() + 1);
+        let mut any_nan = false;
+        for (i, &v) in features.iter().enumerate() {
+            let x = if v.is_finite() {
+                v.abs().ln_1p().copysign(v)
+            } else {
+                any_nan = true;
+                0.0
+            };
+            known_a.push(x * s0[i] + s1[i]);
+        }
+        let flag = f32::from(u8::from(any_nan));
+        known_a.push(flag * s0[features.len()] + s1[features.len()]);
+        let mut known_b = Vec::new();
+        for layer in &self.features {
+            layer.apply_bend(&known_a, &mut known_b);
+            std::mem::swap(&mut known_a, &mut known_b);
+        }
+        seen.extend_from_slice(&known_a);
 
         let (end, before) = self.last.split_last()?;
-        let x = before
-            .iter()
-            .fold(Array1::from(seen), |x, layer| layer.of(&x).mapv(bend));
-        Some(f64::from(end.of(&x)[0]))
+        let mut x_a = seen;
+        let mut x_b = Vec::new();
+        for layer in before {
+            layer.apply_bend(&x_a, &mut x_b);
+            std::mem::swap(&mut x_a, &mut x_b);
+        }
+        let mut out = Vec::new();
+        end.apply_linear(&x_a, &mut out);
+        Some(f64::from(out[0]))
     }
 }
 
 impl Layer {
-    fn of(&self, x: &Array1<f32>) -> Array1<f32> {
-        self.0.dot(x) + &self.1
+    fn apply_linear(&self, x: &[f32], out: &mut Vec<f32>) {
+        let cols = self.0.ncols();
+        let weights = self.0.as_slice().expect("contiguous layer weights");
+        let bias = self.1.as_slice().expect("contiguous layer bias");
+        out.clear();
+        out.reserve(bias.len());
+        for (row, &b) in weights.chunks_exact(cols).zip(bias) {
+            let sum: f32 = row.iter().zip(x).map(|(&w, &v)| w * v).sum();
+            out.push(sum + b);
+        }
+    }
+
+    fn apply_bend(&self, x: &[f32], out: &mut Vec<f32>) {
+        let cols = self.0.ncols();
+        let weights = self.0.as_slice().expect("contiguous layer weights");
+        let bias = self.1.as_slice().expect("contiguous layer bias");
+        out.clear();
+        out.reserve(bias.len());
+        for (row, &b) in weights.chunks_exact(cols).zip(bias) {
+            let sum: f32 = row.iter().zip(x).map(|(&w, &v)| w * v).sum();
+            out.push(bend(sum + b));
+        }
     }
 }
 
@@ -134,34 +200,72 @@ fn bend(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
 
-/// For each pixel, those of the 3×3 around it in all layers of an image, zero outside.
-fn around(image: ArrayView2<f32>, side: usize) -> Array2<f32> {
-    let mut out = Array2::zeros((9 * image.nrows(), side * side));
-    for (i, mut row) in out.outer_iter_mut().enumerate() {
-        let (layer, dy, dx) = (i / 9, i % 9 / 3, i % 3);
-        let from = image.row(layer);
-        let ends = |d: usize| (usize::from(d == 0), side - usize::from(d == 2));
-        let ((top, bottom), (left, right)) = (ends(dy), ends(dx));
-        for y in top..bottom {
-            let there = (y + dy - 1) * side;
-            row.slice_mut(s![y * side + left..y * side + right])
-                .assign(&from.slice(s![there + left + dx - 1..there + right + dx - 1]));
+/// Writes the 3×3 im2col expansion of `image` (`channels × side²`) into a zeroed `out`.
+fn around_into(image: &[f32], channels: usize, side: usize, out: &mut [f32]) {
+    let pixels = side * side;
+    for layer in 0..channels {
+        let src = &image[layer * pixels..(layer + 1) * pixels];
+        for dy in 0..3 {
+            let top = usize::from(dy == 0);
+            let bottom = side - usize::from(dy == 2);
+            for dx in 0..3 {
+                let left = usize::from(dx == 0);
+                let right = side - usize::from(dx == 2);
+                let dst = &mut out[(layer * 9 + dy * 3 + dx) * pixels..][..pixels];
+                let len = right - left;
+                for y in top..bottom {
+                    let src_off = (y + dy - 1) * side + left + dx - 1;
+                    let dst_off = y * side + left;
+                    dst[dst_off..dst_off + len].copy_from_slice(&src[src_off..src_off + len]);
+                }
+            }
         }
     }
-    out
 }
 
-/// The largest of each 2×2 pixels.
+/// Writes the 2×2 max-pooled image into `out`.
+fn largest_into(image: &[f32], channels: usize, side: usize, out: &mut [f32]) {
+    let half = side / 2;
+    let in_pixels = side * side;
+    let out_pixels = half * half;
+    for layer in 0..channels {
+        let src = &image[layer * in_pixels..(layer + 1) * in_pixels];
+        let dst = &mut out[layer * out_pixels..(layer + 1) * out_pixels];
+        for y in 0..half {
+            let r0 = &src[2 * y * side..];
+            let r1 = &src[(2 * y + 1) * side..];
+            let out_row = &mut dst[y * half..(y + 1) * half];
+            for (x, out_px) in out_row.iter_mut().enumerate() {
+                let x2 = 2 * x;
+                *out_px = r0[x2].max(r0[x2 + 1]).max(r1[x2]).max(r1[x2 + 1]);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn around(image: ArrayView2<f32>, side: usize) -> Array2<f32> {
+    let mut out = vec![0.0; 9 * image.nrows() * side * side];
+    around_into(
+        image.as_slice().expect("contiguous test image"),
+        image.nrows(),
+        side,
+        &mut out,
+    );
+    Array2::from_shape_vec((9 * image.nrows(), side * side), out).unwrap()
+}
+
+#[cfg(test)]
 fn largest(image: ArrayView2<f32>, side: usize) -> Array2<f32> {
     let half = side / 2;
-    Array2::from_shape_fn((image.nrows(), half * half), |(layer, p)| {
-        let at = p / half * 2 * side + p % half * 2;
-        let row = image.row(layer);
-        [at, at + 1, at + side, at + side + 1]
-            .map(|p| row[p])
-            .into_iter()
-            .fold(f32::MIN, f32::max)
-    })
+    let mut out = vec![0.0; image.nrows() * half * half];
+    largest_into(
+        image.as_slice().expect("contiguous test image"),
+        image.nrows(),
+        side,
+        &mut out,
+    );
+    Array2::from_shape_vec((image.nrows(), half * half), out).unwrap()
 }
 
 #[cfg(test)]

@@ -5,9 +5,9 @@ use rayon::prelude::*;
 
 use crate::fourier::fast_size;
 use crate::model::{Penalty, Unknown};
-#[cfg(feature = "cuda")]
-use crate::system::WeightedNormal;
-use crate::system::{Factor, System, conjugate_gradients, multiply, symmetric_product};
+use crate::system::{
+    Factor, System, WeightedNormal, conjugate_gradients, multiply, symmetric_product,
+};
 use crate::wide::with_avx2;
 use crate::{Error, Model, Pixel};
 
@@ -142,7 +142,6 @@ impl Model {
 
     /// The solution from the sums over all `total` pixels of the fit; `None` when
     /// they are so close to singular that their rounding errors matter.
-    #[cfg(feature = "cuda")]
     pub(crate) fn fit_sums(
         &self,
         system: &System,
@@ -337,10 +336,19 @@ fn check_image<P: Pixel>(
     Ok(())
 }
 
+fn is_finite<P: Pixel>(image: ArrayView2<P>) -> bool {
+    match image.as_slice() {
+        Some(slice) => slice.par_chunks(16384).all(slice_is_finite),
+        None => image
+            .iter()
+            .fold(true, |finite, v| finite & v.value().is_finite()),
+    }
+}
+
 with_avx2! {
-fn is_finite[P: Pixel](image: ArrayView2<P>) -> bool {
+fn slice_is_finite[P: Pixel](slice: &[P]) -> bool {
     // To the end, because stopping early takes looking at one pixel at a time.
-    image.iter().fold(true, |finite, v| finite & v.value().is_finite())
+    slice.iter().fold(true, |finite, v| finite & v.value().is_finite())
 }
 }
 
@@ -352,6 +360,26 @@ impl Solution {
     /// Iterations of the weighted fit; zero for a fit solved directly.
     pub fn iterations(&self) -> usize {
         self.iterations
+    }
+
+    /// [`subtract`](Self::subtract) reusing an already constructed [`System`] on
+    /// images already verified to be finite.
+    pub(crate) fn subtract_with_system<P: Pixel>(
+        &self,
+        system: &System,
+        reference: ArrayView2<P>,
+        science: ArrayView2<P>,
+    ) -> Array2<P> {
+        let mut out = if system.is_small() {
+            system.evaluate_directly(reference, &self.unknowns)
+        } else {
+            let planes = system.planes(reference);
+            system.evaluate(&planes, &self.unknowns).mapv(P::from_value)
+        };
+        Zip::from(&mut out)
+            .and(science)
+            .par_for_each(|out, s| *out = P::from_value(s.value() - out.value()));
+        out
     }
 
     /// The science image minus the matched reference and the background.

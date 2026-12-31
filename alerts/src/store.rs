@@ -109,7 +109,7 @@ pub struct Area {
 
 impl Area {
     /// Whether a position is in the area or at most `more` degrees from it.
-    fn holds(&self, [ra, dec]: [f64; 2], more: f64) -> bool {
+    pub fn holds(&self, [ra, dec]: [f64; 2], more: f64) -> bool {
         let half = (self.ra[1] - self.ra[0]).rem_euclid(360.0) / 2.0;
         let off = (ra - self.ra[0] - half + 540.0).rem_euclid(360.0) - 180.0;
         let width = half + more / dec.to_radians().cos().max(1e-6);
@@ -542,6 +542,41 @@ impl Store {
         Ok(image.optional()?)
     }
 
+    /// The bands that it has images of.
+    pub fn bands(&self) -> Result<Vec<String>, Error> {
+        let mut ask = self
+            .db
+            .prepare("SELECT DISTINCT band FROM images ORDER BY band")?;
+        let rows = ask.query_map([], |row| row.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The images of a band after one time and up to another (MJD), in their order.
+    pub fn taken(&self, band: &str, [after, end]: [f64; 2]) -> Result<Vec<Stored>, Error> {
+        let sql = format!(
+            "SELECT {IMAGE} FROM images i
+             WHERE i.band = ?1 AND i.mjd > ?2 AND i.mjd <= ?3 ORDER BY i.mjd, i.id"
+        );
+        let mut ask = self.db.prepare(&sql)?;
+        let rows = ask.query_map(params![band, after, end], |row| stored(row, 0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The best total score of what is detected at a place in images of a band after one
+    /// time and up to another (MJD); 0 if nothing is.
+    pub fn known(&self, sky: [f64; 2], band: &str, [after, end]: [f64; 2]) -> Result<f64, Error> {
+        let sql = "SELECT max(coalesce(s.total, s.score)) FROM sources s
+                   JOIN images i ON i.id = s.image
+                   WHERE s.object = ?1 AND i.band = ?2 AND i.mjd > ?3 AND i.mjd <= ?4";
+        let mut ask = self.db.prepare_cached(sql)?;
+        let mut best = 0.0;
+        for (_, (object, ..)) in near(&self.db, sky, LEFT)? {
+            let found = ask.query_row(params![object, band, after, end], |row| row.get(0));
+            best = f64::max(best, found.optional()?.flatten().unwrap_or(0.0));
+        }
+        Ok(best)
+    }
+
     pub fn source(&self, id: i64) -> Result<Source, Error> {
         source(&self.db, id)
     }
@@ -768,7 +803,7 @@ fn insert_image(work: &Transaction, path: &Path, header: &Header) -> Result<Stor
 }
 
 /// A position moved by degrees north and east.
-fn moved([ra, dec]: [f64; 2], [north, east]: [f64; 2]) -> [f64; 2] {
+pub(crate) fn moved([ra, dec]: [f64; 2], [north, east]: [f64; 2]) -> [f64; 2] {
     let ra = ra + east / dec.to_radians().cos().max(1e-6);
     [ra.rem_euclid(360.0), dec + north]
 }
@@ -779,7 +814,7 @@ fn same(error: f64) -> f64 {
 }
 
 /// Degrees between positions close to each other.
-fn separation(a: [f64; 2], b: [f64; 2]) -> f64 {
+pub(crate) fn separation(a: [f64; 2], b: [f64; 2]) -> f64 {
     let east = (a[0] - b[0] + 540.0).rem_euclid(360.0) - 180.0;
     (east * a[1].to_radians().cos()).hypot(a[1] - b[1])
 }
@@ -1179,9 +1214,10 @@ fn chance(logit: f64) -> f64 {
     1.0 / (1.0 + (-logit).exp())
 }
 
-/// Whether the image has nothing at the place, so that only the references differ.
+/// Whether the image has nothing at the place, so that only the references differ. A stack
+/// does not tell.
 fn absent(candidate: &Candidate) -> bool {
-    candidate.feature("science_snr").unwrap_or(0.0) < THERE
+    candidate.span.is_none() && candidate.feature("science_snr").unwrap_or(0.0) < THERE
 }
 
 /// The detections of an image to link, with their numbers there. What is absent and was
@@ -1202,7 +1238,7 @@ fn shown(candidates: Vec<Candidate>, least: f64) -> Vec<(usize, Candidate)> {
     for (_, one) in shown.iter_mut().filter(|(_, one)| !possible(one)) {
         one.score = one.score.map(|score| FLAW * score);
     }
-    let blank = |one: &Candidate| one.feature("doubt").unwrap_or(0.0) < BLANK;
+    let blank = |one: &Candidate| one.span.is_none() && one.feature("doubt").unwrap_or(0.0) < BLANK;
     let likely = |(_, one): &&(usize, Candidate)| blank(one) && one.score >= Some(LIKELY);
     let excess = (shown.iter().filter(likely).count() as f64 / MANY).max(1.0);
     for (_, one) in shown.iter_mut().filter(|(_, one)| blank(one)) {
@@ -1415,6 +1451,7 @@ mod tests {
             score: Some(0.5),
             look: None,
             near: None,
+            span: None,
         }
     }
 

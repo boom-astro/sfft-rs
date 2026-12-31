@@ -1,4 +1,4 @@
-use ndarray::{Array2, ArrayView2, Axis, Zip};
+use ndarray::{Array2, ArrayView2, Axis};
 use rayon::prelude::*;
 
 use crate::Psf;
@@ -89,8 +89,10 @@ fn find_enough(
     let nearer = if crowded { &NEARER[..] } else { &[] };
     let mut most = Vec::new();
     for &distance in std::iter::once(&ALONE).chain(nearer) {
-        let alone = alone.iter().map(|room| *room >= distance * scale);
-        let stars = among(image, noise, sources, alone, width, enough, typical);
+        let min_room = distance * scale;
+        let stars = among(
+            image, noise, sources, &alone, min_room, width, enough, typical,
+        );
         if stars.len() > most.len() {
             most = stars;
         }
@@ -108,12 +110,14 @@ pub fn are_crowded(sources: &[Source], pixels: usize, width: f64) -> bool {
     sources.len() as f64 * around > pixels as f64
 }
 
-/// The stars among the sources that are `alone`.
+/// The stars among the sources whose `room` is at least `min_room`.
+#[allow(clippy::too_many_arguments)]
 fn among(
     image: ArrayView2<f32>,
     noise: f64,
     sources: &[Source],
-    alone: impl Iterator<Item = bool>,
+    alone: &[f64],
+    min_room: f64,
     width: f64,
     enough: usize,
     typical: Option<f64>,
@@ -123,11 +127,12 @@ fn among(
     let peak_share = PEAK_SHARE * (SHARP / width).powi(2);
     // A wider star is as well measured with a lower peak.
     let least = |peak: f64| peak * (SHARP / width) * noise;
+    let least_dim = least(DIM);
     let (ny, nx) = image.dim();
     let mut candidates: Vec<(Star, f64)> = sources
-        .iter()
-        .zip(alone)
-        .filter(|(_, alone)| *alone)
+        .par_iter()
+        .zip(alone.par_iter())
+        .filter(|(_, r)| **r >= min_room)
         .filter_map(|(&Source { at, .. }, _)| {
             let [y, x] = at.map(|v| v.round() as usize);
             let inside = |p: usize, n: usize| p > reach && p + reach + 1 < n;
@@ -136,8 +141,11 @@ fn among(
             }
             let box_of = |r: usize| image.slice(ndarray::s![y - r..=y + r, x - r..=x + r]);
             let peak = f64::from(box_of(1).iter().copied().fold(f32::MIN, f32::max));
+            if peak <= least_dim || peak.is_nan() {
+                return None;
+            }
             let clean = !box_of(clean).iter().any(|v| v.is_nan());
-            (clean && peak > least(DIM)).then(|| {
+            clean.then(|| {
                 let flux = peak / peak_share;
                 (Star { at, flux }, core_share(box_of(reach), at, scale))
             })
@@ -256,43 +264,72 @@ pub fn landmarks(image: ArrayView2<f32>, sources: &[Source], psf: &Psf) -> Vec<[
 fn smoothed(image: ArrayView2<f32>, taper: &[f32]) -> Array2<f32> {
     let (ny, nx) = image.dim();
     let half = taper.len() / 2;
-    let value = |v: f32| if v.is_nan() { 0.0 } else { v };
-    let mut along_y: Array2<f32> = Array2::zeros((ny, nx));
-    Zip::indexed(along_y.axis_iter_mut(Axis(0))).par_for_each(|y, mut out| {
-        for (i, t) in taper.iter().enumerate() {
-            if let Some(from) = (y + i).checked_sub(half).filter(|&from| from < ny) {
-                out.zip_mut_with(&image.row(from), |out, &v| *out += t * value(v));
-            }
-        }
-    });
     let mut out: Array2<f32> = Array2::zeros((ny, nx));
-    Zip::from(out.axis_iter_mut(Axis(0)))
-        .and(along_y.axis_iter(Axis(0)))
-        .par_for_each(|mut out, line| {
-            for x in half..nx.saturating_sub(half) {
-                let from = taper.iter().enumerate();
-                out[x] = from.map(|(i, t)| t * line[x + i - half]).sum();
-            }
-        });
+    out.axis_iter_mut(Axis(0))
+        .into_par_iter()
+        .enumerate()
+        .for_each_init(
+            || vec![0.0f32; nx],
+            |line, (y, mut out_row)| {
+                line.fill(0.0);
+                for (i, &t) in taper.iter().enumerate() {
+                    if let Some(from) = (y + i).checked_sub(half).filter(|&from| from < ny) {
+                        let src = image.row(from);
+                        for (dst, &v) in line.iter_mut().zip(src.iter()) {
+                            if !v.is_nan() {
+                                *dst += t * v;
+                            }
+                        }
+                    }
+                }
+                let out_slice = out_row.as_slice_mut().expect("contiguous output row");
+                for x in half..nx.saturating_sub(half) {
+                    let window = &line[x - half..x + half + 1];
+                    let mut sum = 0.0f32;
+                    for (&t, &v) in taper.iter().zip(window) {
+                        sum += t * v;
+                    }
+                    out_slice[x] = sum;
+                }
+            },
+        );
     out
 }
 
 /// How far each source is from the nearest that matters next to it, up to `most`.
 fn room(sources: &[Source], most: f64) -> Vec<f64> {
     // The order of the rows is that of the pixels the sources were found in.
-    let row = |i: usize| sources[i].at[0];
+    let most2 = most * most;
+    let y_limit = most + 2.0;
     (0..sources.len())
         .into_par_iter()
         .map(|i| {
-            let near = |j: &usize| (row(*j) - row(i)).abs() < most + 2.0;
-            let distance = |j: usize| {
-                let [dy, dx] = [0, 1].map(|k| sources[i].at[k] - sources[j].at[k]);
-                let matters = sources[j].height > FAINT * sources[i].height;
-                matters.then(|| dy.hypot(dx))
+            let si = sources[i];
+            let min_height = FAINT * si.height;
+            let mut best2 = most2;
+            let mut check = |sj: Source| {
+                if sj.height > min_height {
+                    let dy = si.at[0] - sj.at[0];
+                    let dx = si.at[1] - sj.at[1];
+                    let d2 = dy * dy + dx * dx;
+                    if d2 < best2 {
+                        best2 = d2;
+                    }
+                }
             };
-            let before = (0..i).rev().take_while(near).filter_map(distance);
-            let after = (i + 1..sources.len()).take_while(near).filter_map(distance);
-            before.chain(after).fold(most, f64::min)
+            for &sj in sources[..i].iter().rev() {
+                if si.at[0] - sj.at[0] >= y_limit {
+                    break;
+                }
+                check(sj);
+            }
+            for &sj in &sources[i + 1..] {
+                if sj.at[0] - si.at[0] >= y_limit {
+                    break;
+                }
+                check(sj);
+            }
+            best2.sqrt()
         })
         .collect()
 }
@@ -300,20 +337,43 @@ fn room(sources: &[Source], most: f64) -> Vec<f64> {
 /// The part of a source's light within 6 pixels that lies within 1.5 pixels, where
 /// the scale is 1.
 fn core_share(stamp: ArrayView2<f32>, at: [f64; 2], scale: f64) -> f64 {
-    let center = at.map(|v| (stamp.nrows() / 2) as f64 + v - v.round());
-    let distance =
-        |(y, x): (usize, usize)| (y as f64 - center[0]).hypot(x as f64 - center[1]) / scale;
-    let values = |near: &dyn Fn(f64) -> bool| -> Vec<f64> {
-        stamp
-            .indexed_iter()
-            .filter(|(p, v)| near(distance(*p)) && !v.is_nan())
-            .map(|(_, &v)| f64::from(v))
-            .collect()
-    };
-    let level = median(&mut values(&|r| r > 9.5));
-    let light = |within: f64| -> f64 { values(&|r| r <= within).iter().map(|v| v - level).sum() };
-    let total = light(6.0);
-    if total > 0.0 { light(1.5) / total } else { 0.0 }
+    let (ny, nx) = stamp.dim();
+    let center = at.map(|v| (ny / 2) as f64 + v - v.round());
+    let inv_scale2 = 1.0 / (scale * scale);
+    let r2_outer = 9.5 * 9.5;
+    let r2_total = 6.0 * 6.0;
+    let r2_core = 1.5 * 1.5;
+    let mut outer = Vec::with_capacity(ny * nx / 2);
+    let (mut sum_total, mut n_total) = (0.0, 0.0);
+    let (mut sum_core, mut n_core) = (0.0, 0.0);
+    for y in 0..ny {
+        let dy = y as f64 - center[0];
+        let dy2 = dy * dy;
+        let row = stamp.row(y);
+        for x in 0..nx {
+            let v = row[x];
+            if v.is_nan() {
+                continue;
+            }
+            let dx = x as f64 - center[1];
+            let r2 = (dy2 + dx * dx) * inv_scale2;
+            let vf = f64::from(v);
+            if r2 > r2_outer {
+                outer.push(vf);
+            } else if r2 <= r2_total {
+                sum_total += vf;
+                n_total += 1.0;
+                if r2 <= r2_core {
+                    sum_core += vf;
+                    n_core += 1.0;
+                }
+            }
+        }
+    }
+    let level = median(&mut outer);
+    let total = sum_total - n_total * level;
+    let core = sum_core - n_core * level;
+    if total > 0.0 { core / total } else { 0.0 }
 }
 
 /// The core share of a star with this PSF, wherever its centre falls in a pixel.
@@ -363,5 +423,44 @@ mod tests {
         image.slice_mut(ndarray::s![37..44, 37..44]).fill(999.999);
         image[[40, 40]] = 1000.0;
         assert_eq!(width(image.view(), 1.0), None);
+    }
+
+    #[test]
+    fn smoothed_matches_two_pass_with_nans() {
+        let mut image = Array2::from_shape_fn((25, 29), |(y, x)| ((y * 7 + x * 11) % 23) as f32);
+        image[[3, 4]] = f32::NAN;
+        image[[12, 15]] = f32::NAN;
+        let taper = [0.06_f32, 0.24, 0.4, 0.24, 0.06];
+        let got = smoothed(image.view(), &taper);
+        let (ny, nx) = image.dim();
+        let half = taper.len() / 2;
+        let mut along_y = Array2::<f32>::zeros((ny, nx));
+        for y in 0..ny {
+            for x in 0..nx {
+                let mut sum = 0.0f32;
+                for (i, &t) in taper.iter().enumerate() {
+                    if let Some(from) = (y + i).checked_sub(half).filter(|&from| from < ny) {
+                        let v = image[[from, x]];
+                        if !v.is_nan() {
+                            sum += t * v;
+                        }
+                    }
+                }
+                along_y[[y, x]] = sum;
+            }
+        }
+        let mut expected = Array2::<f32>::zeros((ny, nx));
+        for y in 0..ny {
+            for x in half..nx - half {
+                let mut sum = 0.0f32;
+                for (i, &t) in taper.iter().enumerate() {
+                    sum += t * along_y[[y, x + i - half]];
+                }
+                expected[[y, x]] = sum;
+            }
+        }
+        for (((y, x), &g), &e) in got.indexed_iter().zip(expected.iter()) {
+            assert!((g - e).abs() < 1e-5, "mismatch at ({y},{x}): {g} vs {e}");
+        }
     }
 }

@@ -11,6 +11,7 @@
 mod archive;
 mod beside;
 mod blend;
+mod coadd;
 mod error;
 mod fakes;
 mod find;
@@ -28,6 +29,7 @@ mod plan;
 mod plate;
 mod points;
 mod polish;
+mod sample;
 mod scene;
 mod score;
 mod shape;
@@ -38,6 +40,7 @@ mod watch;
 
 pub use archive::Archive;
 pub use beside::{Beside, Fixed};
+pub use coadd::{Cell, Span, Stacked, stack};
 pub use error::Error;
 pub use fakes::{Fake, choose, vary};
 pub use find::{Candidate, FEATURES, find};

@@ -7,6 +7,7 @@ use skydiff::Mapping;
 use crate::blend::Blend;
 use crate::points::{self, Change, Frame};
 use crate::polish::Missed;
+use crate::sample::chosen;
 use crate::scene::{Earlier, Likeness, Scene};
 use crate::{Error, Shape};
 
@@ -267,8 +268,7 @@ impl Subtraction<'_> {
         let (science, shape) = (self.science, &self.shape);
         let together = self.references.iter().zip(&self.shapes);
         let frames: Vec<Frame> = together.map(|(e, shape)| frame(e, shape)).collect();
-        let mut points = points::fit(&science.sources, &frames);
-        let stars = points::render(&points, &frames);
+        let (mut points, stars) = points::fit_and_render(&science.sources, &frames);
         let turns: Vec<[[f64; 2]; 2]> = {
             let middle = [science.image.nrows(), science.image.ncols()].map(|n| n as f64 / 2.0);
             let turns = self.references.iter().map(|e| e.back.jacobian(middle));
@@ -421,16 +421,20 @@ fn inexact(
     change: &Array2<f32>,
     sources: ArrayView2<bool>,
 ) -> f32 {
-    let mut left: Vec<(f32, f32, f32)> = sources
+    const MOST: usize = 1_000_000;
+    let steep: Vec<(usize, usize)> = sources
         .indexed_iter()
         .filter(|(p, source)| **source && image[*p].is_finite())
-        .map(|(p, _)| (image[p].powi(2), variance[p], change[p].powi(2)))
-        .filter(|(_, variance, change)| *change > 100.0 * variance)
+        .map(|(p, _)| p)
+        .filter(|&p| change[p].powi(2) > 100.0 * variance[p])
         .collect();
-    if left.len() < 100 {
+    if steep.len() < 100 {
         return 0.1;
     }
-    left.truncate(1_000_000);
+    let some = steep.iter().filter(|&&p| chosen(p, MOST, steep.len()));
+    let left: Vec<(f32, f32, f32)> = some
+        .map(|&p| (image[p].powi(2), variance[p], change[p].powi(2)))
+        .collect();
     let (mut low, mut high) = (0.0_f32, 1.0);
     for _ in 0..20 {
         let share = (low + high) / 2.0;
@@ -511,24 +515,22 @@ impl Alike {
         const USUAL: f32 = 4.0;
         // A few hundred sources still show a tenth of the variance.
         const LEAST: f32 = 0.1;
+        let pixel = |at: [f64; 2]| (at[0].round() as usize, at[1].round() as usize);
         let bright: Vec<([f64; 2], f32)> = science
             .sources
             .iter()
             .filter_map(|&at| {
-                let p = at.map(|v| v.round() as usize);
-                let (own, variance) = (*doubt.get(p)?, *variance.get(p)?);
+                let (own, variance) = (*doubt.get(pixel(at))?, *variance.get(pixel(at))?);
                 (own > LEAST * variance).then_some((at, own))
             })
             .collect();
         let mut left: Vec<Remainder> = bright
             .par_iter()
-            .step_by(bright.len().div_ceil(MOST).max(1))
+            .filter(|(at, _)| chosen(pixel(*at), MOST, bright.len()))
             .filter_map(|&(at, own)| {
-                let fit =
-                    |variance: &Array2<f32>| shape.fit(image.view(), variance.view(), at, false);
-                let (known, more) = (fit(variance)?, fit(doubt)?);
-                let [flux, known, more] =
-                    [known.flux, known.error, more.error].map(|v| v.powi(2) as f32);
+                let (flux, known, more) =
+                    shape.fit_pair_errors(image.view(), variance.view(), doubt.view(), at)?;
+                let [flux, known, more] = [flux, known, more].map(|v| (v * v) as f32);
                 Some(Remainder {
                     at: own.ln(),
                     flux,

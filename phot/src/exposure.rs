@@ -1,4 +1,5 @@
-use ndarray::{Array2, s};
+use ndarray::{Array2, Axis, s};
+use rayon::prelude::*;
 
 use crate::psf::Psf;
 use crate::sky::Sky;
@@ -76,11 +77,15 @@ impl Exposure {
             camera,
             ..
         } = image;
-        let sky = Sky::measure(data.view(), camera.sky_cell);
+        let mut sky = Sky::measure(data.view(), camera.sky_cell);
         sky.subtract(&mut data);
         let error = match noise {
             Noise::Error(error) => error,
             Noise::Gain(gain) => sky.error(&data, gain),
+            Noise::Counts { gain, read } => {
+                sky.limit_noise(gain, read);
+                sky.error(&data, gain)
+            }
         };
 
         let whole = sky.noise([0, 0], shape);
@@ -141,17 +146,30 @@ impl Exposure {
         let origin = [first(at[0], size.0, shape.0), first(at[1], size.1, shape.1)];
         let part = s![origin[0]..origin[0] + size.0, origin[1]..origin[1] + size.1];
         let noise = noisy(sky.noise(origin, size));
-        let mut cut = data.slice(part).to_owned();
-        let mut cut_error = error.slice(part).to_owned();
+        let (mut cut, mut cut_error, suspect) = if size == shape {
+            (data, error, image.suspect)
+        } else {
+            (
+                data.slice(part).to_owned(),
+                error.slice(part).to_owned(),
+                image.suspect.map(|suspect| suspect.slice(part).to_owned()),
+            )
+        };
         let fit = fit_pixels(cut.view(), noise, image.linear, psf.scale());
         let scales = Scales::new(size, |[y, x]| {
             scale([y + origin[0] as f64, x + origin[1] as f64])
         });
-        for (p, v) in cut.indexed_iter_mut() {
-            let scale = scales.at(p);
-            *v *= scale;
-            cut_error[p] *= scale;
-        }
+        cut.axis_iter_mut(Axis(0))
+            .into_par_iter()
+            .zip(cut_error.axis_iter_mut(Axis(0)).into_par_iter())
+            .enumerate()
+            .for_each(|(y, (mut v_row, mut e_row))| {
+                for (x, (v, e)) in v_row.iter_mut().zip(e_row.iter_mut()).enumerate() {
+                    let s = scales.at((y, x));
+                    *v *= s;
+                    *e *= s;
+                }
+            });
         Ok(Exposure {
             camera,
             band: image.band,
@@ -163,7 +181,7 @@ impl Exposure {
             image: cut,
             error: cut_error,
             rays_marked: image.rays_marked,
-            suspect: image.suspect.map(|suspect| suspect.slice(part).to_owned()),
+            suspect,
             fit,
             psf,
             stars,
