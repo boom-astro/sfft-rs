@@ -15,6 +15,9 @@ const SAME_SIGMA: f64 = 4.0;
 /// A new detection is of an object at most this far away, in degrees, or as above if
 /// that is further. An outlier of a star must not begin a second object.
 const LINK: f64 = 0.135 / 3600.0;
+/// One that is likely false is of an object up to this far away, which it does not move:
+/// what is left of a star must not begin a second object either.
+const LEFT: f64 = 0.2 / 3600.0;
 /// Objects are found by strips of this height in declination, in degrees.
 const ZONE: f64 = 1.0 / 3600.0;
 /// Objects, detections and images are numbered from here, where RAPID's numbers do not
@@ -743,22 +746,29 @@ fn link(
         .hypot(0.05)
         * scale;
     let zone = (sky[1] / ZONE).floor() as i64;
-    let mut around = near(work, sky, same(error).max(LINK))?;
+    let close = same(error).max(LINK);
+    let most = if candidate.score.is_some_and(|score| score < LIKELY) {
+        close.max(LEFT)
+    } else {
+        close
+    };
+    let mut around = near(work, sky, most)?;
     around.sort_by(|a, b| b.1.2.total_cmp(&a.1.2));
     let mut known = None;
-    for (_, object) in around {
+    for (far, object) in around {
         // The detections of an image follow each other.
         let sql = "SELECT image FROM sources WHERE object = ?1 ORDER BY id DESC LIMIT 1";
         let mut ask = work.prepare_cached(sql)?;
         let last: Option<i64> = ask.query_row([object.0], |row| row.get(0)).optional()?;
         if last != Some(image.id) {
-            known = Some(object);
+            known = Some((far, object));
             break;
         }
     }
     let weight = 1.0 / (error * 3600.0).powi(2);
     let object = match known {
-        Some((id, at, old)) => {
+        Some((far, (id, at, old))) => {
+            let weight = if far > close { 0.0 } else { weight };
             let part = weight / (old + weight);
             let east = (sky[0] - at[0] + 540.0).rem_euclid(360.0) - 180.0;
             let at = [
@@ -1486,18 +1496,19 @@ mod tests {
         store
     }
 
-    /// The objects that detections are linked to, by image and arcseconds east.
-    fn linked(detections: &[(i64, f64)]) -> Vec<i64> {
+    /// The objects that detections are linked to, by image, arcseconds east and score.
+    fn linked(detections: &[(i64, f64, f64)]) -> Vec<i64> {
         let mut store = stored_objects(0, &[]);
         let work = store.db.transaction().unwrap();
         let mut objects = Vec::new();
-        for (i, (id, east)) in detections.iter().enumerate() {
+        for (i, (id, east, score)) in detections.iter().enumerate() {
             let image = image(*id, 0.0);
             let sql =
                 "INSERT OR IGNORE INTO images VALUES (?1, ?1, 'F158', 1, 0, 0, 0, 0, 0, 0, '')";
             work.execute(sql, [id]).unwrap();
             let mut one = candidate(10.0, 10.0, 1.0);
             one.sky = moved(one.sky, [0.0, east / 3600.0]);
+            one.score = Some(*score);
             let (_, object) = link(&work, &image, (i, &one), 0.11 / 3600.0).unwrap();
             objects.push(object - FIRST);
         }
@@ -1506,16 +1517,26 @@ mod tests {
 
     #[test]
     fn a_star_stays_one_object_after_an_outlier() {
-        let star = [(1, 0.0), (2, 0.02), (3, 0.12), (4, 0.07), (5, 0.09)];
+        let star = [0.0, 0.02, 0.12, 0.07, 0.09];
+        let star: Vec<_> = (1..).zip(star).map(|(i, east)| (i, east, 0.9)).collect();
         assert_eq!(linked(&star), [1; 5]);
         // What began apart: the better known one takes what is closer to the other.
-        let two = [(1, 0.0), (2, 0.01), (3, 0.16), (4, 0.1)];
+        let two = [(1, 0.0, 0.9), (2, 0.01, 0.9), (3, 0.16, 0.9), (4, 0.1, 0.9)];
         assert_eq!(linked(&two), [1, 1, 2, 1]);
     }
 
     #[test]
+    fn a_poor_detection_beside_a_star_neither_begins_an_object_nor_moves_it() {
+        // The third would be too far away if the second had moved the star.
+        let star = [(1, 0.0, 0.9), (2, 0.18, 0.1), (3, -0.13, 0.9)];
+        assert_eq!(linked(&star), [1; 3]);
+        assert_eq!(linked(&[(1, 0.0, 0.9), (2, 0.18, 0.9)]), [1, 2]);
+        assert_eq!(linked(&[(1, 0.0, 0.9), (2, 0.25, 0.1)]), [1, 2]);
+    }
+
+    #[test]
     fn two_detections_in_an_image_are_two_objects() {
-        let pair = [(1, 0.0), (1, 0.12), (2, 0.0), (2, 0.12)];
+        let pair = [(1, 0.0, 0.9), (1, 0.12, 0.9), (2, 0.0, 0.9), (2, 0.12, 0.9)];
         assert_eq!(linked(&pair), [1, 2, 1, 2]);
     }
 
