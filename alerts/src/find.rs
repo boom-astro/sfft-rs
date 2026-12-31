@@ -1,4 +1,6 @@
-use ndarray::{Array2, ArrayView2};
+use std::sync::OnceLock;
+
+use ndarray::{Array2, ArrayView2, Zip, s};
 use phot::Exposure;
 use rayon::prelude::*;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -100,17 +102,18 @@ fn with_gaps<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<f32>, D::Error> {
 struct Scene<'a> {
     science: &'a Exposure,
     subtracted: &'a Subtracted,
-    /// The new image less the average reference, without matching their PSFs.
-    naive: Array2<f32>,
     variance: Array2<f32>,
-    reference_variance: Array2<f32>,
     shape: &'a Shape,
     noise: f64,
+    noise2: f32,
     flux_noise: f64,
+    star_area: f64,
     rays: Array2<bool>,
     beside: &'a [Beside],
     /// Where the new image is bright, and how much, in units of its noise.
     lights: Vec<([f64; 2], f64)>,
+    /// All detection positions sorted by `y` for O(log D) neighbor counts.
+    by_y: Vec<[f64; 2]>,
 }
 
 /// Everything above `threshold` times its noise in the difference, or below zero by
@@ -134,56 +137,75 @@ pub fn find(
     };
     let known = stack.measure_at(&[layer(subtracted.image.view())], &places)?;
     let mut detections: Vec<Detection> = known.into_iter().flatten().collect();
-    let rest = [layer(rest.view())];
-    let new = Stack::new(subtracted.image.dim(), &rest, None)?;
-    detections.extend(new.find_transients(&rest, threshold)?);
-    let variance = science.error.mapv(|e| e * e);
+    if let Some(rest) = rest {
+        let rest = [layer(rest.view())];
+        let new = Stack::new(subtracted.image.dim(), &rest, None)?;
+        detections.extend(new.find_transients(&rest, threshold)?);
+    } else {
+        let same = [layer(subtracted.image.view())];
+        detections.extend(stack.find_transients(&same, threshold)?);
+    }
+    let variance = Zip::from(&science.error).par_map_collect(|&e| e * e);
     let rays = find_cosmic_rays(science.image.view(), variance.view(), shape.centered())?;
+    let mut by_y: Vec<[f64; 2]> = detections.iter().map(|d| d.position).collect();
+    by_y.sort_by(|a, b| a[0].total_cmp(&b[0]));
     let scene = Scene {
         science,
         subtracted,
-        naive: &science.image - &subtracted.reference,
-        reference_variance: (subtracted.depth).mapv(|n| science.noise.powi(2) as f32 / n.max(0.5)),
         variance,
         shape,
         noise: science.noise,
-        flux_noise: middle(stack.error.iter().copied()),
+        noise2: science.noise.powi(2) as f32,
+        flux_noise: middle_par(&stack.error),
+        star_area: star_moment_area(shape),
         rays,
         beside,
         lights: lights(science),
+        by_y,
     };
     let fitted: Vec<(Detection, Candidate)> = detections
         .par_iter()
-        .filter_map(|d| Some((*d, scene.measure(d, &detections, stack)?)))
+        .filter_map(|d| Some((*d, scene.measure(d, stack)?)))
         .filter(|(_, c)| (c.flux / c.error).abs() > threshold)
         .collect();
     Ok(distinct(fitted.into_iter().map(|(_, c)| c).collect()))
 }
 
-/// Where known sources changed, and the difference without that. It is least certain
-/// on top of a source, so that a change there can stand out more beside it.
-fn changed(subtracted: &Subtracted, shape: &Shape, threshold: f64) -> (Vec<[f64; 2]>, Array2<f32>) {
-    let mut rest = subtracted.image.clone();
+/// Where known sources changed, and the difference without that (`None` if none changed).
+/// It is least certain on top of a source, so that a change there can stand out more beside it.
+fn changed(
+    subtracted: &Subtracted,
+    shape: &Shape,
+    threshold: f64,
+) -> (Vec<[f64; 2]>, Option<Array2<f32>>) {
     let variance = subtracted.variance.view();
-    let fit = |image: &Array2<f32>, place: [f64; 2]| {
-        let fit = shape.fit(image.view(), variance, place, true)?;
+    let fit = |image: ArrayView2<f32>, place: [f64; 2]| {
+        let fit = shape.fit(image, variance, place, true)?;
         let moved = (fit.at[0] - place[0]).hypot(fit.at[1] - place[1]);
         (moved < CENTERED && fit.flux.abs() > threshold * fit.error).then_some(fit)
     };
-    let places = subtracted.sources.par_iter();
-    let changes = places.filter_map(|&place| Some((place, fit(&rest, place)?)));
-    let mut changes: Vec<([f64; 2], crate::Fitted)> = changes.collect();
+    let img = subtracted.image.view();
+    let mut changes: Vec<([f64; 2], crate::Fitted)> = subtracted
+        .sources
+        .par_iter()
+        .filter_map(|&place| Some((place, fit(img, place)?)))
+        .collect();
+    if changes.is_empty() {
+        return (Vec::new(), None);
+    }
     let snr = |fit: &crate::Fitted| fit.flux.abs() / fit.error;
     changes.sort_by(|a, b| snr(&b.1).total_cmp(&snr(&a.1)));
-    let mut places = Vec::new();
+    let mut rest = subtracted.image.clone();
+    let mut places = Vec::with_capacity(changes.len());
     for (place, _) in changes {
         // Without the light of brighter changes near it.
-        let Some(fit) = fit(&rest, place) else {
+        let Some(fit) = fit(rest.view(), place) else {
             continue;
         };
         shape.add(&mut rest, fit.at, -fit.flux);
         places.push(place);
     }
+    let rest = (!places.is_empty()).then_some(rest);
     (places, rest)
 }
 
@@ -214,34 +236,54 @@ fn distinct(mut candidates: Vec<Candidate>) -> Vec<Candidate> {
 }
 
 impl Scene<'_> {
-    fn measure(&self, d: &Detection, all: &[Detection], stack: &Stack) -> Option<Candidate> {
+    fn measure(&self, d: &Detection, stack: &Stack) -> Option<Candidate> {
         let difference = &self.subtracted;
         let (image, variance) = (difference.image.view(), difference.variance.view());
         let fit = self.shape.fit(image, variance, d.position, true)?;
         let at = fit.at;
         let near = at.map(|v| v.round() as usize);
-        if near[0] >= image.nrows() || near[1] >= image.ncols() {
+        let (ny, nx) = image.dim();
+        if near[0] >= ny || near[1] >= nx {
             return None;
         }
         let sign = fit.flux.signum();
-        let here = |image: ArrayView2<f32>, variance: ArrayView2<f32>| {
-            self.shape.fit(image, variance, at, false)
-        };
-        let new = here(self.science.image.view(), self.variance.view());
-        let old = here(
-            self.subtracted.reference.view(),
-            self.reference_variance.view(),
+        let new = self
+            .shape
+            .fit(self.science.image.view(), self.variance.view(), at, false);
+
+        // Compute naive difference and reference variance only on the local patch needed by fit/sky.
+        let pad = (25.0 * self.shape.scale).ceil() as isize + 2;
+        let y0 = (near[0] as isize - pad).max(0) as usize;
+        let y1 = (near[0] as isize + pad + 1).min(ny as isize) as usize;
+        let x0 = (near[1] as isize - pad).max(0) as usize;
+        let x1 = (near[1] as isize + pad + 1).min(nx as isize) as usize;
+        let patch = s![y0..y1, x0..x1];
+        let local_at = [at[0] - y0 as f64, at[1] - x0 as f64];
+        let local_near = [near[0] - y0, near[1] - x0];
+        let ref_slice = difference.reference.slice(patch);
+        let ref_var = difference
+            .depth
+            .slice(patch)
+            .mapv(|n| self.noise2 / n.max(0.5));
+        let old = self.shape.fit(ref_slice, ref_var.view(), local_at, false);
+        let naive_patch = &self.science.image.slice(patch) - &ref_slice;
+        let naive = self.shape.fit(
+            naive_patch.view(),
+            self.variance.slice(patch),
+            local_at,
+            false,
         );
-        let naive = here(self.naive.view(), self.variance.view());
 
         let offset = [at[0] - near[0] as f64, at[1] - near[1] as f64];
+        let psf_around = self.shape.around(offset);
+        let psf_reach = self.shape.reach();
         // The brightest pixel next to the source, over what the shape has there.
-        let peak = |image: &Array2<f32>, shape: &Shape, flux: f64, sky: f64| {
+        let peak = |image: &Array2<f32>, at_near: [usize; 2], flux: f64, sky: f64| {
             let mut best = (f64::MIN, 0.0, [0; 2]);
             let mut sum = 0.0;
             for step in around(1) {
-                let light = shape.light(step, offset);
-                let v = pixel(image, near, step).map_or(f64::NAN, f64::from);
+                let light = psf_around.pixel_light(step, psf_reach);
+                let v = pixel(image, at_near, step).map_or(f64::NAN, f64::from);
                 let v = (v - sky) * sign;
                 if v.is_finite() {
                     sum += v;
@@ -252,10 +294,10 @@ impl Scene<'_> {
             }
             (best.0 / (best.1 * flux.abs()), best.0 / sum, best.2)
         };
-        let (sharp, ..) = peak(&difference.image, self.shape, fit.flux, fit.sky);
+        let (sharp, ..) = peak(&difference.image, near, fit.flux, fit.sky);
         let none = (f64::NAN, f64::NAN, [0; 2]);
         let (naive_peak, naive_alone, step) =
-            naive.map_or(none, |n| peak(&self.naive, self.shape, n.flux, n.sky));
+            naive.map_or(none, |n| peak(&naive_patch, local_near, n.flux, n.sky));
         let brightest = [0, 1].map(|i| near[i].saturating_add_signed(step[i]));
         let fixed = Beside::fixed(self.beside, brightest);
         let (elongation, size) = self.moments(near, sign, fit.sky);
@@ -290,10 +332,19 @@ impl Scene<'_> {
                 v.is_finite().then_some(-v * sign / snr)
             })
             .fold(0.0, f64::max);
-        let others = all.iter().filter(|o| {
-            let r = (o.position[0] - at[0]).hypot(o.position[1] - at[1]);
-            (SAME..25.0).contains(&r)
-        });
+        let lo = self.by_y.partition_point(|p| p[0] < at[0] - 25.0);
+        let hi = self.by_y.partition_point(|p| p[0] < at[0] + 25.0);
+        let same2 = SAME * SAME;
+        let far2 = 25.0 * 25.0;
+        let others = self.by_y[lo..hi]
+            .iter()
+            .filter(|o| {
+                let dy = o[0] - at[0];
+                let dx = o[1] - at[1];
+                let r2 = dy * dy + dx * dx;
+                r2 >= same2 && r2 < far2
+            })
+            .count();
         let ray = around(2).any(|step| pixel(&self.rays, near, step).unwrap_or(false));
         let moved = (at[0] - d.position[0]).hypot(at[1] - d.position[1]);
 
@@ -303,7 +354,7 @@ impl Scene<'_> {
             f64::from(sum / n)
         };
 
-        let top = fit.flux.abs() * self.shape.light([0; 2], offset);
+        let top = fit.flux.abs() * psf_around.pixel_light([0; 2], psf_reach);
         let (streak, level) = self.streak(near, sign, fit.sky);
         let streak_share = level / top;
 
@@ -312,7 +363,7 @@ impl Scene<'_> {
             let variance = f64::from(pixel(&difference.variance, near, step)?);
             v.is_finite().then_some(((v - fit.sky) * sign, variance))
         };
-        let star = |step| self.shape.light(step, offset);
+        let star = |step| psf_around.pixel_light(step, psf_reach);
         let look = Look::new(&value, offset, &star, self.shape.scale);
 
         let ratio = |of: Option<crate::Fitted>, by: f64| of.map_or(f64::NAN, |f| f.flux / by);
@@ -341,7 +392,7 @@ impl Scene<'_> {
                 .filter(|step| pixel(&difference.depth, near, *step).unwrap_or(0.0) < 0.5)
                 .count() as f64,
             opposite,
-            others.count() as f64,
+            others as f64,
             f64::from(u8::from(ray)),
             fit.sky / fit.error,
             moved,
@@ -376,11 +427,23 @@ impl Scene<'_> {
     /// both sides of it, and how bright it is there.
     fn streak(&self, near: [usize; 2], sign: f64, sky: f64) -> (f64, f64) {
         const LINES: usize = 24;
-        const REACH: std::ops::RangeInclusive<i32> = 4..=12;
-        let side = |way: [f64; 2]| {
+        const STEPS: usize = 9; // 4..=12
+        static RAYS: OnceLock<[[[[isize; 2]; STEPS]; 2]; LINES]> = OnceLock::new();
+        let rays = RAYS.get_or_init(|| {
+            std::array::from_fn(|i| {
+                let (sin, cos) = (std::f64::consts::PI * i as f64 / LINES as f64).sin_cos();
+                let trace = |way: [f64; 2]| {
+                    std::array::from_fn(|k| {
+                        let r = f64::from(4 + k as i32);
+                        way.map(|w| (w * r).round() as isize)
+                    })
+                };
+                [trace([sin, cos]), trace([-sin, -cos])]
+            })
+        });
+        let side = |steps: &[[isize; 2]; STEPS]| {
             let (mut sum, mut variance, mut count) = (0.0, 0.0, 0.0);
-            for r in REACH {
-                let step = way.map(|w| (w * f64::from(r)).round() as isize);
+            for &step in steps {
                 let v = pixel(&self.subtracted.image, near, step).map_or(f64::NAN, f64::from);
                 if v.is_finite() {
                     sum += (v - sky) * sign;
@@ -394,17 +457,15 @@ impl Scene<'_> {
             }
             (sum / variance.sqrt(), sum / count)
         };
-        let lines = (0..LINES).map(|i| {
-            let (sin, cos) = (std::f64::consts::PI * i as f64 / LINES as f64).sin_cos();
-            let (a, b) = (side([sin, cos]), side([-sin, -cos]));
-            if a.0 < b.0 { a } else { b }
-        });
-        lines.fold(
-            (f64::MIN, 0.0),
-            |best, line| {
-                if line.0 > best.0 { line } else { best }
-            },
-        )
+        let mut best = (f64::MIN, 0.0);
+        for [pos, neg] in rays {
+            let (a, b) = (side(pos), side(neg));
+            let line = if a.0 < b.0 { a } else { b };
+            if line.0 > best.0 {
+                best = line;
+            }
+        }
+        best
     }
 
     /// How strongly bright stars shine on a place, as a power of ten.
@@ -419,61 +480,91 @@ impl Scene<'_> {
     /// How elongated the light is, and its area over that of a star.
     fn moments(&self, near: [usize; 2], sign: f64, sky: f64) -> (f64, f64) {
         let half = (3.0 * self.shape.scale).round() as isize;
-        let moments = |value: &dyn Fn([isize; 2]) -> f64| {
-            let (mut sum, mut mean, mut square) = (0.0, [0.0; 2], [0.0; 3]);
-            for step in around(half) {
-                let v = value(step).max(0.0);
-                let [y, x] = step.map(|s| s as f64);
-                sum += v;
-                mean = [mean[0] + v * y, mean[1] + v * x];
-                square = [
-                    square[0] + v * y * y,
-                    square[1] + v * x * x,
-                    square[2] + v * x * y,
-                ];
-            }
-            let mean = mean.map(|m| m / sum);
-            [
-                square[0] / sum - mean[0] * mean[0],
-                square[1] / sum - mean[1] * mean[1],
-                square[2] / sum - mean[0] * mean[1],
-            ]
-        };
         let image = &self.subtracted.image;
-        let light = |step| pixel(image, near, step).map_or(0.0, |v| (f64::from(v) - sky) * sign);
-        let star = |step| self.shape.light(step, [0.0; 2]);
-        let area = |[yy, xx, xy]: [f64; 3]| (yy * xx - xy * xy).max(0.0).sqrt();
-        let found = moments(&|step| {
-            let v = light(step);
+        let found = box_moments(half, |step| {
+            let v = pixel(image, near, step).map_or(0.0, |v| (f64::from(v) - sky) * sign);
             if v.is_finite() { v } else { 0.0 }
         });
         let [yy, xx, xy] = found;
         let spread = ((yy - xx).powi(2) / 4.0 + xy * xy).sqrt();
         let (long, short) = ((yy + xx) / 2.0 + spread, (yy + xx) / 2.0 - spread);
         let elongation = (long / short.max(1e-3 * long)).sqrt();
-        (elongation, area(found) / area(moments(&star)))
+        let area = (yy * xx - xy * xy).max(0.0).sqrt();
+        (elongation, area / self.star_area)
     }
+}
+
+fn box_moments(half: isize, value: impl Fn([isize; 2]) -> f64) -> [f64; 3] {
+    let (mut sum, mut mean, mut square) = (0.0, [0.0; 2], [0.0; 3]);
+    for y in -half..=half {
+        let yf = y as f64;
+        for x in -half..=half {
+            let v = value([y, x]).max(0.0);
+            let xf = x as f64;
+            sum += v;
+            mean[0] += v * yf;
+            mean[1] += v * xf;
+            square[0] += v * yf * yf;
+            square[1] += v * xf * xf;
+            square[2] += v * xf * yf;
+        }
+    }
+    let mean = mean.map(|m| m / sum);
+    [
+        square[0] / sum - mean[0] * mean[0],
+        square[1] / sum - mean[1] * mean[1],
+        square[2] / sum - mean[0] * mean[1],
+    ]
+}
+
+fn star_moment_area(shape: &Shape) -> f64 {
+    let half = (3.0 * shape.scale).round() as isize;
+    let around_psf = shape.around([0.0; 2]);
+    let reach = shape.reach();
+    let [yy, xx, xy] = box_moments(half, |step| around_psf.pixel_light(step, reach));
+    (yy * xx - xy * xy).max(0.0).sqrt()
 }
 
 /// The brightest pixels of cells of an image, where they are far brighter than its noise.
 fn lights(image: &Exposure) -> Vec<([f64; 2], f64)> {
     const CELL: usize = 32;
     const BRIGHT: f64 = 300.0;
-    let cells = image.image.exact_chunks((CELL, CELL));
-    let mut out = Vec::new();
-    let across = image.image.ncols() / CELL;
-    for (i, cell) in cells.into_iter().enumerate() {
-        let corner = [i / across * CELL, i % across * CELL];
-        let start = ([0; 2], f64::MIN);
-        let (at, light) = cell.indexed_iter().fold(start, |best, ((y, x), v)| {
-            let v = f64::from(*v) / image.noise;
-            if v > best.1 { ([y, x], v) } else { best }
-        });
-        if light > BRIGHT {
-            out.push(([0, 1].map(|i| (corner[i] + at[i]) as f64), light));
-        }
-    }
-    out
+    let (ny, nx) = image.image.dim();
+    let (rows, cols) = (ny / CELL, nx / CELL);
+    let threshold = (BRIGHT * image.noise) as f32;
+    let inv_noise = 1.0 / image.noise;
+    (0..rows)
+        .into_par_iter()
+        .map(|cy| {
+            let y0 = cy * CELL;
+            let mut row_out = Vec::new();
+            for cx in 0..cols {
+                let x0 = cx * CELL;
+                let mut best_v = f32::MIN;
+                let mut best_at = [0usize; 2];
+                for y in 0..CELL {
+                    let row = image.image.row(y0 + y);
+                    for x in 0..CELL {
+                        let v = row[x0 + x];
+                        if v > best_v {
+                            best_v = v;
+                            best_at = [y, x];
+                        }
+                    }
+                }
+                if best_v > threshold {
+                    let light = f64::from(best_v) * inv_noise;
+                    if light > BRIGHT {
+                        row_out.push(([(y0 + best_at[0]) as f64, (x0 + best_at[1]) as f64], light));
+                    }
+                }
+            }
+            row_out
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 /// The steps to all pixels within a box around one.
@@ -489,8 +580,21 @@ fn pixel<T: Copy>(image: &Array2<T>, near: [usize; 2], step: [isize; 2]) -> Opti
     image.get(p).copied()
 }
 
-fn middle(values: impl Iterator<Item = f32>) -> f64 {
-    let mut values: Vec<f32> = values.filter(|v| v.is_finite()).collect();
+fn middle_par(image: &Array2<f32>) -> f64 {
+    let mut values: Vec<f32> = if let Some(slice) = image.as_slice() {
+        let chunks: Vec<Vec<f32>> = slice
+            .par_chunks(65_536)
+            .map(|c| c.iter().copied().filter(|v| v.is_finite()).collect())
+            .collect();
+        let total: usize = chunks.iter().map(Vec::len).sum();
+        let mut out = Vec::with_capacity(total);
+        for chunk in chunks {
+            out.extend_from_slice(&chunk);
+        }
+        out
+    } else {
+        image.iter().copied().filter(|v| v.is_finite()).collect()
+    };
     if values.is_empty() {
         return f64::NAN;
     }
