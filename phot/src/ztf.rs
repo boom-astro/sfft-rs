@@ -20,6 +20,7 @@ const CAMERA: Camera = Camera {
     interpolation: Interpolation::Lanczos3,
     sharp: false,
     dark_defects: false,
+    spikes: None,
     farthest: 1.5,
 };
 /// Bits of the mask that make a pixel useless: a satellite's track, an odd

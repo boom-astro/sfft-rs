@@ -4,7 +4,7 @@ use std::path::Path;
 use ndarray::Array2;
 use skydiff::{Fits, Interpolation};
 
-use crate::{Error, Psf, Wcs, atlas, decam, jwst, roman, ztf};
+use crate::{Error, Psf, Spikes, Wcs, atlas, decam, jwst, roman, ztf};
 
 /// A calibrated image.
 pub struct Image {
@@ -83,6 +83,8 @@ pub struct Camera {
     pub sharp: bool,
     /// Whether pixels that are bad without a flag can also be too dark.
     pub dark_defects: bool,
+    /// The spikes of its stars, to be hidden unless the image is crowded.
+    pub spikes: Option<Spikes>,
     /// How far a source may be from the position asked for.
     pub farthest: f64,
 }
