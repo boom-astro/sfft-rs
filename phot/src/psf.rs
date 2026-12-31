@@ -27,7 +27,7 @@ const BEND: f64 = 1.0;
 /// How far the equations for the nodes are solved, and in how many steps at most. The nodes
 /// that few stars hold are the last to settle, and would stay where rounding leaves them.
 const SOLVED: f64 = 1e-24;
-const MOST_STEPS: usize = 5000;
+const MOST_STEPS: usize = 500;
 /// Pixels this many errors from the PSF belong to another source.
 const OUTLIER: f64 = 5.0;
 /// How often the light of stars' neighbours is taken out with a better PSF.
