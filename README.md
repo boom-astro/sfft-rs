@@ -10,6 +10,7 @@ Its main method is the Saccadic Fast Fourier Transform (SFFT) algorithm of [Hu e
 - Per-pixel weights. Masked and missing pixels stay out of the fit, instead of entering it as zeros.
 - A penalty on rough kernels, and the error of the flux scale for given noise.
 - Alignment through the sky coordinates of the two images (TAN, TAN-SIP and TPV headers, or any function that maps positions), with bilinear or Lanczos interpolation of the images and the PSFs.
+- References from other telescopes: tiles with finer pixels, such as DECam coadds of the Legacy Surveys, are joined and averaged onto the pixels of the science image.
 - [ZOGY](https://doi.org/10.3847/0004-637X/830/1/27), the subtraction of Zackay, Ofek & Gal-Yam (2016), as a second method.
 - Matching of the PSFs by convolving each image with the other's, and removal of the noise correlation that this leaves in the difference, with its variance and its PSF.
 - The choice of the pixels to fit: the sources of each image, without saturated stars and without any others that you name.
@@ -66,6 +67,19 @@ let (flux, error) = psf_flux(d.image.view(), d.variance.view(), psf.view())?;
 ```
 
 `science` and `reference` are `Exposure`s: an image with its variance, its PSF and the pixels its sources cover. Leave saturated stars and their wings out of those pixels, because they bias the flux scale: `Selection` takes the level at which stars saturate, and positions to leave out. With `Changes`, the fit is repeated without sources whose light changed by more than 5% and five times the noise; `None` fits once. The images can be in single precision, which takes less memory. When only a part of the difference is needed, `match_pair` and then `decorrelate_part` take less time.
+
+A reference with much finer pixels than the science image, whole or in tiles, first goes on the pixels of the science image, because interpolation would lose the light between them:
+
+```rust
+use skydiff::Mosaic;
+
+let mut mosaic = Mosaic::new(science.image.dim(), 0.7);
+for tile in &tiles {
+    let to_tile = Mapping::between(&science_wcs, &tile.wcs, science.image.dim());
+    mosaic.add(tile.image.view(), tile.variance.view(), &to_tile)?;
+}
+let (image, variance) = (mosaic.image, mosaic.variance);
+```
 
 A `Stack` adds up differences, and finds the transients in one or several:
 

@@ -24,6 +24,7 @@ if _library.exists():
     os.environ.setdefault("SFFT_CUDA_LIBRARY", str(_library))
 
 from ._native import Difference, Gpu, ZogyDifference, device_count
+from ._native import Mosaic as _Mosaic
 from ._native import Stack as _Stack
 from ._native import check_transients as _check_transients
 from ._native import find_cosmic_rays as _find_cosmic_rays
@@ -49,6 +50,7 @@ __all__ = [
     "find_sources",
     "find_transients",
     "get_device",
+    "mosaic",
     "set_device",
     "subtract",
     "subtract_zogy",
@@ -153,6 +155,30 @@ def find_cosmic_rays(image, variance, psf):
     return _find_cosmic_rays(
         np.asarray(image, np.float32), np.asarray(variance, np.float32), np.asarray(psf, np.float64)
     )
+
+
+def mosaic(tiles, header, shape, *, smoothing=0.7):
+    """Images with finer pixels as one on the pixels of ``header`` and ``shape``.
+
+    This makes a reference from the images of another telescope, such as the tiles of a
+    survey. Each tile is ``(image, variance, header)``, with NaN where a pixel has no
+    value. They are taken one at a time, so that a generator can read them from files.
+
+    Read at the centres of coarse pixels, sharp stars lose the light between them. Here
+    each pixel has the mean around its centre, weighted with a Gaussian ``smoothing``
+    pixels wide (one standard deviation), times its area, so that sources keep their
+    flux. Where tiles overlap, a pixel comes from the one that misses the least of its
+    light.
+
+    Returns the image and its variance, NaN where no tile has a value. The variance is
+    that of the light of a star, whose pixels share their noise: single pixels scatter
+    less. Measure the PSF on the image; the square root of the median variance serves as
+    ``sky_sigma``.
+    """
+    whole = _Mosaic(_text(header), tuple(shape), smoothing)
+    for image, variance, own in tiles:
+        whole.add(np.asarray(image, np.float32), np.asarray(variance, np.float32), _text(own))
+    return tuple(whole.images())
 
 
 def _is_lanczos(interpolation):

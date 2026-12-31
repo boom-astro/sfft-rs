@@ -538,6 +538,44 @@ impl Stack {
     }
 }
 
+#[pyclass]
+struct Mosaic {
+    images: skydiff::Mosaic<f32>,
+    wcs: Wcs,
+}
+
+#[pymethods]
+impl Mosaic {
+    #[new]
+    fn new(header: &str, shape: (usize, usize), smoothing: f64) -> PyResult<Self> {
+        let wcs = Wcs::from_header(&Header::new(header)).map_err(to_python)?;
+        let images = skydiff::Mosaic::new(shape, smoothing);
+        Ok(Mosaic { images, wcs })
+    }
+
+    fn add(
+        &mut self,
+        py: Python<'_>,
+        image: PyReadonlyArray2<'_, f32>,
+        variance: PyReadonlyArray2<'_, f32>,
+        header: &str,
+    ) -> PyResult<()> {
+        let tile = Wcs::from_header(&Header::new(header)).map_err(to_python)?;
+        let (image, variance) = (image.as_array(), variance.as_array());
+        let (images, wcs) = (&mut self.images, &self.wcs);
+        let added = py.detach(|| {
+            let to_tile = Mapping::between(wcs, &tile, images.image.dim());
+            images.add(image, variance, &to_tile)
+        });
+        added.map_err(to_python)
+    }
+
+    /// Copies of the image and its variance.
+    fn images<'py>(&self, py: Python<'py>) -> [Bound<'py, PyArray2<f32>>; 2] {
+        [&self.images.image, &self.images.variance].map(|image| image.to_pyarray(py))
+    }
+}
+
 #[pyfunction]
 fn check_transients(
     py: Python<'_>,
@@ -581,6 +619,7 @@ fn find_cosmic_rays<'py>(
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Gpu>()?;
     m.add_class::<Difference>()?;
+    m.add_class::<Mosaic>()?;
     m.add_class::<Stack>()?;
     m.add_class::<ZogyDifference>()?;
     m.add_function(wrap_pyfunction!(device_count, m)?)?;
