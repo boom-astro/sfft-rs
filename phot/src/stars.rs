@@ -209,17 +209,31 @@ pub fn sources(image: ArrayView2<f32>, noise: f64, width: f64) -> Vec<Source> {
     let quieter: f64 = taper.iter().map(|&t| f64::from(t * t)).sum();
     let least = (DETECTED * noise * quieter) as f32;
     let (ny, nx) = image.dim();
+    let smooth_slice = smooth.as_slice().expect("smoothed image is contiguous");
     (1..ny.saturating_sub(1))
         .into_par_iter()
         .flat_map_iter(|y| {
-            let smooth = &smooth;
-            (1..nx.saturating_sub(1)).filter_map(move |x| {
-                let v = smooth[[y, x]];
-                let neighbours = |dy: usize, dx: usize| smooth[[y + dy - 1, x + dx - 1]];
+            let r_prev = &smooth_slice[(y - 1) * nx..y * nx];
+            let r_curr = &smooth_slice[y * nx..(y + 1) * nx];
+            let r_next = &smooth_slice[(y + 1) * nx..(y + 2) * nx];
+            let mut row_sources = Vec::new();
+            for x in 1..nx.saturating_sub(1) {
+                let v = r_curr[x];
+                if v <= least {
+                    continue;
+                }
                 // Of equal neighbours, the last one is the peak.
-                let is_peak = v > least
-                    && (0..4).all(|i| v >= neighbours(i / 3, i % 3))
-                    && (5..9).all(|i| v > neighbours(i / 3, i % 3));
+                let is_peak = v >= r_prev[x - 1]
+                    && v >= r_prev[x]
+                    && v >= r_prev[x + 1]
+                    && v >= r_curr[x - 1]
+                    && v > r_curr[x + 1]
+                    && v > r_next[x - 1]
+                    && v > r_next[x]
+                    && v > r_next[x + 1];
+                if !is_peak {
+                    continue;
+                }
                 let vertex = |before: f32, after: f32| {
                     let bend = f64::from(before - 2.0 * v + after);
                     if bend < 0.0 {
@@ -228,14 +242,15 @@ pub fn sources(image: ArrayView2<f32>, noise: f64, width: f64) -> Vec<Source> {
                         0.0
                     }
                 };
-                is_peak.then(|| Source {
+                row_sources.push(Source {
                     at: [
-                        y as f64 + vertex(neighbours(0, 1), neighbours(2, 1)),
-                        x as f64 + vertex(neighbours(1, 0), neighbours(1, 2)),
+                        y as f64 + vertex(r_prev[x], r_next[x]),
+                        x as f64 + vertex(r_curr[x - 1], r_curr[x + 1]),
                     ],
                     height: v,
-                })
-            })
+                });
+            }
+            row_sources
         })
         .collect()
 }
@@ -265,6 +280,7 @@ fn smoothed(image: ArrayView2<f32>, taper: &[f32]) -> Array2<f32> {
     let (ny, nx) = image.dim();
     let half = taper.len() / 2;
     let mut out: Array2<f32> = Array2::zeros((ny, nx));
+    let img_slice = image.as_slice();
     out.axis_iter_mut(Axis(0))
         .into_par_iter()
         .enumerate()
@@ -274,20 +290,28 @@ fn smoothed(image: ArrayView2<f32>, taper: &[f32]) -> Array2<f32> {
                 line.fill(0.0);
                 for (i, &t) in taper.iter().enumerate() {
                     if let Some(from) = (y + i).checked_sub(half).filter(|&from| from < ny) {
-                        let src = image.row(from);
-                        for (dst, &v) in line.iter_mut().zip(src.iter()) {
-                            if !v.is_nan() {
-                                *dst += t * v;
+                        if let Some(slice) = img_slice {
+                            let src = &slice[from * nx..(from + 1) * nx];
+                            for (dst, &v) in line.iter_mut().zip(src) {
+                                // Branchless NaN-to-zero allows SIMD FMA auto-vectorization.
+                                let clean = if v.is_nan() { 0.0 } else { v };
+                                *dst += t * clean;
+                            }
+                        } else {
+                            let src = image.row(from);
+                            for (dst, &v) in line.iter_mut().zip(src.iter()) {
+                                let clean = if v.is_nan() { 0.0 } else { v };
+                                *dst += t * clean;
                             }
                         }
                     }
                 }
                 let out_slice = out_row.as_slice_mut().expect("contiguous output row");
+                let center = taper[half];
                 for x in half..nx.saturating_sub(half) {
-                    let window = &line[x - half..x + half + 1];
-                    let mut sum = 0.0f32;
-                    for (&t, &v) in taper.iter().zip(window) {
-                        sum += t * v;
+                    let mut sum = center * line[x];
+                    for d in 1..=half {
+                        sum += taper[half + d] * (line[x - d] + line[x + d]);
                     }
                     out_slice[x] = sum;
                 }
