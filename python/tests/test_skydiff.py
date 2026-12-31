@@ -331,3 +331,50 @@ def test_a_gpu_gives_the_same(pair):
     assert gpu.fitted == cpu.fitted
     np.testing.assert_allclose(gpu.image, cpu.image, atol=1e-3)
     np.testing.assert_allclose(gpu.variance, cpu.variance, rtol=1e-5)
+
+
+def test_finer_tiles_make_a_reference(pair):
+    science, _ = pair
+    random = np.random.default_rng(1)
+    stars = [
+        (random.uniform(0, SHAPE[0]), random.uniform(0, SHAPE[1]), 10 ** random.uniform(2, 3.5))
+        for _ in range(150)
+    ]
+    # Four times finer, with stars half as wide as those of the science image.
+    fine, width, size = 4, 0.7, (650, 1500)
+
+    def tile(first, seed):
+        y, x = (np.arange(first[i], first[i] + size[i]) / fine for i in (0, 1))
+        image = np.random.default_rng(seed).normal(size=size) * 0.05
+        for y0, x0, flux in stars:
+            rows, columns = np.abs(y - y0) < 5, np.abs(x - x0) < 5
+            light = star(y[rows, None] - y0, x[None, columns] - x0, width) / fine**2
+            image[np.ix_(rows, columns)] += flux * light
+        cards = {
+            "CRPIX1": 179.0 * fine + 1 - first[1],
+            "CRPIX2": 149.0 * fine + 1 - first[0],
+            "CD1_1": -7e-5 / fine,
+            "CD2_2": 7e-5 / fine,
+        }
+        text = "\n".join(f"{key:8}= {value}" for key, value in cards.items())
+        kept = [card for card in header(0.0).split("\n") if card.split("=")[0].strip() not in cards]
+        return image, np.full(size, 0.05**2), "\n".join([*kept, text])
+
+    tiles = (tile(first, seed) for seed, first in enumerate([(-20, -30), (570, -30)]))
+    image, variance = skydiff.mosaic(tiles, science.header, SHAPE)
+    assert np.isfinite(image).all() and image.dtype == np.float32
+    assert np.allclose(variance, (0.05 * fine) ** 2, rtol=1e-4)
+    offsets = np.arange(25) - 12
+    psf = star(offsets[:, None], offsets[None, :], np.hypot(width, 0.7))
+    sigma = float(np.sqrt(np.median(variance)))
+    sources = skydiff.find_sources(image, sigma, psf)
+    reference = skydiff.Exposure(image, variance, psf, sigma, sources, science.header)
+    d = skydiff.subtract(science, reference, device="cpu")
+    assert abs(d.scale_at(150, 180) - 0.8) < 0.01
+    y, x, flux = TRANSIENT
+    found = skydiff.find_transients(d, science.psf)
+    [match] = found[np.hypot(found["y"] - y, found["x"] - x) < 1]
+    assert abs(match["flux"] - flux) < 4 * match["error"]
+    assert d.residual(science.sources) < 0.05
+    pulls = (d.image / np.sqrt(d.variance))[60:-60, 60:-60]
+    assert abs(np.nanstd(pulls[np.abs(pulls) < 5]) - 1) < 0.05

@@ -45,6 +45,7 @@ mod fit;
 mod fits;
 mod fourier;
 mod model;
+mod mosaic;
 mod pair;
 mod pixel;
 mod sources;
@@ -63,6 +64,7 @@ pub use error::Error;
 pub use fit::{Noise, Solution};
 pub use fits::{Fits, Header};
 pub use model::{Model, Regularization, Scaling};
+pub use mosaic::Mosaic;
 pub use pair::{
     Changes, Exposure, MatchedPair, PairDifference, match_pair, residual, residuals, subtract_pair,
 };
