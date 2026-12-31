@@ -642,7 +642,7 @@ impl Sum {
         let block = [y / TILE, x / TILE];
         let (scatter, level) = (self.scatter[block], self.level[block]);
         let (scatter, level) = (f64::from(scatter), f64::from(level));
-        // Those that the sum leaves out stay: a flux that changes so much is seldom real.
+        // Images that the sum leaves out stay: a flux that changes so much is seldom real.
         let there = self.layers.iter().filter_map(|layer| {
             let (at, [flux, error, blank]) = layer.on_sky(sky)?;
             Some((layer, at, [flux - level, error, blank]))
@@ -800,8 +800,9 @@ fn significance<'a>(values: impl Iterator<Item = &'a [f64; 3]>, scatter: f64) ->
     sum / (scatter * own.sqrt()).hypot(shared)
 }
 
-/// Where a source peaks between the pixels, from the highest of them, and its width as that of a Gaussian, from its
-/// light two pixels before and after a pixel over the light there. `None` if it has no end.
+/// Where a source peaks between the pixels, from the highest of them, and its width as that
+/// of a Gaussian, from its light two pixels before and after that one over the light there.
+/// `None` if it has no end.
 fn peak(sides: [f64; 2]) -> Option<[f64; 2]> {
     // The logarithm of a Gaussian is a parabola.
     let [before, after] = sides.map(|v| v.max(0.05).ln());
