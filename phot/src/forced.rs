@@ -1,5 +1,5 @@
 use ndarray::{Array2, ArrayView2, s};
-use skydiff::{Basis, Mapping, Model, Scaling, match_calibrated_pair, match_pair};
+use skydiff::{Basis, Mapping, Model, Scaling, Solution, match_calibrated_pair, match_pair};
 
 use crate::psf::{Psf, solve3};
 use crate::sky::median;
@@ -11,6 +11,9 @@ use crate::{Error, Exposure, Tie, separation, unit_vector};
 const SOURCE: f64 = 10.0;
 /// Fewer pixels of sources do not tell the kernel.
 const FITTED: usize = 500;
+/// The light of a kernel in absolute value next to its sum, beyond which it is fitted to
+/// noise.
+const NOISY: f64 = 30.0;
 /// The flux is fitted in a box of this half-width, above the sky between these
 /// distances from the source.
 const FIT: f64 = 2.0;
@@ -395,6 +398,7 @@ impl Pair {
                 *variance = (template.noise * template.noise) as f32;
             }
         }
+        let middle = [shape.0, shape.1].map(|n| (n as f64 - 1.0) / 2.0);
         let model = Model {
             half_width: exposure.camera.half_width,
             kernel: Basis::Polynomial {
@@ -409,7 +413,9 @@ impl Pair {
         let (map, interpolation) = (Some(&to_template), exposure.camera.interpolation);
         let matched = match_pair(&model, &science, &reference, map, interpolation, None);
         let matched = match matched {
-            Ok(matched) if matched.fitted >= FITTED => matched,
+            Ok(matched) if matched.fitted >= FITTED && !is_noise(&matched.solution, middle) => {
+                matched
+            }
             Ok(_) | Err(skydiff::Error::Weights) => {
                 match_calibrated_pair(&science, &reference, map, interpolation)?
             }
@@ -420,10 +426,9 @@ impl Pair {
         let (rows, columns) = place.on(shape);
         let start = [rows.start, columns.start];
         let difference = matched.decorrelate_part(rows, columns)?;
-        let middle = exposure.psf.reach().max(template.psf.reach());
-        let mut point = Array2::zeros((2 * middle + 1, 2 * middle + 1));
-        point[[middle, middle]] = 1.0;
-        let middle = [shape.0, shape.1].map(|n| (n as f64 - 1.0) / 2.0);
+        let reach = exposure.psf.reach().max(template.psf.reach());
+        let mut point = Array2::zeros((2 * reach + 1, 2 * reach + 1));
+        point[[reach, reach]] = 1.0;
         Ok(Pair {
             template: j,
             around: Around {
@@ -450,6 +455,11 @@ impl Pair {
         let steady = self.steady.flux(psf, at).map_or(0.0, |(flux, _)| flux);
         Some((flux, error.hypot(INEXACT * steady)))
     }
+}
+
+fn is_noise(solution: &Solution, at: [f64; 2]) -> bool {
+    let kernel = solution.kernel_at(at);
+    kernel.mapv(f64::abs).sum() > NOISY * kernel.sum()
 }
 
 /// Where the part of an image around a source is.
