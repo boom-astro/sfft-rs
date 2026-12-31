@@ -55,6 +55,10 @@ const SCORES: [f64; 2] = [0.9, 0.5];
 const UNLIKELY: f64 = 0.05;
 /// Degrees north and east from a candidate to a place that tells how much fluxes scatter.
 const BESIDE: [f64; 2] = [2.0 / 3600.0, 3.0 / 3600.0];
+/// Pixels keep their mean time in this many steps, of at least this many days: more take
+/// much more space, and a stack does not tell a time that well.
+const STEPS: f64 = 64.0;
+const STEP: f64 = 0.05;
 /// Half the side of a cutout.
 const HALF: usize = 31;
 
@@ -409,6 +413,8 @@ struct Sum {
     /// from them.
     scatter: Array2<f32>,
     level: Array2<f32>,
+    /// The mean time of the images at each pixel, by how much they count, in steps.
+    dates: Array2<u8>,
     /// The width of a source in pixels, as that of a Gaussian.
     width: f64,
 }
@@ -434,7 +440,13 @@ pub fn stack(
     if layers.len() < least.max(1) {
         return Ok(None);
     }
-    let sum = Sum::new(layers, plate);
+    let times: Vec<f64> = layers.iter().map(|layer| layer.mjd).collect();
+    let [first, last] = [f64::INFINITY, f64::NEG_INFINITY].map(|from| {
+        let pick = if from > 0.0 { f64::min } else { f64::max };
+        times.iter().copied().fold(from, pick)
+    });
+    let when = [first, ((last - first) / STEPS).max(STEP)];
+    let sum = Sum::new(layers, plate, when);
     // The corner of an image may reach into the cell without a pixel that has a value.
     let Some(noise) = middle(sum.error.iter().copied()) else {
         return Ok(None);
@@ -450,11 +462,6 @@ pub fn stack(
         one.score = one.span.as_ref().map(|span| span.score(one.flux));
     }
     let cutouts = candidates.iter().map(|one| sum.cutouts(one.at)).collect();
-    let times: Vec<f64> = sum.layers.iter().map(|layer| layer.mjd).collect();
-    let [first, last] = [f64::INFINITY, f64::NEG_INFINITY].map(|from| {
-        let pick = if from > 0.0 { f64::min } else { f64::max };
-        times.iter().copied().fold(from, pick)
-    });
     let thousandth = |mjd: f64| (1000.0 * mjd).round() as i64;
     let (band, Cell { row, column }) = (&images[0].band, cell);
     let header = Header {
@@ -483,28 +490,30 @@ pub fn stack(
         }),
     };
     let response = |offset: [f64; 2]| sum.light(offset);
-    Ok(Some(Pack::of(
-        header, response, &sum.flux, &sum.error, cutouts,
-    )))
+    let mut pack = Pack::of(header, response, &sum.flux, &sum.error, cutouts);
+    (pack.dates, pack.when) = (sum.dates, when);
+    Ok(Some(pack))
 }
 
 impl Sum {
-    fn new(layers: Vec<Layer>, plate: Plate) -> Sum {
+    fn new(layers: Vec<Layer>, plate: Plate, when: [f64; 2]) -> Sum {
         let across = SIDE / TILE;
         let blocks = (0..across * across).into_par_iter().map(|i| {
             let corner = [i / across * TILE, i % across * TILE];
-            block(&layers, corner)
+            block(&layers, corner, when)
         });
         let blocks: Vec<Block> = blocks.collect();
         let empty = || Array2::from_elem((SIDE, SIDE), f32::NAN);
         let (mut flux, mut error) = (empty(), empty());
         let mut scatter = Array2::ones((across, across));
         let mut level = Array2::zeros((across, across));
+        let mut dates = Array2::zeros((SIDE, SIDE));
         for (i, block) in blocks.into_iter().enumerate() {
             let (y, x) = (i / across, i % across);
             let part = s![y * TILE..(y + 1) * TILE, x * TILE..(x + 1) * TILE];
             flux.slice_mut(part).assign(&block.flux);
             error.slice_mut(part).assign(&block.error);
+            dates.slice_mut(part).assign(&block.dates);
             scatter[[y, x]] = block.scatter;
             level[[y, x]] = block.level;
         }
@@ -517,6 +526,7 @@ impl Sum {
             error,
             scatter,
             level,
+            dates,
         }
     }
 
@@ -818,18 +828,26 @@ struct Block {
     error: Array2<f32>,
     scatter: f32,
     level: f32,
+    dates: Array2<u8>,
 }
 
-fn block(layers: &[Layer], corner: [usize; 2]) -> Block {
+/// `when` is the first time and the length of a step (MJD, days).
+fn block(layers: &[Layer], corner: [usize; 2], when: [f64; 2]) -> Block {
     let mut values = Vec::with_capacity(layers.len());
+    let mut dates = Array2::zeros((TILE, TILE));
     let sums = Array2::from_shape_fn((TILE, TILE), |(y, x)| {
         let at = [(corner[0] + y) as f64, (corner[1] + x) as f64];
         values.clear();
-        values.extend(
-            layers
-                .iter()
-                .filter_map(|layer| layer.at(layer.places.at(at))),
-        );
+        let (mut weights, mut sum) = (0.0, 0.0);
+        values.extend(layers.iter().filter_map(|layer| {
+            let value = layer.at(layer.places.at(at))?;
+            let weight = f64::from(value[1]).powi(-2);
+            weights += weight;
+            sum += weight * (layer.mjd - when[0]);
+            Some(value)
+        }));
+        // It is 0 where there are none.
+        dates[[y, x]] = (sum / weights / when[1]).round() as u8;
         mean(&mut values).unwrap_or([f32::NAN; 3])
     });
     // What the images have in common, such as the noise of their references, does not get
@@ -843,6 +861,7 @@ fn block(layers: &[Layer], corner: [usize; 2]) -> Block {
         error: sums.mapv(|v| (scatter * v[1]).hypot(v[2])),
         scatter,
         level,
+        dates,
     }
 }
 

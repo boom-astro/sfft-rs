@@ -93,6 +93,10 @@ pub struct Pack {
     holes: Array2<u32>,
     weights: Vec<f32>,
     core: Vec<f32>,
+    /// Of a stack, the mean time of the images that each pixel is on, in steps, and the
+    /// first one with the length of a step (MJD, days).
+    pub(crate) dates: Array2<u8>,
+    pub(crate) when: [f64; 2],
 }
 
 /// A reference as its pack has it.
@@ -227,6 +231,8 @@ impl Pack {
             holes: Array2::zeros((0, 0)),
             weights: Vec::new(),
             core: Vec::new(),
+            dates: Array2::zeros((0, 0)),
+            when: [0.0; 2],
         }
     }
 
@@ -283,6 +289,14 @@ impl Pack {
                 )
                 .collect(),
         };
+        let date = |(y, x): &(usize, usize)| {
+            let part = self.dates.slice(s![square(*y, ny), square(*x, nx)]);
+            deflated(&part.iter().copied().collect::<Vec<u8>>())
+        };
+        let dates: Vec<Vec<u8>> = match self.dates.is_empty() {
+            true => Vec::new(),
+            false => corners.par_iter().map(date).collect(),
+        };
         let noise = self.header.noise as f32;
         let cutouts: Vec<Vec<u8>> = self
             .cutouts
@@ -326,11 +340,14 @@ impl Pack {
             weights: self.weights.clone(),
             core: self.core.clone(),
             references: past.collect(),
+            dates: sizes(&dates),
+            when: self.when,
         };
         let blocks = std::iter::once(header.as_slice())
             .chain(tiles.iter().map(Vec::as_slice))
             .chain(cutouts.iter().map(Vec::as_slice))
-            .chain(holes.iter().map(Vec::as_slice));
+            .chain(holes.iter().map(Vec::as_slice))
+            .chain(dates.iter().map(Vec::as_slice));
         write_blocks(path, &front, blocks)
     }
 
@@ -387,6 +404,8 @@ impl Pack {
             holes: Array2::zeros((0, 0)),
             weights: Vec::new(),
             core: Vec::new(),
+            dates: Array2::zeros((0, 0)),
+            when: [0.0; 2],
         };
         pack.write(path)?;
         Ok(true)
@@ -400,8 +419,7 @@ impl Pack {
         compressor: &mut Compress,
     ) -> Vec<u8> {
         let (ny, nx) = self.ratio.dim();
-        let ends = |i: usize, n: usize| i * TILE..((i + 1) * TILE).min(n);
-        let part = s![ends(y, ny), ends(x, nx)];
+        let part = s![square(y, ny), square(x, nx)];
         let ratio = self.ratio.slice(part);
         let error = self.error.slice(part);
         let count = ratio.len();
@@ -450,6 +468,11 @@ impl Pack {
     }
 }
 
+/// The rows or columns of a square.
+fn square(i: usize, n: usize) -> std::ops::Range<usize> {
+    i * TILE..((i + 1) * TILE).min(n)
+}
+
 /// The rows or columns of a square with those that the sources in it reach.
 fn wide(i: usize, n: usize) -> std::ops::Range<usize> {
     (i * TILE).saturating_sub(HALF)..((i + 1) * TILE + HALF).min(n)
@@ -474,6 +497,10 @@ struct Front {
     core: Vec<f32>,
     #[serde(default)]
     references: Vec<Reference>,
+    #[serde(default)]
+    dates: Vec<usize>,
+    #[serde(default)]
+    when: [f64; 2],
 }
 
 /// A [`Pack`] in a file, of which only what is asked for is read.
@@ -531,15 +558,12 @@ impl Packed {
     /// The fluxes of sources on the sky, right ascension and declination in degrees;
     /// `None` where this image has none.
     pub fn fluxes(&self, places: &[[f64; 2]]) -> Result<Vec<Option<Forced>>, Error> {
-        let [_, nx] = self.front.plate.shape;
         let mut fluxes = vec![None; places.len()];
         for (tile, places) in self.by_tile(places) {
             let bytes = self.tile(tile)?;
             let size = bytes.len() / 3;
-            let width = TILE.min(nx - tile % nx.div_ceil(TILE) * TILE);
             for (i, at) in places {
-                let p = at.map(|v| v.round().max(0.0) as usize);
-                let k = p[0] % TILE * width + p[1] % TILE;
+                let (p, k) = self.nearest(at);
                 let values = [0, 1, 2].map(|plane| bytes.get(plane * size + k).copied());
                 if let [Some(low), Some(high), Some(error)] = values {
                     let offset = [at[0] - p[0] as f64, at[1] - p[1] as f64];
@@ -548,6 +572,35 @@ impl Packed {
             }
         }
         Ok(fluxes)
+    }
+
+    /// The pixel nearest to a place on the image, and its number in its square.
+    fn nearest(&self, at: [f64; 2]) -> ([usize; 2], usize) {
+        let [y, x] = at.map(|v| v.round().max(0.0) as usize);
+        let columns = square(x / TILE, self.front.plate.shape[1]);
+        ([y, x], y % TILE * columns.len() + x % TILE)
+    }
+
+    /// The mean time of the images that a stack has at places on the sky (MJD); `None` off
+    /// it, and if this is no stack.
+    pub fn dates(&self, places: &[[f64; 2]]) -> Result<Vec<Option<f64>>, Error> {
+        let front = &self.front;
+        let mut dates = vec![None; places.len()];
+        if front.dates.is_empty() {
+            return Ok(dates);
+        }
+        let before = front.tiles.iter().chain(&front.cutouts).chain(&front.holes);
+        let start = self.start + front.header + before.sum::<usize>();
+        let [first, step] = front.when;
+        for (tile, places) in self.by_tile(places) {
+            let start = start + front.dates[..tile].iter().sum::<usize>();
+            let steps = inflated(&bytes(&self.file, start, front.dates[tile])?)?;
+            for (i, at) in places {
+                let step_of = steps.get(self.nearest(at).1);
+                dates[i] = step_of.map(|n| first + step * f64::from(*n));
+            }
+        }
+        Ok(dates)
     }
 
     /// The references from before a time (MJD), and how much of all together each counts.

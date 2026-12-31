@@ -455,11 +455,10 @@ pub fn send_each(
     threshold: f64,
 ) -> Result<usize, Error> {
     let write = |_: &str, sources: &[Source], alerts: Vec<Value>| {
-        let day = date(sources[0].image.mjd)[..10].replace('-', "");
-        let folder = folder.join(day);
-        create_dir_all(&folder)?;
         let all = sources.par_iter().zip(alerts);
         all.try_for_each(|(source, alert)| {
+            let folder = folder.join(date(source.mjd)[..10].replace('-', ""));
+            create_dir_all(&folder)?;
             let path = folder.join(format!("{}.avro", source.id));
             Ok(std::fs::write(path, packets.message(alert)?)?)
         })

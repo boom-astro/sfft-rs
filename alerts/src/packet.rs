@@ -107,23 +107,23 @@ impl Packets {
             sources: detections,
             points,
         } = history;
-        let past = |mjd: f64| mjd <= source.image.mjd;
+        let past = |mjd: f64| mjd <= source.mjd;
         let mut before: Vec<&Source> = detections
             .iter()
-            .filter(|s| s.id != source.id && past(s.image.mjd))
+            .filter(|s| s.id != source.id && past(s.mjd))
             .collect();
         let last = before.iter().rposition(|s| s.sent);
-        let told = last.map(|k| before[k].image.mjd);
+        let told = last.map(|k| before[k].mjd);
         before.drain(..known(before.len(), last.map_or(0, |k| k + 1)));
-        let dates = detections.iter().map(|s| s.image.mjd);
+        let dates = detections.iter().map(|s| s.mjd);
         let first = dates.fold(f64::MAX, f64::min);
         let history = before
             .iter()
             .map(|s| Ok(self.detection(s, &*self.header(&s.image)?, first, now)))
             .collect::<Result<Vec<serde_json::Value>, Error>>()?;
-        let seen: Vec<&Source> = detections.iter().filter(|s| past(s.image.mjd)).collect();
-        let points: Vec<&Point> = points.iter().filter(|p| past(p.image.mjd)).collect();
-        let old = points.partition_point(|p| told.is_some_and(|told| p.image.mjd <= told));
+        let seen: Vec<&Source> = detections.iter().filter(|s| past(s.mjd)).collect();
+        let points: Vec<&Point> = points.iter().filter(|p| past(p.mjd)).collect();
+        let old = points.partition_point(|p| told.is_some_and(|told| p.mjd <= told));
         let recent = &points[known(points.len(), old)..];
         let mut alert = json!({
             "schemaVersion": VERSION,
@@ -210,7 +210,7 @@ impl Packets {
             "diaSourceId": s.id,
             "expId": s.image.id,
             "detector": s.image.detector,
-            "midpointMjd": c.span.as_ref().map_or(s.image.mjd, |span| span.middle),
+            "midpointMjd": s.mjd,
             "timeProcessedMjd": now,
             "exposureTime": c.span.as_ref().map(|s| s.exposure_time).or(header.exposure_time),
             "ra": s.sky[0],
@@ -400,12 +400,9 @@ fn statistics(object: &Object, seen: &[&Source], images: usize) -> serde_json::V
     put("nCoverage".into(), json!(images));
     put(
         "firstDiaSourceMjd".into(),
-        json!(seen.first().map(|s| s.image.mjd)),
+        json!(seen.first().map(|s| s.mjd)),
     );
-    put(
-        "lastDiaSourceMjd".into(),
-        json!(seen.last().map(|s| s.image.mjd)),
-    );
+    put("lastDiaSourceMjd".into(), json!(seen.last().map(|s| s.mjd)));
     for band in BANDS {
         let of: Vec<&&Source> = seen.iter().filter(|s| s.image.band == band).collect();
         if of.is_empty() {
@@ -417,7 +414,7 @@ fn statistics(object: &Object, seen: &[&Source], images: usize) -> serde_json::V
         let mean = fluxes.iter().zip(&weights).map(|(f, w)| f * w).sum::<f64>() / sum;
         let slopes = of.iter().enumerate().flat_map(|(i, a)| {
             of[i + 1..].iter().filter_map(move |b| {
-                let days = b.image.mjd - a.image.mjd;
+                let days = b.mjd - a.mjd;
                 (days > 0.0).then_some((whole(b)[0] - whole(a)[0]) / days)
             })
         });
@@ -459,7 +456,7 @@ fn forced(point: &Point, object: &Object, now: f64) -> serde_json::Value {
         "psfFluxErr": error,
         "zeroPoint": ZERO_POINT,
         "psfFitFlags": 0,
-        "midpointMjd": point.image.mjd,
+        "midpointMjd": point.mjd,
         "timeProcessedMjd": now,
     })
 }
