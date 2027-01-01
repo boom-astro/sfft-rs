@@ -55,6 +55,7 @@ skydiff-alerts watch PROGRAM FOLDER \
 | Command | Purpose |
 |---|---|
 | `stack STORE FOLDER DAYS [--end MJD] [--within W,E,S,N] [--least N]` | Coadd difference-image `.pack` flux/error maps over `DAYS` days ending at `--end` (default: latest image in `STORE`) on cells (`0.1°` wide for Roman) per band with at least `--least` (default `3`) images. Writes stack `.pack` files into `FOLDER`. |
+| `drift STORE [--hours N] [--within W,E,S,N] [--since MJD] [--end MJD] [--least N] [--threshold N] [--slowest N] [--backward]` | Shift and stack: add up the maps of at least `--least` (default `3`) exposures within `--hours` (default `12`) in all bands along the paths of objects at `28–150 au`, and print each detection with its rate as a line of JSON. |
 | `images STORE [--part N] PACK...` | Register image headers into `STORE` without linking candidates (step 1 of multi-node sharded linking). |
 | `link STORE --part N --within W,E,S,N` | Link only candidates within `[W, E] × [S, N]` degrees using shard number `N` (`0..=1999`) so object and source IDs never collide across shards. |
 
