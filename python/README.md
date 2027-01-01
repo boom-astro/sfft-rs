@@ -131,3 +131,9 @@ cd skydiff/python && maturin build --release --out ../wheels
 ```
 
 For GPUs, first run `make -C cuda` with the CUDA toolkit and copy `cuda/libsfft_cuda.so` to `python/python/skydiff/`, or give its path in `SFFT_CUDA_LIBRARY`.
+
+## Further documentation
+
+- [Complete Python API reference](../docs/python-api.md)
+- [Algorithms & architecture](../docs/algorithms.md)
+- [Benchmarks & testing](../docs/benchmarks.md)

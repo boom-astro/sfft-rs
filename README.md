@@ -1,8 +1,54 @@
 # skydiff
 
-Astronomical image subtraction in Rust, and what comes after it: transients, light curves and alerts.
+Astronomical image subtraction in Rust (with Python bindings and optional NVIDIA CUDA acceleration), plus end-to-end forced photometry and real-time alert generation.
 
-Its main method is the Saccadic Fast Fourier Transform (SFFT) algorithm of [Hu et al. (2022)](https://doi.org/10.3847/1538-4357/ac7394), ported from [SFFT](https://github.com/thomasvrussell/sfft), the authors' Python package. A reference image is convolved with a kernel that varies over the field, so that it matches a science image, and is subtracted from it. The kernel, the flux scale and the background difference are fitted together by linear least squares.
+Its core subtraction methods are the Saccadic Fast Fourier Transform (SFFT) algorithm of [Hu et al. (2022)](https://doi.org/10.3847/1538-4357/ac7394), ported from [SFFT](https://github.com/thomasvrussell/sfft), and [ZOGY](https://doi.org/10.3847/0004-637X/830/1/27) (Zackay, Ofek & Gal-Yam 2016). For undersampled space telescopes, `skydiff-alerts` adds a 2× fine-grid B-spline reference solver, crowded-field PSF deblending, and a GBDT + CNN real/bogus classifier.
+
+## Components & Survey Support
+
+| Component | Purpose | Surveys | Docs |
+|---|---|---|---|
+| **[`skydiff`](src)** (root crate) | SFFT & ZOGY image subtraction, astrometric alignment, mosaicking, noise decorrelation, stacking, transient extraction | Any 2D FITS/WCS image | Below, [Algorithms](docs/algorithms.md) |
+| **[`python`](python)** | Python (`skydiff`) bindings for SFFT, ZOGY, mosaicking, stacking, GPU execution, and resumable batch runs | Any NumPy/FITS image | [`python/README.md`](python/README.md), [Python API](docs/python-api.md) |
+| **[`cuda`](cuda)** | Runtime-loaded NVIDIA CUDA library (`libsfft_cuda.so`) for multi-stream GPU SFFT | Any 2D image | [Benchmarks](docs/benchmarks.md) |
+| **[`phot`](phot)** (`forced-phot` / `roman-phot`) | Cutout-based forced-photometry light curves over line-delimited JSON | Roman WFI, JWST NIRCam, ZTF, DECam, ATLAS | [`phot/README.md`](phot/README.md), [Protocol](docs/forced-phot-protocol.md), [Surveys](docs/surveys.md) |
+| **[`alerts`](alerts)** (`skydiff-alerts`) | Full-frame MAST watcher, undersampled subtraction, SQLite object linking, difference stacking, RAPID/BOOM Avro + Kafka alerts | Roman WFI, JWST NIRCam | [`alerts/README.md`](alerts/README.md), [Operations](docs/alerts-operations.md), [Alert Schema](docs/alert-schema.md) |
+
+## Documentation
+
+- **[Algorithms & Architecture](docs/algorithms.md)** — SFFT, ZOGY, and the undersampled fine-grid `Scene` + crowded PSF + ML scoring + stacking pipeline.
+- **[Supported Surveys & Cameras](docs/surveys.md)** — Roman WFI, JWST NIRCam, ZTF, DECam, and ATLAS file formats, masks, zero points, PSF handling, and adding new cameras.
+- **[`skydiff-alerts` Operations & CLI](docs/alerts-operations.md)** — Complete CLI reference, multi-node/HTCondor scaling (`alerts/osg/`), `store.sqlite` schema, and model training.
+- **[Alert Schema & BOOM/Kafka Format](docs/alert-schema.md)** — RAPID v00.10 wire framing, schema `10` vs stack schema `1000010`, Roman vs JWST fields, and BOOM `--each` layout.
+- **[`forced-phot` Protocol](docs/forced-phot-protocol.md)** — Stdin/stdout JSON commands, response fields, `Aim` modes (`known`, `nucleus`), `left_out` reasons, and Rust library usage.
+- **[Python API Reference](docs/python-api.md)** — Complete reference for `skydiff` functions, result types, GPU device control, exceptions, and `skydiff.batch`.
+- **[Benchmarks & Testing](docs/benchmarks.md)** — Current CPU/GPU timings across all surveys, test suites, CUDA verification, and thread-count determinism.
+
+## Quickstart & Installation
+
+Requires **Rust ≥ 1.88** (plus `g++`, `make`, and `perl` when building `skydiff-alerts` for bundled `rdkafka`/`sqlite`).
+
+```bash
+# Build the workspace (core library, forced-phot, and skydiff-alerts)
+cargo build --release --workspace
+
+# Optional: build the CUDA shared library (requires NVIDIA CUDA toolkit)
+make -C cuda
+export SFFT_CUDA_LIBRARY="$PWD/cuda/libsfft_cuda.so"
+
+# Optional: install the Python package
+pip install ./python
+```
+
+Pre-built containers with `forced-phot`, `roman-phot`, `skydiff-alerts`, and the Python package are published to GHCR (and synced to CVMFS for OSG):
+
+```bash
+# CPU container
+docker run --rm ghcr.io/boom-astro/skydiff skydiff-alerts --help
+
+# GPU container (also runs on CPU-only machines)
+docker run --rm --gpus all ghcr.io/boom-astro/skydiff-gpu python -c "import skydiff; print(skydiff.get_device())"
+```
 
 ## What works
 
@@ -126,11 +172,11 @@ let (flux, error) = d.flux_at([y, x]).ok_or("no value there")?;
 let covered = d.covered.view();
 ```
 
-### On a GPU
+### On a GPU & Performance
 
 `cuda::Gpu::subtract_pair` does the same on an NVIDIA GPU, with the feature `cuda`. The CUDA code is in [`cuda`](cuda), a library that is looked for when the program runs, so that one build serves machines with and without a GPU. `make -C cuda` builds it with the CUDA toolkit; give its path in `SFFT_CUDA_LIBRARY`. To use it, a machine needs only the NVIDIA driver.
 
-A pair of 4094 × 2046 pixels (one CCD of DECam) takes 0.15 s on an RTX A5000 and 2.5 s on one CPU core beside it, with a single fit. Repeating the fit costs little on a GPU and about 40% more time on a CPU. Several threads can share a GPU, each with its own `Gpu`: with four, an H100 takes 0.06 s a pair.
+A DECam CCD (`4094 × 2046`, Lanczos-3 alignment + SFFT fit + change-rejected refit + decorrelation) takes **~0.03 s** on an NVIDIA A100 (4 workers), **0.11 s** on an A40 (4 workers), **0.43 s** on 16 AMD EPYC 7763 cores, or **1.93 s** on 1 EPYC core (~2 s per full 60-CCD exposure on 1 A100 or a 64-core CPU node). Full Roman `4088 × 4088` undersampled alert reduction takes **11–20 s** (sparse), **35 s** (Bulge), or **49 s** (LMC) per SCA on 8 EPYC threads. See [Benchmarks & Testing](docs/benchmarks.md) for all surveys.
 
 ### From Python
 
