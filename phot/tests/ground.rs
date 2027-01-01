@@ -59,6 +59,7 @@ fn image(sources: &[([f64; 2], f64)], fwhm: f64, shift: [f64; 2], seed: u64) -> 
         suspect: None,
         rays_marked: true,
         rays: None,
+        access: None,
         scatter: None,
         noise: Noise::Gain(GAIN),
         wcs: Wcs::Fits(Box::new(

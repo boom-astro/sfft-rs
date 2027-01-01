@@ -41,6 +41,7 @@ pub fn open(mut fits: Fits) -> Result<Image, Error> {
         suspect: None,
         rays_marked: false,
         rays: None,
+        access: None,
         scatter: None,
         noise: Noise::Gain(header.number("GAIN")?),
         wcs: Wcs::Fits(Box::new(skydiff::Wcs::from_header(&header)?)),

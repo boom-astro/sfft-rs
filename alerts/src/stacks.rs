@@ -332,6 +332,7 @@ mod tests {
             offset: [0.0; 2],
             depth: 10.0,
             pack: PathBuf::new(),
+            access: None,
         })
     }
 

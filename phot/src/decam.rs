@@ -67,6 +67,7 @@ pub fn open(path: &Path, mut fits: Fits, position: [f64; 2]) -> Result<Image, Er
         suspect: None,
         rays_marked: true,
         rays: None,
+        access: None,
         scatter: None,
         noise: Noise::Gain(gain?),
         wcs: Wcs::Fits(Box::new(wcs)),

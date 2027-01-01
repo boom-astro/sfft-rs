@@ -16,6 +16,8 @@ pub struct Image {
     pub rays_marked: bool,
     /// The pixels where their light was taken out, if what remains can be far off.
     pub rays: Option<Array2<bool>>,
+    /// Who ZTF lets see it: 1 for everyone, 2 for its partners, 3 for Caltech.
+    pub access: Option<i32>,
     /// How far the stars that gave it its sky coordinates are from them, in arcseconds,
     /// if the file tells.
     pub scatter: Option<f64>,

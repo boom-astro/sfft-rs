@@ -105,7 +105,7 @@ Because `measure` jobs are completely independent, large backlogs can be fanned 
 
 | Table | Primary Key | Key Columns |
 |---|---|---|
-| `images` | `id` | `name` (unique), `band`, `detector` (`0` for stacks, `1..=18` Roman, `1..=10` JWST, `1..=64` ZTF), `mjd`, `ra`, `dec`, `north`, `east`, `depth`, `pack` |
+| `images` | `id` | `name` (unique), `band`, `detector` (`0` for stacks, `1..=18` Roman, `1..=10` JWST, `1..=64` ZTF), `mjd`, `ra`, `dec`, `north`, `east`, `depth`, `pack`, `access` (who may see one of ZTF: `1` everyone, `2` its partners, `3` Caltech) |
 | `objects` | `id` | `zone` (1″ Dec strip), `ra`, `dec`, `ra0`, `dec0`, `weight` |
 | `sources` | `id` | `object`, `image`, `candidate`, `ra`, `dec`, `flux`, `error`, `score` (single-image), `trust`, `total` (multi-exposure score), `north`, `east` (proper motion if moving), `sent` (MJD when emitted), `mjd` (exact per-place date for stacks) |
 | `forced` | `(object, image)` | `flux`, `error`, `held` (flux held in references), `whole` (total flux error), `base` (baseline error), `mjd` (per-pixel stack MJD) |
