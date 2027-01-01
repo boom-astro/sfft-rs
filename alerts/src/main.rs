@@ -7,9 +7,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use alerts::{
-    Archive, Area, Cell, Error, FEW, Job, Known, Model, Pack, Packed, Packets, RULE, Rules, Shelf,
-    Stacks, Store, Stored, Survey, Telescope, Topic, append, choose, measure, open, plan, read,
-    send, send_each, stack_of, vary,
+    Archive, Area, Cell, Drift, Error, FEW, Job, Known, Model, Pack, Packed, Packets, RULE, Rules,
+    Shelf, Stacks, Store, Stored, Survey, Telescope, Topic, append, cells, choose, drift, measure,
+    open, plan, read, send, send_each, stack_of, together, vary,
 };
 use phot::parse_mjd;
 use rayon::prelude::*;
@@ -58,6 +58,14 @@ to find what is too faint for one image:
                                               out in packs that can be linked in a store of
                                               their own. What alerts of its images show gets
                                               no score
+  skydiff-alerts drift STORE [--hours N] [--within W,E,S,N] [--since MJD] [--end MJD]
+              [--least N] [--threshold N] [--slowest N] [--backward]
+                                              adds up the differences of at least 3 exposures
+                                              within 12 hours, in all bands together, along
+                                              the paths of objects beyond Neptune, and prints
+                                              a line of JSON for each that stands out by 7
+                                              times the noise, with its speed. Backward, all
+                                              that it finds is false
 to link a large part of the sky on many computers:
   skydiff-alerts images STORE [--part N] PACK... adds images, but not what changed in them
   skydiff-alerts link STORE --part N --within W,E,S,N
@@ -203,6 +211,19 @@ fn run(arguments: &[&str]) -> Result<(), Error> {
                 &options,
                 &say,
             )?;
+        }
+        ["drift", store, options @ ..] => {
+            let values = [
+                "--hours",
+                "--within",
+                "--since",
+                "--end",
+                "--least",
+                "--threshold",
+                "--slowest",
+            ];
+            let options = Options::read(options, &values, &["--backward"])?;
+            drift_all(Path::new(store), &options, &say)?;
         }
         ["follow", store, earlier] => {
             if !Path::new(earlier).exists() {
@@ -373,6 +394,51 @@ fn stack_all(
             let name = &pack.header.name;
             pack.write(&folder.join(format!("{name}.pack")))?;
             say(pack.header.to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Looks for what moves in images taken together, in each [`Cell`].
+fn drift_all(store: &Path, options: &Options, say: &impl Fn(String)) -> Result<(), Error> {
+    if !store.exists() {
+        return Err(Error::Input(format!("no store {}", store.display())));
+    }
+    let store = Store::open(store)?;
+    let value = |name: &str, usual: f64| options.get(name).map_or(Ok(usual), number);
+    let how = Drift {
+        threshold: value("--threshold", 7.0)?,
+        least: value("--least", FEW as f64)? as usize,
+        slowest: value("--slowest", 0.1)?,
+        backward: options.get("--backward").is_some(),
+    };
+    let (hours, times) = (
+        value("--hours", 12.0)?,
+        [value("--since", f64::MIN)?, value("--end", f64::MAX)?],
+    );
+    let area = options.get("--within").map(within).transpose()?;
+    let mut images: Vec<Stored> = Vec::new();
+    for band in store.bands()? {
+        images.extend(store.taken(&band, times)?);
+    }
+    let cells = cells(&images).into_iter();
+    let cells = cells.filter(|cell| area.is_none_or(|area| area.holds(cell.middle(), 0.0)));
+    for cell in cells {
+        let near = images.iter().filter(|image| cell.meets(image));
+        let near: Vec<Stored> = near.cloned().collect();
+        for group in together(&near, hours) {
+            let found = drift(&group, cell, &how)?;
+            say(format!(
+                "{} {}: {} images from {:.3}, {} found",
+                cell.row,
+                cell.column,
+                group.len(),
+                group[0].mjd,
+                found.len()
+            ));
+            for one in found {
+                println!("{}", serde_json::to_string(&one)?);
+            }
         }
     }
     Ok(())

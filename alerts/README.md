@@ -168,6 +168,27 @@ The fluxes are those of the PSF fitted at the middle of the pixel, so they need 
 
 `repack` writes packs of the old format in the new one, with the same values. They do not tell how much each reference counts, so the fluxes of their light curves stay those of the differences. `show` prints what a pack holds as JSON, `flux` gives the flux at any place in it, and `moving` lists what moves slowly.
 
+## Objects beyond Neptune
+
+```
+skydiff-alerts drift store.sqlite --within 150.0,150.2,2.1,2.3 > found.jsonl
+```
+
+finds slow objects that are too faint for one exposure. It adds up the maps of at least three exposures (`--least`) that were taken within 12 hours (`--hours`), in all bands at once, along each path that an object 28 to 150 au away can have. Bands count by the sunlight that reddish ice sends back. Each line has the place at the mean time, the speed in arcseconds per hour east and north, the significance, and the flux in each band, for [BOOM](https://github.com/boom-astro/boom) or another program to link to orbits.
+
+- The references must be from another time, so that they do not have the object at the same place: an hour or more for `--apart`.
+- Significances are over the scatter of the sky along the same path, in the squares of the search and right beside each detection. An object has to be there in both halves of the time and without its best exposure, and gain from being followed. Fainter detections with a path that crosses that of a brighter one are left out.
+- Long exposures blur what moves. Images are added up along the trail, and fluxes are those of the whole trail for the width of the sources in each image.
+- `--backward` takes all speeds the other way around, where nothing moves. What it finds is false, and tells how many of the others are.
+- Each exposure takes about 0.2 GB of memory, and the time grows with the square of the hours: 3 minutes on 32 cores for a NIRCam visit of two hours, 12 minutes on 24 cores for a Roman detector over 14 hours. Runs at the same time on a shared disk each need a copy of the store.
+
+Objects at 30 to 70 au that were hidden in real images, with their trails:
+
+| | brighter than | found | flux over the true one |
+|---|---|---|---|
+| NIRCam, a visit of two hours | AB 28.0 | 80 of 89 | 1.02 |
+| Roman, 120 exposures in 14 hours | AB 28.5 | 66 of 67 | 0.97 |
+
 ## Training
 
 The model is in [`model`](model), with the script that trains it. It needs jobs with sources added to them, which `fakes` chooses:
