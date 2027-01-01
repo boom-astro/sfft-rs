@@ -1,0 +1,57 @@
+site_name: skydiff
+site_description: Astronomical image subtraction in Rust, forced photometry, and real-time alert generation for Roman, JWST, ZTF, DECam, and ATLAS.
+site_url: https://boom-astro.github.io/skydiff/
+repo_url: https://github.com/boom-astro/skydiff
+repo_name: boom-astro/skydiff
+edit_uri: edit/main/docs/
+
+theme:
+  name: material
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      accent: indigo
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      accent: indigo
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+  features:
+    - navigation.sections
+    - navigation.top
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+
+markdown_extensions:
+  - admonition
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.arithmatex:
+      generic: true
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.superfences
+
+extra_javascript:
+  - javascripts/mathjax.js
+  - https://unpkg.com/mathjax@3/es5/tex-mml-chtml.js
+
+nav:
+  - Home: index.md
+  - Algorithms & Architecture: algorithms.md
+  - Supported Surveys: surveys.md
+  - Alerts:
+      - Operations & CLI: alerts-operations.md
+      - Alert Schema & BOOM: alert-schema.md
+  - Forced Photometry: forced-phot-protocol.md
+  - Python API: python-api.md
+  - Benchmarks & Testing: benchmarks.md
