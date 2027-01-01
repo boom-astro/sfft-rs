@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{File, create_dir_all, read_dir};
 use std::io::{BufRead, BufReader, Write};
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
@@ -11,9 +11,10 @@ use apache_avro::types::Value;
 use phot::{separation, unit_vector};
 use rayon::prelude::*;
 
+use crate::stacks::{Expected, Outlook, QUIET, Running, folders, store_in};
 use crate::{
-    Archive, Error, Job, Known, Model, Pack, Packets, Rules, Shelf, Source, Store, Telescope,
-    Topic, measure, open, plan,
+    Archive, Error, Grid, Job, Known, Model, Pack, Packets, Rules, Shelf, Source, Stacks, Store,
+    Telescope, Topic, measure, open, plan,
 };
 
 /// Images whose alerts are made at the same time.
@@ -56,6 +57,8 @@ pub struct Survey {
     /// an alert when other exposures have the source too.
     pub least: f64,
     pub topic: Option<Topic>,
+    /// What is too faint for one image is looked for in these.
+    pub stacks: Vec<Stacks>,
 }
 
 type Say<'a> = &'a (dyn Fn(String) + Sync);
@@ -67,6 +70,8 @@ type Visit = (String, String);
 struct Work {
     known: Vec<Known>,
     names: HashSet<String>,
+    /// Those that the store will have, unless they fail.
+    left: HashSet<usize>,
     /// The oldest comes first, by the hour. Then come all exposures of a visit that a
     /// detector took, as they have the same references.
     waiting: BTreeSet<(i64, Visit, i64, usize)>,
@@ -77,15 +82,24 @@ struct Work {
     /// the last one (MJD).
     open: HashMap<Visit, (usize, f64)>,
     last: bool,
+    /// Whether the store has all, and whether that ended early.
+    ended: Option<bool>,
 }
 
 impl Work {
+    fn stop(&mut self, more: &Condvar) {
+        self.last = true;
+        self.waiting.clear();
+        more.notify_all();
+    }
+
     fn add(&mut self, image: Known, wanted: bool) {
         if !self.names.insert(image.name.clone()) {
             return;
         }
         self.known.push(image);
         if wanted {
+            self.left.insert(self.known.len() - 1);
             self.wait_for(self.known.len() - 1);
         }
     }
@@ -110,10 +124,32 @@ impl Work {
         }
         filed
     }
+
+    /// For [`Stacks`] of images with these detectors.
+    fn outlook(&self, telescope: Telescope) -> Outlook {
+        let expected = self.left.iter().map(|i| {
+            let image = &self.known[*i];
+            let [x, y, z] = image.middle();
+            let middle = [y.atan2(x), z.asin()].map(f64::to_degrees);
+            Expected {
+                band: image.band.clone(),
+                cells: Grid::of(telescope, image.detector).around(middle),
+                start: image.start,
+            }
+        });
+        let recent = self.known.iter().filter(|i| i.filed > now() - QUIET);
+        let filed = recent.map(|i| (i.name.clone(), i.filed));
+        Outlook {
+            expected: expected.collect(),
+            filed: filed.collect(),
+        }
+    }
 }
 
 struct Done {
     visit: Visit,
+    /// `None` if the image is tried again.
+    image: Option<usize>,
     pack: Option<PathBuf>,
 }
 
@@ -138,6 +174,7 @@ impl Survey {
             shelf: Shelf::new(24),
             least: 0.02,
             topic: None,
+            stacks: Vec::new(),
         })
     }
 
@@ -181,7 +218,8 @@ impl Survey {
             let wanted = self.wants(&image);
             work.add(image, wanted);
         }
-        let mut store = Store::open(&self.folder.join("store.sqlite"))?;
+        let images = store_in(&self.folder);
+        let mut store = Store::open(&images)?;
         let Some(model) = &self.model else {
             return Err(Error::Input("alerts need a model".into()));
         };
@@ -197,6 +235,11 @@ impl Survey {
         let whole = whole.iter().filter(|visit| !work.open.contains_key(visit));
         let whole: Vec<PathBuf> = whole.filter_map(|v| packs.remove(v)).flatten().collect();
         store.add(&whole, self.least)?;
+        let mut stacks = self.running(packets.threshold)?;
+        let of_images = Store::open(&images)?;
+        let others = folders(&self.folder)?.into_iter().map(|f| store_in(&f));
+        store.share(&others.collect::<Vec<_>>())?;
+        let mut linked: HashMap<Visit, Vec<usize>> = HashMap::new();
 
         let (work, more) = (Mutex::new(work), Condvar::new());
         std::thread::scope(|scope| {
@@ -207,16 +250,29 @@ impl Survey {
             }
             drop(send_done);
             scope.spawn(|| self.look(&work, &more, once, say));
+            let adding = scope.spawn(|| {
+                let done = self.add_up(&mut stacks, of_images, &work, &more, say);
+                // Nothing else would tell the others.
+                if done.is_err() {
+                    lock(&work).stop(&more);
+                }
+                done
+            });
             let result = (|| {
                 loop {
                     match done.recv_timeout(PAUSE) {
-                        Ok(Done { visit, pack }) => {
+                        Ok(Done { visit, image, pack }) => {
                             packs.entry(visit.clone()).or_default().extend(pack);
+                            linked.entry(visit.clone()).or_default().extend(image);
                             let Some(filed) = lock(&work).close(&visit) else {
                                 continue;
                             };
                             let packs = packs.remove(&visit).unwrap_or_default();
                             store.add(&packs, self.least)?;
+                            let linked = linked.remove(&visit).unwrap_or_default();
+                            let mut left = lock(&work);
+                            linked.iter().for_each(|i| _ = left.left.remove(i));
+                            drop(left);
                             let sent = self.send(&mut store, &packets, say)?;
                             if !packs.is_empty() {
                                 let minutes = 1440.0 * (now() - filed);
@@ -234,12 +290,67 @@ impl Survey {
                     }
                 }
             })();
-            let mut work = lock(&work);
-            work.last = true;
-            work.waiting.clear();
-            more.notify_all();
-            result
+            let mut left = lock(&work);
+            left.stop(&more);
+            left.ended = Some(result.is_err());
+            drop(left);
+            let adding = adding.join().unwrap_or_else(|why| resume_unwind(why));
+            result.and(adding)
         })
+    }
+
+    fn running(&self, likely: f64) -> Result<Vec<Running<'_>>, Error> {
+        let mut stacks: Vec<&Stacks> = self.stacks.iter().collect();
+        stacks.sort_by(|a, b| a.days.total_cmp(&b.days));
+        let stacks = stacks.into_iter();
+        let stacks = stacks.map(|about| Running::open(&self.folder, about, likely));
+        stacks.collect()
+    }
+
+    /// Makes the stacks that the images in the store allow, and asks the archive for none.
+    pub fn stack(&self, say: Say) -> Result<(), Error> {
+        let likely = self.model.as_ref().map_or(0.0, |model| model.threshold);
+        let images = Store::open(&store_in(&self.folder))?;
+        let mut work = Work::default();
+        for image in read(&self.catalog())? {
+            work.add(image, false);
+        }
+        let mut stacks = self.running(likely)?;
+        let outlook = || work.outlook(self.telescope);
+        for i in 0..stacks.len() {
+            let (shorter, others) = stacks.split_at_mut(i);
+            let say = |line| say(line);
+            others[0].go_on(&images, shorter, &outlook, &|| false, &say)?;
+        }
+        Ok(())
+    }
+
+    /// Makes the stacks whose time is over, until the store has all images.
+    fn add_up(
+        &self,
+        stacks: &mut [Running],
+        images: Store,
+        work: &Mutex<Work>,
+        more: &Condvar,
+        say: Say,
+    ) -> Result<(), Error> {
+        let outlook = || lock(work).outlook(self.telescope);
+        let stop = || lock(work).ended == Some(true);
+        while !stacks.is_empty() {
+            let last = lock(work).ended.is_some();
+            for i in 0..stacks.len() {
+                let (shorter, others) = stacks.split_at_mut(i);
+                if !others[0].go_on(&images, shorter, &outlook, &stop, &|line| say(line))? {
+                    return Ok(());
+                }
+            }
+            if last {
+                break;
+            }
+            let wait = more.wait_timeout_while(lock(work), PAUSE, |work| work.ended.is_none());
+            drop(wait);
+        }
+        Ok(())
     }
 
     /// Sends what was not sent yet. Without an answer from the brokers it is kept for
@@ -309,13 +420,15 @@ impl Survey {
                 let job = plan(&image, &work.known, &self.rules);
                 (i, image, job)
             };
+            let mut again = false;
             let pack = job.and_then(|job| match self.one(&image.name, &job, say) {
                 Ok(pack) => Some(pack),
                 Err(Error::Archive(_) | Error::Io(_)) => {
                     let mut work = lock(work);
                     let times = work.refused.entry(i).or_default();
                     *times += 1;
-                    if *times < TRIES {
+                    again = *times < TRIES;
+                    if again {
                         work.later.push(i);
                     }
                     None
@@ -323,7 +436,8 @@ impl Survey {
                 Err(_) => None,
             });
             let visit = visit(&image.name);
-            if done.send(Done { visit, pack }).is_err() {
+            let image = (!again).then_some(i);
+            if done.send(Done { visit, image, pack }).is_err() {
                 return;
             }
         }

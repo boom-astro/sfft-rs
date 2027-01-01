@@ -7,21 +7,24 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use alerts::{
-    Archive, Area, Cell, Error, Job, Known, Model, Pack, Packed, Packets, Rules, Shelf, Store,
-    Stored, Survey, Telescope, Topic, append, choose, measure, open, plan, read, send, send_each,
-    stack, vary,
+    Archive, Area, Cell, Error, FEW, Job, Known, Model, Pack, Packed, Packets, RULE, Rules, Shelf,
+    Stacks, Store, Stored, Survey, Telescope, Topic, append, choose, measure, open, plan, read,
+    send, send_each, stack_of, vary,
 };
 use phot::parse_mjd;
 use rayon::prelude::*;
 
 const USAGE: &str = "usage:
   skydiff-alerts watch PROGRAM FOLDER [--telescope NAME] [--since DATE] [--kafka FILE]
-              [--topic NAME] [--detectors 1,2,...] [--near RA,DEC,RADIUS] [--together N]
-              [--keep GB] [--once]            makes alerts for the images of a program, or
+              [--topic NAME] [--stacks DAYS,...] [--detectors 1,2,...] [--near RA,DEC,RADIUS]
+              [--together N] [--keep GB] [--once]
+                                              makes alerts for the images of a program, or
                                               of `all`, that the archive gets from a date
                                               on, and sends them to a Kafka topic with the
-                                              settings of a client properties file. The
-                                              telescope is roman, or jwst
+                                              settings of a client properties file. Images
+                                              of some days together make alerts too, for a
+                                              topic of each length. The telescope is roman,
+                                              or jwst
 or, one step at a time:
   skydiff-alerts search PROGRAM SINCE CATALOG [--telescope NAME]
                                               adds the images that the archive got since a
@@ -77,9 +80,6 @@ and to look at the results:
 
 /// Candidates with a smaller score are not linked.
 const LEAST: f64 = 0.02;
-/// The fewest images of a stack, and the least significance of what is measured in it.
-const FEW: f64 = 3.0;
-const THRESHOLD: f64 = 5.0;
 /// Images measured before those that take too much space are removed.
 const AT_ONCE: usize = 54;
 const STACK: usize = 64 << 20;
@@ -153,7 +153,7 @@ fn run(arguments: &[&str]) -> Result<(), Error> {
                 all.try_for_each(|(i, one)| {
                     one.score = Some(match &one.span {
                         Some(span) if span.known >= model.threshold => 0.0,
-                        Some(span) => span.score(one.flux),
+                        Some(span) => span.score(one.flux, one.error),
                         None => model.score(one, &pack.cutouts(i)?, noise, marked),
                     });
                     Ok::<(), Error>(())
@@ -214,7 +214,7 @@ fn run(arguments: &[&str]) -> Result<(), Error> {
             let topic = topic(&options)?;
             let model = Model::roman()?;
             let packets = match options.get("--stacks") {
-                Some(_) => Packets::stacked(model.threshold, "rule 1")?,
+                Some(_) => Packets::stacked(model.threshold, RULE)?,
                 None => Packets::new(model.threshold, &model.name)?,
             };
             std::fs::create_dir_all(folder)?;
@@ -341,7 +341,8 @@ fn stack_all(
     let store = Store::open(store)?;
     let threshold = Model::roman()?.threshold;
     std::fs::create_dir_all(folder)?;
-    let least = options.get("--least").map_or(Ok(FEW), number)? as usize;
+    let least = options.get("--least").map(number).transpose()?;
+    let least = least.map_or(FEW, |least| least as usize);
     let area = options.get("--within").map(within).transpose()?;
     for band in store.bands()? {
         let last = |images: Vec<Stored>| images.last().map_or(0.0, |image| image.mjd);
@@ -349,29 +350,20 @@ fn stack_all(
             Some(end) => number(end)?,
             None => last(store.taken(&band, [f64::MIN, f64::MAX])?),
         };
-        let times = [end - days, end];
-        let images = store.taken(&band, times)?;
-        let earlier = store.taken(&band, [f64::MIN, end - days])?;
+        let images = store.taken(&band, [end - days, end])?;
         let mut cells: BTreeMap<Cell, Vec<Stored>> = BTreeMap::new();
         for image in &images {
-            for cell in Cell::around(image) {
+            for cell in image.grid().around(image.middle) {
                 if area.is_none_or(|area| area.holds(cell.middle(), 0.0)) {
                     cells.entry(cell).or_default().push(image.clone());
                 }
             }
         }
         for (cell, images) in cells {
-            let all = [&images[..], &earlier];
-            let Some(mut pack) = stack(all, cell, [end - days, days], (least, THRESHOLD))? else {
+            let window = [end - days, days];
+            let Some(pack) = stack_of(&store, &images, cell, window, (least, threshold))? else {
                 continue;
             };
-            for one in &mut pack.header.candidates {
-                let known = store.known(one.sky, &band, times)?;
-                one.span.iter_mut().for_each(|span| span.known = known);
-                if known >= threshold {
-                    one.score = Some(0.0);
-                }
-            }
             let name = &pack.header.name;
             pack.write(&folder.join(format!("{name}.pack")))?;
             say(pack.header.to_string());
@@ -468,14 +460,21 @@ fn one_program(text: &str) -> Result<Option<i32>, Error> {
     })
 }
 
-fn topic(options: &Options) -> Result<Option<Topic>, Error> {
-    let name = options.get("--topic");
+fn topic_name(options: &Options) -> Result<&str, Error> {
     let usual = options.telescope()?.topic();
-    match options.get("--kafka") {
-        Some(file) => Ok(Some(Topic::open(name.unwrap_or(usual), Path::new(file))?)),
-        None if name.is_some() => Err(Error::Input("--topic needs --kafka".into())),
-        None => Ok(None),
+    Ok(options.get("--topic").unwrap_or(usual))
+}
+
+fn kafka(options: &Options, topic: &str) -> Result<Option<Topic>, Error> {
+    let file = options.get("--kafka").map(Path::new);
+    file.map(|file| Topic::open(topic, file)).transpose()
+}
+
+fn topic(options: &Options) -> Result<Option<Topic>, Error> {
+    if options.get("--topic").is_some() && options.get("--kafka").is_none() {
+        return Err(Error::Input("--topic needs --kafka".into()));
     }
+    kafka(options, topic_name(options)?)
 }
 
 fn watch(
@@ -489,6 +488,7 @@ fn watch(
         "--kafka",
         "--topic",
         "--telescope",
+        "--stacks",
         "--detectors",
         "--near",
         "--together",
@@ -499,6 +499,14 @@ fn watch(
     survey.program = program;
     survey.telescope = options.telescope()?;
     survey.topic = topic(&options)?;
+    if let Some(lengths) = options.get("--stacks") {
+        let stacks = lengths.split(',').map(|days| {
+            let (days, name) = (number(days)?, format!("{}_{days}d", topic_name(&options)?));
+            let topic = kafka(&options, &name)?;
+            Ok(Stacks { days, topic })
+        });
+        survey.stacks = stacks.collect::<Result<_, Error>>()?;
+    }
     if let Some(since) = options.get("--since") {
         survey.since = parse_mjd(since).ok_or_else(|| {
             Error::Input(format!(

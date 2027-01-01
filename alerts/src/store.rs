@@ -6,8 +6,11 @@ use rayon::prelude::*;
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
+use crate::stacks::Place;
 use crate::subtract::is_placed;
-use crate::{Candidate, Error, Forced, Header, Name, Pack, Packed, Quality, Reference};
+use crate::{
+    Candidate, Error, Forced, Grid, Header, Name, Pack, Packed, Quality, Reference, Telescope,
+};
 
 /// Detections at most this far apart, in degrees, are of one object: 0.09 arcseconds
 /// or, if larger, this many times the error of the position.
@@ -102,6 +105,10 @@ CREATE TABLE IF NOT EXISTS retired (
     id INTEGER PRIMARY KEY, object INTEGER REFERENCES objects
 );
 CREATE INDEX IF NOT EXISTS retired_object ON retired (object);
+CREATE TABLE IF NOT EXISTS windows (
+    band TEXT NOT NULL, cell_row INTEGER NOT NULL, cell_column INTEGER NOT NULL,
+    after REAL NOT NULL, until REAL NOT NULL
+);
 ";
 
 /// A part of the sky between two right ascensions and two declinations, in degrees.
@@ -126,6 +133,8 @@ impl Area {
 /// All images, detections and objects so far, in a file.
 pub struct Store {
     db: Connection,
+    /// Other stores of the same sky.
+    others: Vec<Connection>,
 }
 
 /// An image in the store.
@@ -144,6 +153,11 @@ pub struct Stored {
 }
 
 impl Stored {
+    /// How stacks of it cut the sky.
+    pub fn grid(&self) -> Grid {
+        Grid::of(Telescope::of(&self.name), self.detector)
+    }
+
     /// Whether it is a stack, which is of no one detector.
     fn is_stack(&self) -> bool {
         self.detector == 0
@@ -216,6 +230,45 @@ impl Store {
         Ok(self.db.pragma_update(None, "user_version", part)?)
     }
 
+    pub(crate) fn part_number(&self) -> Result<u16, Error> {
+        let sql = "PRAGMA user_version";
+        Ok(self.db.query_row(sql, [], |row| row.get(0))?)
+    }
+
+    /// From now on, gives new objects the numbers that they have in other stores.
+    pub fn share(&mut self, others: &[PathBuf]) -> Result<(), Error> {
+        let others = others.iter().map(|path| Ok(Store::open(path)?.db));
+        self.others = others.collect::<Result<_, Error>>()?;
+        Ok(())
+    }
+
+    /// The times that stacks were made of, by band and the row and column of the cell.
+    pub(crate) fn windows(&self) -> Result<HashMap<Place, Vec<[f64; 2]>>, Error> {
+        let sql = "SELECT band, cell_row, cell_column, after, until FROM windows";
+        let mut ask = self.db.prepare(sql)?;
+        let rows = ask.query_map([], |row| {
+            let place = (row.get(0)?, row.get(1)?, row.get(2)?);
+            Ok((place, [row.get(3)?, row.get(4)?]))
+        })?;
+        let mut windows: HashMap<Place, Vec<[f64; 2]>> = HashMap::new();
+        for row in rows {
+            let (place, window) = row?;
+            windows.entry(place).or_default().push(window);
+        }
+        Ok(windows)
+    }
+
+    pub(crate) fn close(
+        &self,
+        (band, row, column): &Place,
+        [start, end]: [f64; 2],
+    ) -> Result<(), Error> {
+        let sql = "INSERT INTO windows VALUES (?1, ?2, ?3, ?4, ?5)";
+        let row = params![band, row, column, start, end];
+        self.db.prepare_cached(sql)?.execute(row)?;
+        Ok(())
+    }
+
     fn with(db: Connection) -> Result<Store, Error> {
         db.busy_timeout(std::time::Duration::from_secs(60))?;
         db.pragma_update(None, "journal_mode", "WAL")?;
@@ -234,7 +287,10 @@ impl Store {
                 db.execute(&format!("ALTER TABLE {table} ADD COLUMN {name} REAL"), [])?;
             }
         }
-        Ok(Store { db })
+        Ok(Store {
+            db,
+            others: Vec::new(),
+        })
     }
 
     /// Adds measured images: links their candidates with a score of at least `least` to
@@ -249,7 +305,8 @@ impl Store {
             let image = insert_image(&work, &path, &header)?;
             let scale = header.plate.scale();
             for (i, candidate) in shown(header.candidates, least) {
-                sources.push(link(&work, &image, (i, &candidate), scale)?);
+                let others = &self.others;
+                sources.push(link((&work, others), &image, (i, &candidate), scale)?);
             }
             images.push(image);
         }
@@ -440,7 +497,7 @@ impl Store {
         let mut sources = Vec::new();
         for (image, (scale, shown)) in images.iter().zip(&shown) {
             for (i, candidate) in shown {
-                sources.push(link(&work, image, (*i, candidate), *scale)?);
+                sources.push(link((&work, &self.others), image, (*i, candidate), *scale)?);
             }
         }
         drop(shown);
@@ -574,6 +631,14 @@ impl Store {
             .db
             .prepare("SELECT DISTINCT band FROM images ORDER BY band")?;
         let rows = ask.query_map([], |row| row.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The images with a number after this one, in the order of their numbers.
+    pub(crate) fn after(&self, last: i64) -> Result<Vec<Stored>, Error> {
+        let sql = format!("SELECT {IMAGE} FROM images i WHERE i.id > ?1 ORDER BY i.id");
+        let mut ask = self.db.prepare_cached(&sql)?;
+        let rows = ask.query_map([last], |row| stored(row, 0))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
@@ -856,7 +921,7 @@ pub(crate) fn separation(a: [f64; 2], b: [f64; 2]) -> f64 {
 /// Links a candidate, by its place in the image, to the best known object around it that
 /// the image does not show yet, or to a new one. `scale` is that of a pixel, in degrees.
 fn link(
-    work: &Transaction,
+    (work, others): (&Transaction, &[Connection]),
     image: &Stored,
     (i, candidate): (usize, &Candidate),
     scale: f64,
@@ -910,7 +975,10 @@ fn link(
             id
         }
         None => {
-            let id = next(work, "objects")?;
+            let id = match elsewhere(work, others, sky, close)? {
+                Some(id) => id,
+                None => next(work, "objects")?,
+            };
             work.execute(
                 "INSERT INTO objects VALUES (?1, ?2, ?3, ?4, ?3, ?4, ?5)",
                 params![id, zone, sky[0], sky[1], weight],
@@ -937,6 +1005,26 @@ fn link(
         ],
     )?;
     Ok((id, object))
+}
+
+/// The number that other stores have for the object at a place, unless it is taken.
+fn elsewhere(
+    work: &Transaction,
+    others: &[Connection],
+    sky: [f64; 2],
+    most: f64,
+) -> Result<Option<i64>, Error> {
+    for other in others {
+        let mut around = near(other, sky, most)?;
+        around.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (_, (id, ..)) in around {
+            let sql = "SELECT count(*) FROM objects WHERE id = ?1";
+            if work.prepare_cached(sql)?.query_row([id], |row| row.get(0)) == Ok(0) {
+                return Ok(Some(id));
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn images(work: &Transaction) -> Result<Vec<Stored>, Error> {
@@ -1693,10 +1781,27 @@ mod tests {
             let mut one = candidate(10.0, 10.0, 1.0);
             one.sky = moved(one.sky, [0.0, east / 3600.0]);
             one.score = Some(*score);
-            let (_, object) = link(&work, &image, (i, &one), 0.11 / 3600.0).unwrap();
+            let (_, object) = link((&work, &[]), &image, (i, &one), 0.11 / 3600.0).unwrap();
             objects.push(object - FIRST);
         }
         objects
+    }
+
+    #[test]
+    fn a_new_object_has_its_number_in_another_store() {
+        let mut store = stored_objects(1, &[]);
+        store.others = vec![stored_objects(0, &[-0.4, 0.0, 0.1]).db];
+        let work = store.db.transaction().unwrap();
+        let mut numbers = Vec::new();
+        for (i, east) in [0.01, 0.02, 5.0].into_iter().enumerate() {
+            let mut one = candidate(10.0, 10.0, 1.0);
+            one.sky = moved([150.0, 0.0], [0.0, east / 3600.0]);
+            let found = (&work, &store.others[..]);
+            let (_, object) = link(found, &image(1, 0.0), (i, &one), 0.11 / 3600.0).unwrap();
+            numbers.push(object - FIRST);
+        }
+        // Two in one image are two objects, and the third is in neither store.
+        assert_eq!(numbers, [2, 3, PART + 1]);
     }
 
     #[test]

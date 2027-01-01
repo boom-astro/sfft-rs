@@ -15,6 +15,7 @@ makes alerts for each image that the archive gets from that date on, until it is
 | `store.sqlite` | the images, detections, objects and light curves |
 | `catalog.jsonl` | the images that the archive has |
 | `images/` | images from the archive, up to 500 GB of them (`--keep`) |
+| `stacks/` | the same for [stacks](#stacks) of each length, with `--stacks` |
 
 `--detectors 1,2,3` takes some of the 18 detectors, to share a survey between computers, and `--near 36.5,-4.6,0.5` takes a part of the sky, here within half a degree.
 
@@ -90,7 +91,7 @@ does the same for images of NIRCam, with a folder of their own. `search` and `al
 - Alerts have the schema of Roman's, for the topic `jwst_alerts` if `--topic` does not name another. `detector` is 1–5 for NRCA1–4 and NRCALONG, and 6–10 for those of module B. `observationId` has the whole name of the exposure. The statistics for each filter in `diaObject` are for Roman's filters, and stay empty.
 - The scores are from the model for Roman. In 60 images of COSMOS-Web, with references from half a year earlier, 11 of 16 published supernovae get alerts, and there is about one other alert per image. Of sources added at 10 to 20 times the error, 92% get one on blank sky and 80% on other light.
 - Where only two older images cover a place and disagree, the new one decides, as bad pixels can be dark there. A source that is already in one of the two is then missed.
-- `stack` is for Roman alone.
+- Stacks are made on 0.025° of the sky for the short wavelengths and 0.05° for the long ones. Of sources added to all exposures of a visit in nine fields, 73% of those at 5 to 7 times the error of a stack of one day get an alert from it or from one of its images, where the images alone show 54%. Fluxes are 1% too low, and up to 5% in F090W. There is one other likely alert in five stacks.
 
 ## A large part of the sky
 
@@ -107,7 +108,19 @@ skydiff-alerts alerts 1.sqlite alerts --each
 
 ## Stacks
 
-`stack` adds up the differences of many images, to find sources that are too faint for each of them. It takes the packs of a store and subtracts nothing again, so that a stack of 30 images takes seconds:
+```
+skydiff-alerts watch all survey --since 2026-12-28T00:00:00 --kafka kafka.properties --stacks 7,30
+```
+
+also adds up the differences of many images, to find sources that are too faint for each of them, here over 7 and over 30 days. Each length has a topic of its own, such as `roman_alerts_7d`, and a folder of its own, such as `stacks/7d`.
+
+- A window starts with the first image of a place in a band that is in no other window yet. Its stack is made once the window is over, no image of it is still to be measured, and the archive has had nothing new there for half a day. What comes later than that is in no stack.
+- A window ends early with 200 images, as all of them are in memory at once.
+- Where a longer window has no other images than a shorter one, only the shorter stack is made.
+- An object has the number that it has in single images. New ones get a number that no image uses.
+- The first start with `--stacks` also makes the stacks of all images that the store already has.
+
+`stack` does the same for one window at a time. It takes the packs of a store and subtracts nothing again, so that a stack of 30 images takes seconds:
 
 ```
 skydiff-alerts stack store.sqlite stacks 7                     # the last 7 days of the store; --end takes other ones
@@ -116,13 +129,13 @@ skydiff-alerts follow stacks.sqlite store.sqlite               # objects of sing
 skydiff-alerts alerts stacks.sqlite alerts --stacks --each
 ```
 
-It makes one stack for each filter and 0.1° of the sky with at least three images (`--least`), and `--within` takes a part of the sky. A stack is a pack too, so `show`, `flux` and `maps` read it.
+There is one stack for each filter and 0.1° of the sky with at least three images (`--least`), and `--within` takes a part of the sky. A stack is a pack too, so `show`, `flux` and `maps` read it.
 
 - **Fluxes** are those of a source that was there in all images of the stack and in no reference from before them. References from within the time of the stack have the source too: what they take away is put back, and an image that has lost more than 70% is left out.
 - **Errors** of blank sky get smaller with more images, by as much as the sky of the stack shows. Those on stars and galaxies do not, as a subtraction leaves the same there each time.
 - **The same pixels.** Exposures of a visit, and often of the next visits, have a source on the same pixels of a detector, whose flaws add up like a source. `nPlaces` tells how many different places there are, and `restSnr` what is left without the best of them.
 - **The same references.** A flaw of the references is in all images of a stack. In the differences of the references themselves it has the other sign: `refDiffFlux`.
-- **Scores** are not from a model yet but from a rule with these numbers: 0.9 on blank sky, 0.5 on a star or galaxy, and 0.05 for what fails, such as what is more than 1.25 times as wide as a source. What alerts of single images already show gets 0.
+- **Scores** are not from a model yet but from a rule with these numbers: 0.9 on blank sky, 0.5 on a star or galaxy, and 0.05 for what fails, such as what is more than 1.25 times as wide as a source, what one image shows better alone, or what gets fainter where the references have no differences of their own to check it with. What alerts of single images already show gets 0.
 
 Alerts of stacks have a record `stack` in addition, with the names that the alerts of Argus have for the length of the stack (`alertCadence`), its start, end and mean time, and its exposure time. Objects, detections and fluxes have the mean time of the images that are on the place, as a stack does not have the same ones everywhere. Their schema has the number 1000010 in Kafka, and they need a topic of their own. They only have a cutout of the difference.
 
