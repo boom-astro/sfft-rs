@@ -15,6 +15,7 @@ skydiff-alerts watch PROGRAM FOLDER \
   [--kafka FILE] [--topic NAME] \
   [--detectors 1,2,...] \
   [--near RA,DEC,RADIUS_DEG] \
+  [--stacks DAYS,...] \
   [--together N] \
   [--keep GB] \
   [--boom URL] \
@@ -26,12 +27,13 @@ skydiff-alerts watch PROGRAM FOLDER \
 | `PROGRAM` | required | Integer program number, or `all` for every public program. For DECam, a proposal such as `2025B-589422`; its references are its own images. For JWST, references are always searched across all programs; `PROGRAM` filters only which new images generate alerts. |
 | `FOLDER` | required | Working directory holding `catalog.jsonl`, `images/`, `packs/`, `alerts/`, and `store.sqlite`. Resumes cleanly on restart. |
 | `--telescope NAME` | `roman` | `roman` (`*_cal.asdf`, polls every 60 s, default topic `roman_alerts`) or `jwst` (`*_cal.fits`, polls every 600 s, default topic `jwst_alerts`) or `ztf` (`*_sciimg.fits` with `*_mskimg.fits` and `*_refimg.fits` in `FOLDER/images`, which is read every 60 s and never emptied, default topic `ztf_alerts`) or `decam` (`*_ooi_*.fits.fz` with `*_ood_*.fits.fz`, polls every 60 s, default topic `decam_alerts`). |
-| `--since DATE` | archive start | UTC ISO timestamp (`YYYY-MM-DDTHH:MM:SS`). Only images filed/released on or after this time are measured. |
+| `--since DATE` | now | UTC ISO timestamp (`YYYY-MM-DDTHH:MM:SS`). Only images filed/released (for ZTF, put into the folder) on or after this time are measured. |
 | `--kafka FILE` | none | librdkafka client properties file (at minimum `bootstrap.servers=HOST:PORT`). Alerts remain unsent and retry every 60 s if brokers are unreachable. |
 | `--topic NAME` | `roman_alerts` / `jwst_alerts` / `ztf_alerts` / `decam_alerts` | Override Kafka topic (requires `--kafka`). |
 | `--detectors LIST` | all | Comma-separated detector numbers (`1..=18` for Roman WFI, `1..=10` for JWST NIRCam, `1..=64` for ZTF, `1..=62` for DECam). Useful for partitioning a survey across hosts. |
 | `--near RA,DEC,R` | whole sky | Restrict to images whose centers fall within `R` degrees of `(RA, DEC)`. |
-| `--together N` | `1` | Number of images measured concurrently inside one process (split `RAYON_NUM_THREADS` accordingly). |
+| `--stacks DAYS,...` | none | Also stack the differences of each place over windows of `DAYS` days, for each length given, and send what they show to the topic `TOPIC_DAYSd`. |
+| `--together N` | `2` | Number of images measured concurrently inside one process (split `RAYON_NUM_THREADS` accordingly). |
 | `--keep GB` | `500` | Disk cache cap for `images/` (oldest unused files are evicted after every visit). |
 | `--boom URL` | `SKYDIFF_BOOM` | DECam only: address of the [BOOM](https://github.com/boom-astro/boom) API whose `Gaia_DR4` or `Gaia_DR3` collection gives the stars for the zero points, such as `http://localhost:4000`. The login comes from `SKYDIFF_BOOM_USER` and `SKYDIFF_BOOM_PASSWORD`. Without a BOOM, or if it does not answer, the public Gaia servers of GAVO and ESA are asked. |
 | `--once` | off | Process everything currently available and exit instead of polling continuously. |
@@ -43,7 +45,7 @@ skydiff-alerts watch PROGRAM FOLDER \
 | `search PROGRAM SINCE CATALOG [--telescope NAME] [--images DIR]` | Query MAST for images released since `SINCE` (UTC), ask NOIRLab for DECam, or for ZTF read `DIR` (default `images`), and append new entries to `CATALOG` (JSONL). |
 | `plan CATALOG SINCE JOBS [--apart HOURS]` | Write one job JSON per image filed since `SINCE` (MJD) into `JOBS/`. `--apart HOURS` enables using both earlier and later references separated by at least `HOURS` (useful for TNO/slow-mover searches and first-visit differences). |
 | `measure JOB PACK [--images DIR] [--model FILE] [--boom URL]` | Subtract references from one science image and write a compressed `.pack`. Use `--model none` to skip scoring (e.g. when generating training data). |
-| `batch FOLDER JOBS [--images DIR] [--together N] [--keep GB] [--model FILE] [--boom URL]` | Run all unfinished jobs listed in `JOBS` (one job name per line), resuming where a prior run stopped. |
+| `batch FOLDER JOBS [--images DIR] [--together N] [--keep GB] [--model FILE] [--boom URL]` | Run all unfinished jobs listed in `JOBS` (one path of a job file per line), resuming where a prior run stopped. |
 | `score [--model FILE] PACK...` | Re-score existing `.pack` files with a new or updated model without re-subtracting. |
 | `repack PACK...` | Convert legacy-format `.pack` files to the current tiled format in place. |
 | `link STORE PACK...` | Ingest `.pack` files into SQLite `STORE`, link detections to objects, update multi-exposure scores, and run forced photometry + reference-flux recovery. |
@@ -54,7 +56,7 @@ skydiff-alerts watch PROGRAM FOLDER \
 
 | Command | Purpose |
 |---|---|
-| `stack STORE FOLDER DAYS [--end MJD] [--within W,E,S,N] [--least N]` | Coadd difference-image `.pack` flux/error maps over `DAYS` days ending at `--end` (default: latest image in `STORE`) on `0.1°` cells per band with at least `--least` (default `3`) images. Writes stack `.pack` files into `FOLDER`. Roman only. |
+| `stack STORE FOLDER DAYS [--end MJD] [--within W,E,S,N] [--least N]` | Coadd difference-image `.pack` flux/error maps over `DAYS` days ending at `--end` (default: latest image in `STORE`) on cells (`0.1°` wide for Roman) per band with at least `--least` (default `3`) images. Writes stack `.pack` files into `FOLDER`. |
 | `images STORE [--part N] PACK...` | Register image headers into `STORE` without linking candidates (step 1 of multi-node sharded linking). |
 | `link STORE --part N --within W,E,S,N` | Link only candidates within `[W, E] × [S, N]` degrees using shard number `N` (`0..=1999`) so object and source IDs never collide across shards. |
 
@@ -67,7 +69,7 @@ skydiff-alerts watch PROGRAM FOLDER \
 | `maps PACK FITS` | Export per-pixel PSF-fitted flux and error maps as FITS images with WCS. |
 | `moving STORE` | Export slowly moving detections (up to `10″/hr`) from `STORE` as CSV. |
 | `model` / `features` | Print the active bundled model name (`roman-4`) or the 34 ordered feature names. |
-| `fakes IMAGE COUNT FAINT BRIGHT [--stars]` | Generate synthetic transient (or variable-star, with `--stars`) injection lists between `FAINT` and `BRIGHT` nJy for model training and completeness tests. |
+| `fakes IMAGE COUNT FAINT BRIGHT` / `fakes IMAGE COUNT --stars` | Generate injection lists for model training and completeness tests: synthetic transients between `FAINT` and `BRIGHT` nJy, or variable stars with `--stars`. |
 
 ---
 

@@ -67,6 +67,9 @@ pub enum Grid {
 }
 
 impl Grid {
+    pub(crate) const ALL: [Grid; 5] =
+        [Grid::Roman, Grid::Short, Grid::Long, Grid::Ztf, Grid::Decam];
+
     pub fn of(telescope: Telescope, detector: i32) -> Grid {
         match telescope {
             Telescope::Roman => Grid::Roman,
@@ -992,7 +995,7 @@ mod tests {
 
     #[test]
     fn a_place_is_in_the_cell_that_it_is_nearest_to() {
-        for grid in [Grid::Roman, Grid::Short, Grid::Long, Grid::Ztf, Grid::Decam] {
+        for grid in Grid::ALL {
             for sky in [
                 [0.0, -89.99],
                 [359.999, 0.0],
