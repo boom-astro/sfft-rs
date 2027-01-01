@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 
 use ndarray::Array2;
@@ -7,7 +8,7 @@ use serde::Serialize;
 
 use crate::coadd::{Layer, middle as median};
 use crate::store::separation;
-use crate::{Cell, Error, Plate, Stored};
+use crate::{Cell, Error, Plate, Stored, Telescope};
 
 /// Distances from the Earth that speeds are those of, in au.
 const FAR: [f64; 2] = [28.0, 150.0];
@@ -100,8 +101,8 @@ pub struct Drift {
 /// What moves over the sky in images taken together.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Drifter {
-    /// The mean time of the exposures (MJD, UTC), where it was then, in degrees, and the
-    /// errors along both axes in arcseconds.
+    /// The mean time of the exposures that it is in, by how much each counts (MJD, UTC), where
+    /// it was then, in degrees, and the errors along both axes in arcseconds.
     pub mjd: f64,
     pub ra: f64,
     pub dec: f64,
@@ -122,6 +123,42 @@ pub struct Drifter {
     pub hours: f64,
     /// The flux in nanojanskys in each band, its error, and the number of images.
     pub bands: BTreeMap<String, (f64, f64, usize)>,
+}
+
+/// A detection with the fields that BOOM's `link_tracks` reads.
+#[derive(Serialize)]
+struct Line<'a> {
+    id: String,
+    jd: f64,
+    mpc_code: &'static str,
+    position_sigma: f64,
+    /// Degrees per day.
+    ra_rate: f64,
+    dec_rate: f64,
+    rate_sigma: f64,
+    #[serde(flatten)]
+    one: &'a Drifter,
+}
+
+impl Drifter {
+    /// As a line of JSON.
+    pub fn line(&self, telescope: Telescope) -> Result<String, Error> {
+        let mut id = DefaultHasher::new();
+        [self.mjd, self.ra, self.dec]
+            .map(f64::to_bits)
+            .hash(&mut id);
+        let daily = |speed: f64| DAY * speed / 3600.0;
+        Ok(serde_json::to_string(&Line {
+            id: (id.finish() >> 1).to_string(),
+            jd: self.mjd + 2_400_000.5,
+            mpc_code: telescope.observatory(),
+            position_sigma: self.error,
+            ra_rate: daily(self.east),
+            dec_rate: daily(self.north),
+            rate_sigma: daily(self.speed_error),
+            one: self,
+        })?)
+    }
 }
 
 /// An image on the pixels of the search.
@@ -187,8 +224,9 @@ pub fn drift(images: &[Stored], cell: Cell, how: &Drift) -> Result<Vec<Drifter>,
     let images = images.with_scatter(&speeds);
     let peaks = images.search(&speeds, step, BELOW * how.threshold);
     let found = images.measure(peaks, &speeds, step, how);
-    let here = |one: &Drifter| cell.grid.cell([one.ra, one.dec]) == cell;
-    Ok(found.into_iter().filter(here).collect())
+    let here = |track: &Track| cell.grid.cell(images.plate.sky(track.at)) == cell;
+    let found = found.into_iter().filter(|(track, _)| here(track));
+    Ok(found.map(|(_, one)| one).collect())
 }
 
 /// The times of images, with those of one exposure together.
@@ -367,6 +405,14 @@ struct Peak {
 
 /// What an exposure has along a track: the sum of its light by its weights, and the weight.
 type Part = [f64; 2];
+
+/// The mean time of exposures by their weights, in hours from the middle of all.
+fn center(parts: &[(f64, Part)]) -> f64 {
+    let (sum, weight) = parts.iter().fold((0.0, 0.0), |(sum, all), (time, part)| {
+        (sum + part[1] * time, all + part[1])
+    });
+    if weight > 0.0 { sum / weight } else { 0.0 }
+}
 
 /// The times within an exposure, in parts of it, that a trail of this many pixels is taken
 /// at.
@@ -845,6 +891,8 @@ impl Sky {
     fn climb(&self, track: Track, step: f64) -> (f64, Track) {
         let scatter = self.scatter(track.at);
         let height = |track: &Track| self.significance(&self.exposures(track), scatter);
+        // At another speed it is still at the same place in the middle of its own exposures.
+        let own = center(&self.exposures(&track));
         let mut best = (height(&track), track);
         let mut size = [0.5, step / 2.0];
         for _ in 0..6 {
@@ -855,7 +903,10 @@ impl Sky {
                         let mut next = best.1;
                         match axis {
                             0 | 1 => next.at[axis] += sign * size[0],
-                            _ => next.speed[axis - 2] += sign * size[1],
+                            _ => {
+                                next.speed[axis - 2] += sign * size[1];
+                                next.at[axis - 2] -= sign * size[1] * own;
+                            }
                         }
                         let there = height(&next);
                         if there > best.0 {
@@ -880,7 +931,7 @@ impl Sky {
         speeds: &[[f64; 2]],
         step: f64,
         how: &Drift,
-    ) -> Vec<Drifter> {
+    ) -> Vec<(Track, Drifter)> {
         let step = step / 3600.0 / self.plate.scale();
         let speeds: Vec<[f64; 2]> = speeds.iter().map(|v| self.pixels(*v)).collect();
         let can = |track: &Track| {
@@ -905,7 +956,10 @@ impl Sky {
                 found.push((height, track, one));
             }
         }
-        found.into_iter().map(|(_, _, one)| one).collect()
+        found
+            .into_iter()
+            .map(|(_, track, one)| (track, one))
+            .collect()
     }
 
     /// How much the sky beside a track scatters over that of the square it is in. It is more
@@ -939,16 +993,19 @@ impl Sky {
         let expected = |parts: &[(f64, Part)]| {
             height * (parts.iter().map(|(_, part)| part[1]).sum::<f64>() / all).sqrt()
         };
-        let (early, late): (Vec<_>, Vec<_>) = parts.iter().partition(|(time, _)| *time < 0.0);
+        // Images next to each other on the sky can be from other times.
+        let own = center(&parts);
+        let (early, late): (Vec<_>, Vec<_>) = parts.iter().partition(|(time, _)| *time < own);
         let halves = [of(&early), of(&late)];
         let best = parts
             .iter()
             .max_by(|a, b| of(&[**a]).total_cmp(&of(&[**b])))?;
         let others: Vec<_> = parts.iter().filter(|part| *part != best).copied().collect();
         let (rest, single) = (of(&others), of(&[*best]));
+        let at = track.after(own);
         let still = of(&self.exposures(&Track {
+            at,
             speed: [0.0; 2],
-            ..*track
         }));
         let steady = halves[0] > HALF * expected(&early)
             && halves[1] > HALF * expected(&late)
@@ -973,15 +1030,17 @@ impl Sky {
         for band in bands.values_mut() {
             (band.0, band.1) = (band.0 / band.1, rough * scatter / band.1.sqrt());
         }
-        let spread = parts.iter().map(|(time, part)| part[1] * time.powi(2));
+        let spread = parts
+            .iter()
+            .map(|(time, part)| part[1] * (time - own).powi(2));
         let spread = (spread.sum::<f64>() / all).sqrt();
         let error = 3600.0 * width / weights / height * rough;
-        let [ra, dec] = self.plate.sky(track.at);
+        let [ra, dec] = self.plate.sky(at);
         let [north, east] = track.speed.map(|v| 3600.0 * self.plate.scale() * v);
         let times = parts.iter().map(|(time, _)| *time);
         let [first, last] = times.fold([f64::MAX, f64::MIN], |[a, b], v| [a.min(v), b.max(v)]);
         Some(Drifter {
-            mjd: self.middle,
+            mjd: self.middle + own / DAY,
             ra,
             dec,
             error,

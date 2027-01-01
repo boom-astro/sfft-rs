@@ -174,7 +174,7 @@ The fluxes are those of the PSF fitted at the middle of the pixel, so they need 
 skydiff-alerts drift store.sqlite --within 150.0,150.2,2.1,2.3 > found.jsonl
 ```
 
-finds slow objects that are too faint for one exposure. It adds up the maps of at least three exposures (`--least`) that were taken within 12 hours (`--hours`), in all bands at once, along each path that an object 28 to 150 au away can have. Bands count by the sunlight that reddish ice sends back. Each line has the place at the mean time, the speed in arcseconds per hour east and north, the significance, and the flux in each band, for [BOOM](https://github.com/boom-astro/boom) or another program to link to orbits.
+finds slow objects that are too faint for one exposure. It adds up the maps of at least three exposures (`--least`) that were taken within 12 hours (`--hours`), in all bands at once, along each path that an object 28 to 150 au away can have. Bands count by the sunlight that reddish ice sends back. Each line has the mean time of the exposures that the object is in, its place then, the speed in arcseconds per hour east and north, the significance, and the flux in each band. The `link_tracks` task of [BOOM](https://github.com/boom-astro/boom) links them to orbits: with `stacks`, it reads the file as it is.
 
 - The references must be from another time, so that they do not have the object at the same place: an hour or more for `--apart`.
 - Significances are over the scatter of the sky along the same path, in the squares of the search and right beside each detection. An object has to be there in both halves of the time and without its best exposure, and gain from being followed. Fainter detections with a path that crosses that of a brighter one are left out.

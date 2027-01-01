@@ -427,6 +427,7 @@ fn drift_all(store: &Path, options: &Options, say: &impl Fn(String)) -> Result<(
         let near = images.iter().filter(|image| cell.meets(image));
         let near: Vec<Stored> = near.cloned().collect();
         for group in together(&near, hours) {
+            let telescope = Telescope::of(&group[0].name);
             let found = drift(&group, cell, &how)?;
             say(format!(
                 "{} {}: {} images from {:.3}, {} found",
@@ -437,7 +438,7 @@ fn drift_all(store: &Path, options: &Options, say: &impl Fn(String)) -> Result<(
                 found.len()
             ));
             for one in found {
-                println!("{}", serde_json::to_string(&one)?);
+                println!("{}", one.line(telescope)?);
             }
         }
     }

@@ -46,6 +46,15 @@ impl Telescope {
         }
     }
 
+    /// Its code at the Minor Planet Center.
+    pub(crate) fn observatory(self) -> &'static str {
+        match self {
+            Telescope::Roman => "289",
+            Telescope::Jwst => "274",
+            Telescope::Ztf => "I41",
+        }
+    }
+
     /// No image was public before (MJD).
     pub(crate) fn beginning(self) -> f64 {
         match self {
