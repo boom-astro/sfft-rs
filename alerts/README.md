@@ -179,15 +179,17 @@ finds slow objects that are too faint for one exposure. It adds up the maps of a
 - The references must be from another time, so that they do not have the object at the same place: an hour or more for `--apart`.
 - Significances are over the scatter of the sky along the same path, in the squares of the search and right beside each detection. An object has to be there in both halves of the time and without its best exposure, and gain from being followed. Fainter detections with a path that crosses that of a brighter one are left out.
 - Long exposures blur what moves. Images are added up along the trail, and fluxes are those of the whole trail for the width of the sources in each image.
-- `--backward` takes all speeds the other way around, where nothing moves. What it finds is false, and tells how many of the others are.
-- Each exposure takes about 0.2 GB of memory, and the time grows with the square of the hours: 3 minutes on 32 cores for a NIRCam visit of two hours, 12 minutes on 24 cores for a Roman detector over 14 hours. Runs at the same time on a shared disk each need a copy of the store.
+- `--backward` takes all speeds the other way around, where nothing moves. What it finds is false, and tells how many of the others are. About 90 degrees from the Sun, where distant objects turn around, some speeds are possible both ways, and it finds real objects too.
+- Each exposure takes about 0.2 GB of memory, and the time grows with the square of the hours: with 16 cores, 3 minutes for a NIRCam visit of two hours and 15 for a Roman detector over 14 hours. Runs at the same time on a shared disk each need a copy of the store.
 
 Objects at 30 to 70 au that were hidden in real images, with their trails:
 
 | | brighter than | found | flux over the true one |
 |---|---|---|---|
 | NIRCam, a visit of two hours | AB 28.0 | 80 of 89 | 1.02 |
-| Roman, 120 exposures in 14 hours | AB 28.5 | 66 of 67 | 0.97 |
+| Roman, two detectors with 120 exposures in 14 hours | AB 28.5 | 65 of 67 | 0.97 |
+
+The other way around, it finds two or three false ones in each of these sets, all below a significance of 7.5.
 
 ## Training
 

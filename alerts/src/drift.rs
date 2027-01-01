@@ -38,6 +38,8 @@ const MOST: [usize; 2] = [400, 60_000];
 /// Peaks are looked at from this much less than what is asked for, as they get higher
 /// between the steps.
 const BELOW: f64 = 0.8;
+/// The best speed of a detection can be this many steps away from the ones that are searched.
+const BEYOND: f64 = 1.5;
 /// Detections closer than this many pixels are of the same object. So are those with less
 /// than this part of its significance that come this close to it at any time.
 const SAME: f64 = 8.0;
@@ -90,8 +92,8 @@ pub struct Drift {
     pub least: usize,
     /// The slowest objects, in arcseconds per hour.
     pub slowest: f64,
-    /// Takes all speeds the other way around, at which no object moves. What is found then is
-    /// false.
+    /// Takes all speeds the other way around, at which no object moves but where distant ones
+    /// turn around, about 90 degrees from the Sun. What is found elsewhere is false.
     pub backward: bool,
 }
 
@@ -184,7 +186,7 @@ pub fn drift(images: &[Stored], cell: Cell, how: &Drift) -> Result<Vec<Drifter>,
     let speeds: Vec<[f64; 2]> = speeds.iter().map(|v| v.map(|v| sign * v)).collect();
     let images = images.with_scatter(&speeds);
     let peaks = images.search(&speeds, step, BELOW * how.threshold);
-    let found = images.measure(peaks, step, how);
+    let found = images.measure(peaks, &speeds, step, how);
     let here = |one: &Drifter| cell.grid.cell([one.ra, one.dec]) == cell;
     Ok(found.into_iter().filter(here).collect())
 }
@@ -870,11 +872,24 @@ impl Sky {
         best
     }
 
-    /// Follows the peaks to the best places and speeds, and keeps what looks like an object.
-    fn measure(&self, peaks: Vec<Peak>, step: f64, how: &Drift) -> Vec<Drifter> {
+    /// Follows the peaks to the best places and speeds, and keeps what looks like an object and
+    /// still has one of the speeds.
+    fn measure(
+        &self,
+        peaks: Vec<Peak>,
+        speeds: &[[f64; 2]],
+        step: f64,
+        how: &Drift,
+    ) -> Vec<Drifter> {
         let step = step / 3600.0 / self.plate.scale();
+        let speeds: Vec<[f64; 2]> = speeds.iter().map(|v| self.pixels(*v)).collect();
+        let can = |track: &Track| {
+            let off = |v: &[f64; 2]| (track.speed[0] - v[0]).hypot(track.speed[1] - v[1]);
+            speeds.iter().any(|v| off(v) < BEYOND * step)
+        };
         let climbed = peaks.par_iter().map(|peak| self.climb(peak.track, step));
-        let mut climbed: Vec<(f64, Track)> = climbed.filter(|one| one.0 > how.threshold).collect();
+        let climbed = climbed.filter(|(height, track)| *height > how.threshold && can(track));
+        let mut climbed: Vec<(f64, Track)> = climbed.collect();
         climbed.sort_by(|a, b| b.0.total_cmp(&a.0));
         let hours = self.maps.iter().map(|map| map.time.abs());
         let hours = hours.fold(0.0, f64::max);
@@ -1122,15 +1137,15 @@ mod tests {
         images.collect()
     }
 
-    /// Objects at 40 au opposite the Sun, a fifth slower than one that stands still there.
-    fn speed() -> [f64; 2] {
-        Path::new(START, SKY).seen(40.0, [0.0; 2]).map(|v| 0.8 * v)
+    /// Objects at some distance opposite the Sun, a fifth slower than one that stands still there.
+    fn speed(far: f64) -> [f64; 2] {
+        Path::new(START, SKY).seen(far, [0.0; 2]).map(|v| 0.8 * v)
     }
 
-    fn found(name: &str, flux: f64, length: f64, backward: bool) -> Vec<Drifter> {
+    fn found(name: &str, far: f64, flux: f64, length: f64, backward: bool) -> Vec<Drifter> {
         let folder = std::env::temp_dir().join(format!("drift-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
-        let images = images(&folder, flux, speed(), length);
+        let images = images(&folder, flux, speed(far), length);
         let how = Drift {
             threshold: 7.5,
             least: 3,
@@ -1144,9 +1159,9 @@ mod tests {
 
     #[test]
     fn what_is_too_faint_for_an_exposure_is_found_with_its_speed() {
-        let found = found("faint", 4.0, 0.1, false);
+        let found = found("faint", 40.0, 4.0, 0.1, false);
         assert_eq!(found.len(), 1);
-        let (one, [east, north]) = (&found[0], speed());
+        let (one, [east, north]) = (&found[0], speed(40.0));
         assert!(3600.0 * separation([one.ra, one.dec], SKY) < 0.05);
         assert!((one.east - east).hypot(one.north - north) < 0.05);
         assert!(one.single < 7.0 && one.still < 4.0);
@@ -1156,7 +1171,7 @@ mod tests {
     #[test]
     fn a_trail_keeps_its_flux_in_bands_of_other_widths() {
         for (name, length) in [("short", 0.0), ("long", 0.2)] {
-            let found = found(name, 300.0, length, false);
+            let found = found(name, 40.0, 300.0, length, false);
             assert_eq!(found.len(), 1);
             for (band, (flux, ..)) in &found[0].bands {
                 let part = flux / 300.0 / light(band);
@@ -1167,7 +1182,9 @@ mod tests {
 
     #[test]
     fn nothing_moves_backward() {
-        assert!(found("backward", 4.0, 0.0, true).is_empty());
+        assert!(found("backward", 40.0, 4.0, 0.0, true).is_empty());
+        // A slow object is bright at other speeds too, but those lead back to its own.
+        assert!(found("slow", 140.0, 30.0, 0.2, true).is_empty());
     }
 
     #[test]
