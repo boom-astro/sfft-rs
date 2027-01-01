@@ -8,7 +8,7 @@
 |---|---|---|---|---|---|
 | **Roman WFI** | 18 × `4088 × 4088` SCAs (`0.11″/px`) | Yes (CPU & GPU) | Yes (`1024²` cutout) | **Yes** (`--telescope roman`, incl. `stack`) | `*_cal.asdf` (L2 ASDF + gWCS) |
 | **JWST NIRCam** | 10 detectors (`2048²` SW/LW) | Yes (CPU & GPU) | Yes (`2048²` cutout) | **Yes** (`--telescope jwst`, no `stack`) | `*_cal.fits` (MAST Level 2b FITS) |
-| **ZTF** | 64 × `3072 × 3072` quadrants (`1.01″/px`) | Yes (CPU & GPU) | Yes (`1024²` cutout) | Subtraction core ready; no archive/model/schema adapter yet | `*_sciimg.fits`, `*_refimg.fits` + `*_mskimg.fits` |
+| **ZTF** | 64 × `3072 × 3072` quadrants (`1.01″/px`) | Yes (CPU & GPU) | Yes (`1024²` cutout) | **Yes** (`--telescope ztf`, incl. `stack`; reads a folder) | `*_sciimg.fits`, `*_refimg.fits` + `*_mskimg.fits` |
 | **DECam** | 60 × `4094 × 2046` CCDs (`0.26″/px`) | Yes (CPU & GPU) | Yes (`2048²` cutout) | Subtraction core ready; no archive/model/schema adapter yet | `*_ooi_*.fits.fz` + `*_ood_*.fits.fz` |
 | **ATLAS** | `0.4°` PDS cutouts (`1.86″/px`) | Yes (CPU & GPU) | Yes (`1024²` cutout) | Subtraction core ready; no archive/model/schema adapter yet | PDS cutout FITS |
 
@@ -40,6 +40,7 @@
 - **PSF & subtraction**: Fitted from the `100` stars nearest the target (`cutout = 1024`, `half_width = 2`, `kernel_degree = 2`, Lanczos-3 interpolation).
 - **Zero point**: Matched to IPAC's PSF-fit zero point (7-pixel aperture scale in the header).
 - **Validation**: Dimmed real-star injection recovery over three nights (27 stars) gives measured/injected flux ratios of `1.005`, `1.002`, and `0.993`.
+- **Alert pipeline**: Supported via `--telescope ztf` (default Kafka topic `ztf_alerts`), for images in a folder. Whole quadrants are matched to their `*_refimg.fits` with `subtract_pair` (`kernel_degree = 0`, flux scale of degree 1), and a model trained on ZTF's images (`ztf-1`) scores what is left.
 
 ### DECam (`phot/src/decam.rs`)
 - **Files**: NOIRLab InstCal multi-extension FITS (`*_ooi_*.fits.fz`) with matching DQ mask (`*_ood_*.fits.fz`). `forced-phot` automatically locates and reads only the CCD extension containing the target coordinates.

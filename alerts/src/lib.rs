@@ -16,6 +16,7 @@ mod error;
 mod fakes;
 mod find;
 mod fits;
+mod ground;
 mod healpix;
 mod kafka;
 mod leftover;
@@ -40,6 +41,7 @@ mod store;
 mod subtract;
 mod telescope;
 mod watch;
+mod ztf;
 
 pub use archive::Archive;
 pub use beside::{Beside, Fixed};

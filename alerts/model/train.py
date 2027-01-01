@@ -1,6 +1,7 @@
 """Trains the model that tells real changes from false ones.
 
     python train.py JOBS PACKS MODEL.json [--stars JOBS PACKS] [--variables FILE] [--test 7,9]
+                    [--pixel 0.11] [--threshold 0.3]
 
 JOBS holds the jobs of images with sources added to them, and PACKS what `skydiff-alerts
 measure --model none` made of them. Sources that were added are real, and all else is
@@ -9,6 +10,8 @@ have changes of their stars instead, of which only what was added is used. --var
 has a right ascension and a declination on each line, of stars that are known to vary or
 that several visits show to do so: what is found there is not used. With --test,
 detectors are left out of the training and the shares found in them are printed.
+--pixel is the width of a pixel in arcseconds, 1.01 for ZTF, and --threshold the score
+from which on a detection is taken to be real.
 
 Decision trees learn from the features. A small network learns from the cutouts and the
 features, and is written beside the trees as MODEL.net. Needs numpy, scipy, xgboost and
@@ -30,7 +33,6 @@ import xgboost as xgb
 from scipy.spatial import cKDTree
 from torch import nn
 
-PIXEL = 0.11 / 3600  # degrees
 SETTINGS = {
     "objective": "binary:logistic",
     "max_depth": 6,
@@ -42,7 +44,6 @@ SETTINGS = {
     "seed": 1,
 }
 TREES = 400
-THRESHOLD = 0.3
 # Those that the trees find less likely are not looked at by the network.
 LEAST = 0.02
 # In a crowded field an image can have very many false candidates.
@@ -72,12 +73,16 @@ def run(*arguments):
 class Measured:
     """The candidates of an image, and which of them were added."""
 
-    def __init__(self, job, pack, variables=None):
-        self.pack = pack
+    def __init__(self, job, pack, variables, pixel):
+        self.pack, self.pixel = pack, pixel / 3600
         header = json.loads(run("show", str(pack)))
         candidates = header["candidates"]
         name = header["name"].split("_")
-        self.program, self.visit, self.detector = name[0][:5], (name[0], name[2]), name[2][3:]
+        self.detector = header["detector"]
+        if name[0] == "ztf":
+            self.program, self.visit = name[2], (name[2], self.detector, name[3])
+        else:
+            self.program, self.visit = name[0][:5], (name[0], self.detector)
         self.name, self.band, self.depth = header["name"], header["band"], header["depth"]
         self.fakes = json.loads(Path(job).read_text())["fakes"]
         features = [[np.nan if v is None else v for v in c["features"]] for c in candidates]
@@ -100,10 +105,10 @@ class Measured:
         # A smooth map from the sky to pixels tells which of them are on the detector.
         terms = self.terms(self.sky)
         pixels = self.terms(added) @ np.linalg.lstsq(terms, at, rcond=None)[0]
-        self.inside = ((pixels > 8) & (pixels < 4080)).all(axis=1)
+        self.inside = ((pixels > 8) & (pixels < np.array(header["plate"]["shape"]) - 8)).all(axis=1)
         self.seen = np.zeros(len(candidates), bool)
         if variables is not None:
-            close = 2 * math.sin(math.radians(2.3 * PIXEL) / 2)
+            close = 2 * math.sin(math.radians(2.3 * self.pixel) / 2)
             far, _ = variables.query(unit(self.sky), distance_upper_bound=close)
             self.near |= np.isfinite(far)
 
@@ -111,7 +116,7 @@ class Measured:
         """In pixels, from each candidate."""
         shrink = math.cos(math.radians(self.sky[0, 1]))
         ra = (self.sky[:, None, 0] - sky[None, :, 0]) * shrink
-        return np.hypot(ra, self.sky[:, None, 1] - sky[None, :, 1]) / PIXEL
+        return np.hypot(ra, self.sky[:, None, 1] - sky[None, :, 1]) / self.pixel
 
     def terms(self, sky):
         u, v = ((sky - self.sky.mean(axis=0)) * 100).T
@@ -120,12 +125,13 @@ class Measured:
     def look(self, other):
         """Notes which candidates another exposure has too."""
         order = other.sky[:, 1].argsort()
-        first, last = np.searchsorted(other.sky[order, 1], self.sky[:, 1] + [[-PIXEL], [PIXEL]])
+        reach = [[-self.pixel], [self.pixel]]
+        first, last = np.searchsorted(other.sky[order, 1], self.sky[:, 1] + reach)
         shrink = math.cos(math.radians(self.sky[0, 1]))
         near, ratio = np.full(len(self.flux), np.inf), np.zeros(len(self.flux))
         for step in range((last - first).max()):
             k = order[np.minimum(first + step, len(order) - 1)]
-            away = np.hypot(*((other.sky[k] - self.sky) * [shrink, 1]).T) / PIXEL
+            away = np.hypot(*((other.sky[k] - self.sky) * [shrink, 1]).T) / self.pixel
             closer = (first + step < last) & (away < near)
             near[closer], ratio[closer] = away[closer], (other.flux[k] / self.flux)[closer]
         self.seen |= (near < 1) & (ratio > 0.6) & (ratio < 1.6)
@@ -298,11 +304,11 @@ def fit(images, names):
     return xgb.train(SETTINGS, data, TREES)
 
 
-def test(trees, network, images, names):
+def test(trees, network, images, names, threshold):
     for kind in sorted({(i.program, i.band) for i in images}):
         some = [i for i in images if (i.program, i.band) == kind]
         scores = [score(trees, network, i, names) for i in some]
-        good = [score > THRESHOLD for score in scores]
+        good = [score > threshold for score in scores]
         false = np.mean([(g & ~(i.near | i.seen)).sum() for g, i in zip(good, some)])
         print(f"{kind[1]} of {kind[0]}: {len(some)} images, {false:.1f} false in each")
         for place, label in enumerate(PLACES):
@@ -318,7 +324,7 @@ def test(trees, network, images, names):
             print(f"  {label}: {', '.join(shares)}")
 
 
-def save(model, names, path):
+def save(model, names, path, threshold):
     learner = json.loads(model.save_raw("json"))["learner"]
     base = float(learner["learner_model_param"]["base_score"].strip("[]"))
     trees = []
@@ -336,7 +342,7 @@ def save(model, names, path):
         )
     model = {
         "name": path.stem,
-        "threshold": THRESHOLD,
+        "threshold": threshold,
         "features": names,
         "base": math.log(base / (1 - base)),
         "share": SHARE,
@@ -394,6 +400,8 @@ def main():
     parser.add_argument("model", type=Path)
     parser.add_argument("--stars", type=Path, nargs=2, metavar=("JOBS", "PACKS"))
     parser.add_argument("--variables", type=Path, help="places of known variable stars")
+    parser.add_argument("--pixel", type=float, default=0.11, help="arcseconds")
+    parser.add_argument("--threshold", type=float, default=0.3)
     parser.add_argument("--test", default="", help="detectors, such as 7,9")
     options = parser.parse_args()
 
@@ -404,7 +412,8 @@ def main():
         def load(jobs, folder):
             packs = sorted(folder.glob("*.pack"))
             jobs = [jobs / f"{pack.stem}.json" for pack in packs]
-            return list(pool.map(Measured, jobs, packs, [variables] * len(packs)))
+            same = ([v] * len(packs) for v in (variables, options.pixel))
+            return list(pool.map(Measured, jobs, packs, *same))
 
         images = load(options.jobs, options.packs)
         stars = load(*options.stars) if options.stars else []
@@ -420,13 +429,13 @@ def main():
                     image.look(other)
 
     held = [int(v) for v in options.test.split(",") if v]
-    train = [i for i in images + stars if int(i.detector) not in held]
+    train = [i for i in images + stars if i.detector not in held]
     trees = fit(train, names)
     network = learn(train, trees, names)
-    save(trees, names, options.model)
+    save(trees, names, options.model, options.threshold)
     save_network(network, options.model.with_suffix(".net"))
     if held:
-        test(trees, network, [i for i in images if int(i.detector) in held], names)
+        test(trees, network, [i for i in images if i.detector in held], names, options.threshold)
 
 
 if __name__ == "__main__":

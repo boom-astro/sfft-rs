@@ -2,7 +2,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Candidate, Cutouts, Error, FEATURES, Network};
+use crate::{Candidate, Cutouts, Error, FEATURES, Network, Telescope};
 
 /// How much lower the logarithm of the odds is for what can be a cosmic ray.
 const RAY: f64 = 8.0;
@@ -39,12 +39,21 @@ struct Tree {
 }
 
 impl Model {
-    /// The one trained on images of Roman.
-    pub fn roman() -> Result<Model, Error> {
-        let network = Network::parse(include_bytes!("../model/roman.net"))?;
+    /// The one for the images of a telescope.
+    pub fn of(telescope: Telescope) -> Result<Model, Error> {
+        let (trees, network): (&[u8], &[u8]) = match telescope {
+            Telescope::Roman | Telescope::Jwst => (
+                include_bytes!("../model/roman.json"),
+                include_bytes!("../model/roman.net"),
+            ),
+            Telescope::Ztf => (
+                include_bytes!("../model/ztf.json"),
+                include_bytes!("../model/ztf.net"),
+            ),
+        };
         Ok(Model {
-            network: Some(network),
-            ..Self::parse(include_bytes!("../model/roman.json"))?
+            network: Some(Network::parse(network)?),
+            ..Self::parse(trees)?
         })
     }
 
@@ -208,6 +217,8 @@ mod tests {
 
     #[test]
     fn the_model_for_roman_fits_the_features() {
-        Model::roman().unwrap();
+        for telescope in [Telescope::Roman, Telescope::Jwst, Telescope::Ztf] {
+            Model::of(telescope).unwrap();
+        }
     }
 }

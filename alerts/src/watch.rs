@@ -163,7 +163,7 @@ impl Survey {
             archive: Archive::new(folder.join("images")),
             folder,
             telescope: Telescope::default(),
-            model: Some(Model::roman()?),
+            model: Some(Model::of(Telescope::default())?),
             rules: Rules::default(),
             program: None,
             since: now(),
@@ -509,7 +509,9 @@ impl Survey {
         for file in read_dir(&self.archive.images)? {
             let file = file?;
             let name = file.file_name().to_string_lossy().into_owned();
-            if !name.ends_with(Telescope::of(&name).ending()) {
+            let telescope = Telescope::of(&name);
+            // No archive gives those of ZTF again.
+            if telescope == Telescope::Ztf || !name.ends_with(telescope.ending()) {
                 continue;
             }
             // Others can use the folder, and have removed it.
@@ -540,6 +542,8 @@ fn visit(name: &str) -> Visit {
     let rest = match Telescope::of(name) {
         Telescope::Roman => rest.split_once('_'),
         Telescope::Jwst => rest.rsplit_once('_'),
+        // Each exposure is a visit of its own.
+        Telescope::Ztf => return (name.into(), String::new()),
     };
     (visit.into(), rest.map_or("", |(_, rest)| rest).into())
 }

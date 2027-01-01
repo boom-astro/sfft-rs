@@ -99,7 +99,8 @@ pub fn measure(
         let name = Path::new(file).file_name().unwrap_or_default();
         let name = name.to_string_lossy();
         let name = name.trim_end_matches(".asdf").trim_end_matches(".fits");
-        name.trim_end_matches("_cal").to_string()
+        let name = name.trim_end_matches("_cal");
+        name.trim_end_matches("_sciimg").to_string()
     };
     let name = base(&job.science);
     let with_fakes = |image: Arc<Exposure>, name: &str, new: bool| {
@@ -165,7 +166,14 @@ pub fn examine(
     model: Option<&Model>,
 ) -> Result<Pack, Error> {
     // A source looks the same as in the new image, which nothing was done to.
-    let shape = Shape::new(&science.psf);
+    let own;
+    let shape = match &subtracted.shape {
+        Some(shape) => shape,
+        None => {
+            own = Shape::new(&science.psf);
+            &own
+        }
+    };
     let layer = skydiff::Layer {
         image: subtracted.image.view(),
         variance: subtracted.variance.view(),
@@ -175,7 +183,7 @@ pub fn examine(
         shared: 0.0,
     };
     let stack = Stack::new(subtracted.image.dim(), &[layer], None)?;
-    let mut candidates = find(science, subtracted, beside, &shape, &stack, threshold)?;
+    let mut candidates = find(science, subtracted, beside, shape, &stack, threshold)?;
     for candidate in &mut candidates {
         candidate.score = model.map(|m| score(m, science, candidate, &Cutouts::default()));
     }
@@ -191,7 +199,7 @@ pub fn examine(
         .filter(|c| c.score.is_some_and(|score| score >= UNLIKELY))
         .collect();
     if !likely.is_empty() {
-        let neighbors = Neighbors::new(subtracted.reference.view(), &shape, &science.stars);
+        let neighbors = Neighbors::new(subtracted.reference.view(), shape, &science.stars);
         likely
             .par_iter_mut()
             .for_each(|c| c.near = Some(neighbors.around(c.at, &plate)));
@@ -226,7 +234,7 @@ pub fn examine(
         stacked: None,
     };
     Ok(Pack::new(
-        header, &shape, &stack, science, cutouts, subtracted,
+        header, shape, &stack, science, cutouts, subtracted,
     ))
 }
 
@@ -235,7 +243,8 @@ fn score(model: &Model, science: &Exposure, one: &Candidate, cutouts: &Cutouts) 
 }
 
 fn cutouts(science: &Exposure, subtracted: &Subtracted, near: [isize; 2]) -> Cutouts {
-    let images = [&science.image, &subtracted.reference, &subtracted.image];
+    let reference = subtracted.plain.as_ref().unwrap_or(&subtracted.reference);
+    let images = [&science.image, reference, &subtracted.image];
     let side = 2 * CUTOUT as usize + 1;
     let mut values = Vec::with_capacity(3 * side * side);
     for image in images {

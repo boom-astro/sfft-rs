@@ -8,18 +8,22 @@ pub(crate) const NIRCAM: [&str; 10] = [
 ];
 
 /// What the name of an exposure says, such as `r0104903003001002001_0001_wfi07_f158` of
-/// Roman or `jw01727053001_02101_00001_nrcb4` of JWST.
+/// Roman, `jw01727053001_02101_00001_nrcb4` of JWST or
+/// `ztf_20180727289039_000679_zr_c04_o_q3` of ZTF.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Name {
+    /// The field of ZTF.
     pub program: i32,
     /// Only Roman has these three.
     pub plan: Option<i32>,
     pub pass: Option<i32>,
     pub segment: Option<i32>,
+    /// The night of ZTF, and the millionths of a day since its start.
     pub observation: i32,
     pub visit: i32,
-    /// JWST counts them anew for each filter.
+    /// JWST counts them anew for each filter. ZTF has one.
     pub exposure: i32,
+    /// For ZTF, the quadrants of the first CCD come first.
     pub detector: i32,
     /// The names of JWST do not tell.
     pub band: Option<String>,
@@ -32,6 +36,7 @@ impl Name {
         let parts = match telescope {
             Telescope::Roman => Self::roman(short),
             Telescope::Jwst => Self::jwst(short),
+            Telescope::Ztf => Self::ztf(short),
         };
         parts.ok_or_else(|| Error::Input(format!("{name:?} names no exposure")))
     }
@@ -73,6 +78,35 @@ impl Name {
             band: None,
         };
         parts.next().is_none().then_some(out)
+    }
+
+    fn ztf(name: &str) -> Option<Name> {
+        let mut parts = name.strip_prefix("ztf_")?.split('_');
+        let [night, time] = numbers(parts.next()?, [8, 6])?;
+        let [field] = numbers(parts.next()?, [6])?;
+        let band = match parts.next()? {
+            "zg" => "ZTF_g",
+            "zr" => "ZTF_r",
+            "zi" => "ZTF_i",
+            _ => return None,
+        };
+        let ccd: i32 = parts.next()?.strip_prefix('c')?.parse().ok()?;
+        // An exposure of the sky.
+        parts.next().filter(|kind| *kind == "o")?;
+        let quadrant: i32 = parts.next()?.strip_prefix('q')?.parse().ok()?;
+        let is_real = (1..=16).contains(&ccd) && (1..=4).contains(&quadrant);
+        let out = Name {
+            program: field,
+            plan: None,
+            pass: None,
+            segment: None,
+            observation: night,
+            visit: time,
+            exposure: 1,
+            detector: 4 * (ccd - 1) + quadrant,
+            band: Some(band.into()),
+        };
+        (is_real && parts.next().is_none()).then_some(out)
     }
 }
 
@@ -121,6 +155,11 @@ mod tests {
         assert_eq!((name.observation, name.visit), (53, 1));
         assert_eq!((name.exposure, name.detector), (3, 10));
         assert_eq!(name.band, None);
+
+        let name = Name::parse("ztf_20180727289039_000679_zr_c04_o_q3_sciimg.fits").unwrap();
+        assert_eq!((name.program, name.detector), (679, 15));
+        assert_eq!((name.observation, name.visit), (20_180_727, 289_039));
+        assert_eq!(name.band.as_deref(), Some("ZTF_r"));
     }
 
     #[test]
@@ -132,6 +171,8 @@ mod tests {
             "jw01727053001_02101_00001_mirimage",
             "jw01727-o053_t001_nircam_clear-f115w",
             "jw01727053001_02101_00001_nrcb4_i2d",
+            "ztf_20180727289039_000679_zr_c04_f_q3",
+            "ztf_000679_zr_c04_q3_refimg.fits",
         ] {
             assert!(Name::parse(name).is_err(), "{name}");
         }

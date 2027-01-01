@@ -61,15 +61,24 @@ impl Around<'_> {
 
 impl Shape {
     pub fn new(psf: &Psf) -> Shape {
+        Shape::from_stamps(|offset| psf.stamp(offset), psf.reach(), psf.scale())
+    }
+
+    /// `stamp` gives a source this far from the middle of a pixel, on the pixels that are
+    /// up to `reach` from it.
+    pub(crate) fn from_stamps(
+        stamp: impl Fn([f64; 2]) -> Array2<f64> + Sync,
+        reach: usize,
+        scale: f64,
+    ) -> Shape {
         let side = 2 * PHASES + 1;
         let phase = |i: usize| (i as f64 - PHASES as f64) * PHASE;
-        let reach = psf.reach();
         let end = reach as f64;
         let (stamps, tapered): (Vec<Array2<f64>>, Vec<Array2<f32>>) = (0..side * side)
             .into_par_iter()
             .map(|i| {
                 let off = [phase(i / side), phase(i % side)];
-                let stamp = psf.stamp(off);
+                let stamp = stamp(off);
                 let tap = Array2::from_shape_fn(stamp.dim(), |(y, x)| {
                     let dy = y as f64 - end - off[0];
                     let dx = x as f64 - end - off[1];
@@ -85,7 +94,7 @@ impl Shape {
             tapered: Array2::from_shape_vec((side, side), tapered)
                 .expect("one tapered stamp for each phase"),
             reach,
-            scale: psf.scale(),
+            scale,
         }
     }
 

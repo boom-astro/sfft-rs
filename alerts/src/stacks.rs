@@ -5,10 +5,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::watch::{now, send};
-use crate::{Cell, Error, Pack, Packets, Store, Stored, Topic, stack};
+use crate::{Cell, Error, Pack, Packets, Store, Stored, Telescope, Topic, stack};
 
 /// The fewest images of a stack.
 pub const FEW: usize = 3;
+/// Flaws of ZTF's references are looked for in the first images of a place, in this many or
+/// twice those of the stack, from this many days before it or more.
+const FIRST: usize = 16;
+const LONG: f64 = 30.0;
 /// With so many images a window ends early, as all of them are in memory at once.
 const MANY: usize = 200;
 /// The least significance of what is measured in a stack.
@@ -77,8 +81,15 @@ pub fn stack_of(
     (least, likely): (usize, f64),
 ) -> Result<Option<Pack>, Error> {
     let earlier = |name: &str| store.image(name);
-    let window = [start, days];
-    let Some(mut pack) = stack(images, &earlier, cell, window, (least, THRESHOLD))? else {
+    let before = match images.first() {
+        Some(image) if Telescope::of(&image.name) == Telescope::Ztf => {
+            let most = FIRST.max(2 * images.len());
+            store.first(cell, &image.band, start - LONG, most)?
+        }
+        _ => Vec::new(),
+    };
+    let (window, limits) = ([start, days], (least, THRESHOLD));
+    let Some(mut pack) = stack(images, &earlier, &before, cell, window, limits)? else {
         return Ok(None);
     };
     let header = &mut pack.header;

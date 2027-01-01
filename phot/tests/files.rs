@@ -39,7 +39,8 @@ fn a_ztf_exposure_has_its_mask_and_zero_point() {
 #[test]
 fn a_ztf_reference_needs_no_mask() {
     let image = open("ztf_000584_zr_c15_q2_refimg.fits", [244.0, 22.0]).unwrap();
-    assert!(image.mjd.is_nan() && image.light == Light::All && missing(&image).is_empty());
+    assert!((image.mjd - 58_217.48).abs() < 1e-6 && image.light == Light::All);
+    assert_eq!(missing(&image), [(0, 9)]);
     assert!((gain(&image) - 6.2 * 15.0 / 1.2).abs() < 1e-9);
 }
 

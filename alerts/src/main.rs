@@ -24,11 +24,11 @@ const USAGE: &str = "usage:
                                               settings of a client properties file. Images
                                               of some days together make alerts too, for a
                                               topic of each length. The telescope is roman,
-                                              or jwst
+                                              jwst or ztf
 or, one step at a time:
-  skydiff-alerts search PROGRAM SINCE CATALOG [--telescope NAME]
-                                              adds the images that the archive got since a
-                                              date to a catalog
+  skydiff-alerts search PROGRAM SINCE CATALOG [--telescope NAME] [--images DIR]
+                                              adds the images that the archive, or for ZTF
+                                              the folder, got since a date to a catalog
   skydiff-alerts plan CATALOG SINCE JOBS [--apart HOURS]
                                               writes a job for each image filed since a
                                               date (MJD) that has earlier ones, or any
@@ -53,10 +53,11 @@ to find what is too faint for one image:
   skydiff-alerts stack STORE FOLDER DAYS [--end MJD] [--within W,E,S,N] [--least N]
                                               adds up the differences of the images of a
                                               store over the days before a time, for each
-                                              band and 0.1 degree of the sky with enough
-                                              images, and measures what stands out in packs
-                                              that can be linked in a store of their own.
-                                              What alerts of its images show gets no score
+                                              band and 0.1 degree of the sky (0.9 for ZTF)
+                                              with enough images, and measures what stands
+                                              out in packs that can be linked in a store of
+                                              their own. What alerts of its images show gets
+                                              no score
 to link a large part of the sky on many computers:
   skydiff-alerts images STORE [--part N] PACK... adds images, but not what changed in them
   skydiff-alerts link STORE --part N --within W,E,S,N
@@ -72,7 +73,7 @@ and to look at the results:
                                               each pixel, and its error, as images
   skydiff-alerts moving STORE                    detections that move slowly, such as objects
                                               beyond Neptune, as CSV
-  skydiff-alerts model                           the name of the model that gives the scores
+  skydiff-alerts model [--telescope NAME]        the name of the model that gives the scores
   skydiff-alerts features                        what the model gives the scores from
   skydiff-alerts fakes IMAGE COUNT FAINT BRIGHT  prints sources to add to jobs for a test,
                                               with fluxes between two values in nJy
@@ -104,9 +105,9 @@ fn run(arguments: &[&str]) -> Result<(), Error> {
     let say = |line: String| eprintln!("{:6.1} s  {line}", start.elapsed().as_secs_f64());
     match arguments {
         ["search", program, since, catalog, options @ ..] => {
-            let telescope = Options::read(options, &["--telescope"], &[])?.telescope()?;
-            let archive = Archive::new(".");
-            let found = archive.search(telescope, one_program(program)?, since)?;
+            let options = Options::read(options, &["--telescope", "--images"], &[])?;
+            let archive = Archive::new(options.get("--images").unwrap_or("images"));
+            let found = archive.search(options.telescope()?, one_program(program)?, since)?;
             let new = append(Path::new(catalog), &found)?;
             say(format!("{new} new images"));
         }
@@ -143,7 +144,10 @@ fn run(arguments: &[&str]) -> Result<(), Error> {
         ["score", packs @ ..] => {
             let (model, packs) = match packs {
                 ["--model", path, packs @ ..] => (Model::open(Path::new(path))?, packs),
-                _ => (Model::roman()?, packs),
+                _ => (
+                    Model::of(telescope(packs.first().map_or("", |pack| *pack)))?,
+                    packs,
+                ),
             };
             for path in packs.iter().map(Path::new) {
                 let pack = Packed::open(path)?;
@@ -183,7 +187,8 @@ fn run(arguments: &[&str]) -> Result<(), Error> {
             let new = match options.get("--within") {
                 Some(area) => {
                     store.register(&packs)?;
-                    store.link(&within(area)?, LEAST, Model::roman()?.threshold)?
+                    let model = Model::of(store.telescope()?)?;
+                    store.link(&within(area)?, LEAST, model.threshold)?
                 }
                 None => store.add(&packs, LEAST)?.len(),
             };
@@ -212,13 +217,13 @@ fn run(arguments: &[&str]) -> Result<(), Error> {
             let options =
                 Options::read(options, &["--kafka", "--topic", "--telescope"], &switches)?;
             let topic = topic(&options)?;
-            let model = Model::roman()?;
+            let mut store = Store::open(Path::new(store))?;
+            let model = Model::of(store.telescope()?)?;
             let packets = match options.get("--stacks") {
                 Some(_) => Packets::stacked(model.threshold, RULE)?,
                 None => Packets::new(model.threshold, &model.name)?,
             };
             std::fs::create_dir_all(folder)?;
-            let mut store = Store::open(Path::new(store))?;
             let (folder, threshold) = (Path::new(folder), model.threshold);
             let sent = match options.get("--each") {
                 Some(_) => send_each(&mut store, &packets, folder, threshold)?,
@@ -230,7 +235,7 @@ fn run(arguments: &[&str]) -> Result<(), Error> {
             let job: Job = serde_json::from_slice(&std::fs::read(job)?)?;
             let options = Options::read(options, &["--images", "--model"], &[])?;
             let archive = Archive::new(options.get("--images").unwrap_or("images"));
-            let model = options.model()?;
+            let model = options.model(telescope(&job.science))?;
             let get = |file: &str, crowded| {
                 let path = PathBuf::from(file);
                 let path = if path.exists() {
@@ -255,7 +260,7 @@ fn run(arguments: &[&str]) -> Result<(), Error> {
         ["moving", store] => {
             let store = Store::open(Path::new(store))?;
             println!("mjd,ra,dec,band,flux,error,score,arcsec_per_hour,angle,image");
-            for s in store.moving(Model::roman()?.threshold)? {
+            for s in store.moving(Model::of(store.telescope()?)?.threshold)? {
                 // From degrees per day; the angle is from north through east.
                 let [north, east] = s.motion.unwrap_or_default().map(|v| v * 150.0);
                 let angle = east.atan2(north).to_degrees().rem_euclid(360.0);
@@ -266,8 +271,9 @@ fn run(arguments: &[&str]) -> Result<(), Error> {
                 );
             }
         }
-        ["model"] => {
-            let model = Model::roman()?;
+        ["model", options @ ..] => {
+            let options = Options::read(options, &["--telescope"], &[])?;
+            let model = Model::of(options.telescope()?)?;
             println!("{}, alerts from {}", model.name, model.threshold);
         }
         ["features"] => println!("{}", alerts::FEATURES.join("\n")),
@@ -339,7 +345,7 @@ fn stack_all(
         return Err(Error::Input(format!("no store {}", store.display())));
     }
     let store = Store::open(store)?;
-    let threshold = Model::roman()?.threshold;
+    let threshold = Model::of(store.telescope()?)?.threshold;
     std::fs::create_dir_all(folder)?;
     let least = options.get("--least").map(number).transpose()?;
     let least = least.map_or(FEW, |least| least as usize);
@@ -370,6 +376,12 @@ fn stack_all(
         }
     }
     Ok(())
+}
+
+/// The telescope that took the image that a file is of.
+fn telescope(path: &str) -> Telescope {
+    let name = Path::new(path).file_name().unwrap_or_default();
+    Telescope::of(&name.to_string_lossy())
 }
 
 fn number(text: &str) -> Result<f64, Error> {
@@ -408,11 +420,11 @@ impl Options {
             .map_or(Ok(Telescope::default()), str::parse)
     }
 
-    fn model(&self) -> Result<Option<Model>, Error> {
+    fn model(&self, telescope: Telescope) -> Result<Option<Model>, Error> {
         Ok(match self.get("--model") {
             Some("none") => None,
             Some(path) => Some(Model::open(Path::new(path))?),
-            None => Some(Model::roman()?),
+            None => Some(Model::of(telescope)?),
         })
     }
 }
@@ -425,7 +437,6 @@ fn batch(
     say: &(dyn Fn(String) + Sync),
 ) -> Result<(), Error> {
     let mut survey = Survey::new(folder)?;
-    survey.model = options.model()?;
     if let Some(images) = options.get("--images") {
         survey.archive = Archive::new(images);
     }
@@ -434,6 +445,7 @@ fn batch(
     }
     let keep = options.get("--keep").map(number).transpose()?;
     let list = std::fs::read_to_string(jobs)?;
+    survey.model = options.model(telescope(list.lines().next().unwrap_or_default()))?;
     let mut waiting = Vec::new();
     for path in list.lines().map(Path::new) {
         let name = path.file_stem().unwrap_or_default().to_string_lossy();
@@ -498,6 +510,7 @@ fn watch(
     let mut survey = Survey::new(folder)?;
     survey.program = program;
     survey.telescope = options.telescope()?;
+    survey.model = Some(Model::of(survey.telescope)?);
     survey.topic = topic(&options)?;
     if let Some(lengths) = options.get("--stacks") {
         let stacks = lengths.split(',').map(|days| {

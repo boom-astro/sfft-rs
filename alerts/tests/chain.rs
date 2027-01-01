@@ -6,8 +6,8 @@ mod common;
 use std::sync::{Arc, Mutex};
 
 use alerts::{
-    Area, Error, FEATURES, Grid, Job, Model, Pack, Packed, Packets, Quality, Stacks, Store, Stored,
-    Subtraction, Survey, examine, measure, stack,
+    Area, Candidate, Error, FEATURES, Grid, Job, Model, Pack, Packed, Packets, Quality, Stacks,
+    Store, Stored, Subtraction, Survey, examine, measure, stack,
 };
 use apache_avro::types::Value;
 use common::Random;
@@ -47,6 +47,10 @@ fn field() -> Vec<Source> {
 }
 
 fn exposure(sources: &[Source], shift: [f64; 2], mjd: f64, seed: u64) -> Exposure {
+    Exposure::whole(image(sources, shift, mjd, seed)).unwrap()
+}
+
+fn image(sources: &[Source], shift: [f64; 2], mjd: f64, seed: u64) -> Image {
     let mut random = Random(seed);
     let mut light = Array2::<f64>::zeros((SIDE, SIDE));
     for (at, flux, width) in sources {
@@ -69,7 +73,7 @@ fn exposure(sources: &[Source], shift: [f64; 2], mjd: f64, seed: u64) -> Exposur
         321.0 + shift[1],
         321.0 + shift[0]
     );
-    let image = Image {
+    Image {
         data: Array2::from_shape_fn((SIDE, SIDE), |p| {
             (light[p] + variance[p].sqrt() * random.normal()) as f32
         }),
@@ -102,8 +106,7 @@ fn exposure(sources: &[Source], shift: [f64; 2], mjd: f64, seed: u64) -> Exposur
         linear: 1e6,
         light: Light::All,
         model: None,
-    };
-    Exposure::whole(image).unwrap()
+    }
 }
 
 /// Gives everything the same score.
@@ -347,6 +350,52 @@ fn alerts_of_jwst_have_the_same_schema() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
+/// As an image from the ground shows them, with stars this wide.
+fn from_the_ground(sources: &[Source], width: f64, shift: [f64; 2], seed: u64) -> Exposure {
+    let wider = |own: f64| {
+        if own == WIDTH {
+            width
+        } else {
+            own.hypot(width)
+        }
+    };
+    let seen = sources
+        .iter()
+        .map(|(at, flux, own)| (*at, *flux, wider(*own)));
+    let mut image = image(&seen.collect::<Vec<_>>(), shift, 61_375.0, seed);
+    image.camera = Camera {
+        width: None,
+        nearest: Some(100),
+        interpolation: Interpolation::Lanczos3,
+        sharp: false,
+        ..image.camera
+    };
+    Exposure::whole(image).unwrap()
+}
+
+#[test]
+fn an_image_from_the_ground_is_matched_to_its_reference() {
+    let earlier = field();
+    let new = [([300.0, 420.0], 4000.0), ([190.0, 200.0], 9000.0)];
+    let more: Vec<Source> = new.iter().map(|(at, flux)| (*at, *flux, WIDTH)).collect();
+    let science = from_the_ground(&[earlier.clone(), more].concat(), 1.3, [0.0; 2], 90);
+    let mut subtraction = Subtraction::new(&science);
+    let reference = from_the_ground(&earlier, 1.0, [2.62, -1.4], 91);
+    subtraction.add(&reference).unwrap();
+    let subtracted = subtraction.finish().unwrap();
+    let name = "ztf_20180609275660_000679_zr_c04_o_q3";
+    let pack = examine(name, &science, &subtracted, &[], 5.0, Some(&model())).unwrap();
+
+    for (at, flux) in new {
+        let near = |one: &&Candidate| (one.at[0] - at[0]).hypot(one.at[1] - at[1]) < 0.3;
+        let found = pack.header.candidates.iter().find(near).unwrap();
+        assert!((found.flux / flux - 1.0).abs() < 4.0 * found.error / flux + 0.02);
+        assert!(found.chi2 < 2.0);
+    }
+    let others = pack.header.candidates.len() - new.len();
+    assert!(others <= 3, "{others} others");
+}
+
 #[test]
 fn what_spikes_leave_is_no_source() {
     let mut random = Random(8);
@@ -536,6 +585,7 @@ fn a_stack_has_the_date_of_the_images_that_a_place_is_on() {
         let stack = stack(
             images,
             &|_| Ok(None),
+            &[],
             Grid::Roman.cell(sky),
             [61_374.0, 8.0],
             (3, threshold),
@@ -624,11 +674,11 @@ fn a_source_too_faint_for_an_image_becomes_an_alert_of_a_stack() {
     let cell = Grid::Roman.cell(sky);
     let none = |_: &str| Ok(None);
     assert!(
-        stack(&images, &none, cell, [61_374.0, 8.0], (9, 5.0))
+        stack(&images, &none, &[], cell, [61_374.0, 8.0], (9, 5.0))
             .unwrap()
             .is_none()
     );
-    let stacked = stack(&images, &none, cell, [61_374.0, 8.0], (3, 5.0))
+    let stacked = stack(&images, &none, &[], cell, [61_374.0, 8.0], (3, 5.0))
         .unwrap()
         .unwrap();
     let found = stacked
@@ -648,7 +698,7 @@ fn a_source_too_faint_for_an_image_becomes_an_alert_of_a_stack() {
     for i in 0..9 {
         let [dy, dx] = [i / 3, i % 3].map(|k| 0.1 * f64::from(k - 1));
         let near = Grid::Roman.cell([sky[0] + dx, sky[1] + dy]);
-        let beside = stack(&images, &none, near, [61_374.0, 8.0], (3, 5.0)).unwrap();
+        let beside = stack(&images, &none, &[], near, [61_374.0, 8.0], (3, 5.0)).unwrap();
         let depth = beside.map(|pack| pack.header.depth);
         assert!(depth.is_none_or(f64::is_finite), "{near:?}: {depth:?}");
     }
@@ -660,6 +710,15 @@ fn a_source_too_faint_for_an_image_becomes_an_alert_of_a_stack() {
     );
     assert!((span.middle - 61_378.5).abs() < 0.5, "{span:?}");
     assert!(found.score >= Some(0.5), "{found:?}");
+
+    // What was there long before is no news.
+    let window = [61_374.0, 8.0];
+    let again = stack(&images, &none, &images, cell, window, (3, 5.0));
+    let again = again.unwrap().unwrap().header.candidates;
+    let again = again.iter().find(|c| far(c.sky) < 0.5).unwrap();
+    let theirs = again.span.as_ref().unwrap().theirs.unwrap();
+    assert!((theirs[0] + flux).abs() < 3.0 * theirs[1], "{theirs:?}");
+    assert!(again.score < Some(0.1), "{again:?}");
 
     let path = folder.join(format!("{}.pack", stacked.header.name));
     stacked.write(&path).unwrap();

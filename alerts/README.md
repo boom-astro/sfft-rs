@@ -1,6 +1,6 @@
 # skydiff-alerts
 
-Alerts for what changed on the sky, from the calibrated images of the Roman Space Telescope, or of [NIRCam on JWST](#jwst), that enter the public archive at [MAST](https://archive.stsci.edu). It looks for new images, subtracts earlier ones of the same sky, scores what is left, links it to objects and writes alerts in the format of [RAPID](https://github.com/Caltech-IPAC/rapid), so that brokers that read RAPID's alerts read these too. It runs on CPUs and needs nothing but the images.
+Alerts for what changed on the sky, from the calibrated images of the Roman Space Telescope, or of [NIRCam on JWST](#jwst), that enter the public archive at [MAST](https://archive.stsci.edu), and from those of [ZTF](#ztf) in a folder. It looks for new images, subtracts earlier ones of the same sky, scores what is left, links it to objects and writes alerts in the format of [RAPID](https://github.com/Caltech-IPAC/rapid), so that brokers that read RAPID's alerts read these too. It runs on CPUs and needs nothing but the images.
 
 ```
 skydiff-alerts watch all survey --since 2026-12-28T00:00:00 --kafka kafka.properties
@@ -93,6 +93,21 @@ does the same for images of NIRCam, with a folder of their own. `search` and `al
 - Where only two older images cover a place and disagree, the new one decides, as bad pixels can be dark there. A source that is already in one of the two is then missed.
 - Stacks are made on 0.025° of the sky for the short wavelengths and 0.05° for the long ones. Of sources added to all exposures of a visit in nine fields, 73% of those at 5 to 7 times the error of a stack of one day get an alert from it or from one of its images, where the images alone show 54%. Fluxes are 1% too low, and up to 5% in F090W. There is one other likely alert in five stacks.
 
+## ZTF
+
+```
+skydiff-alerts watch all survey --telescope ztf --kafka kafka.properties
+```
+
+makes alerts for the images that are put into `survey/images`, under the names that [IRSA](https://irsa.ipac.caltech.edu/data/ZTF/docs/ztf_explanatory_supplement.pdf) gives them: each exposure of a quadrant (`…_sciimg.fits`) with its mask (`…_mskimg.fits`), and the reference image of the field, filter and quadrant (`…_refimg.fits`). Write a file under another name and rename it once it is complete. Nothing in that folder is removed. `search` reads the folder of `--images`.
+
+- ZTF's pixels sample its PSF well enough to resample the reference, so the two images are matched with SFFT as in [`skydiff`](../README.md), and convolved with each other's PSF. The noise of the difference is made independent from pixel to pixel again. The reference in the cutouts is the one before that.
+- The new image does not need to be from after the reference. An object that is in the reference has only its change in the alerts.
+- The score is from a [model](#training) of its own with the same design as Roman's, and alerts are sent from 0.7 on. In 243 images of field 679 in the r band, scored by models trained on other nights, 99.5% of the sources added to blank sky and to galaxies that are found at five times their error or more get an alert, as do 98.9% of the changes of stars. There are three other alerts per image, where all detections at five times their error are 155.
+- Detections belong to the same object within 0.9″ to 1.8″. Stacks are made on 0.9° of the sky. In stacks of two to four images of a night, 68% of the added sources at 5–7 times the error of the stack get an alert from it or from one of its images, where the images alone give 44%. There are about six other alerts for each stack of a whole cell.
+- Alerts have the schema of Roman's, for the topic `ztf_alerts` if `--topic` does not name another. `program` is the field, `detector` is 1–64, and `observation` is the night. The statistics for each filter in `diaObject` stay empty.
+- An image takes about ten seconds of one CPU core.
+
 ## A large part of the sky
 
 Many computers can link different areas at the same time:
@@ -129,12 +144,12 @@ skydiff-alerts follow stacks.sqlite store.sqlite               # objects of sing
 skydiff-alerts alerts stacks.sqlite alerts --stacks --each
 ```
 
-There is one stack for each filter and 0.1° of the sky with at least three images (`--least`), and `--within` takes a part of the sky. A stack is a pack too, so `show`, `flux` and `maps` read it.
+There is one stack for each filter and 0.1° of the sky (0.9° for ZTF) with at least three images (`--least`), and `--within` takes a part of the sky. A stack is a pack too, so `show`, `flux` and `maps` read it.
 
 - **Fluxes** are those of a source that was there in all images of the stack and in no reference from before them. References from within the time of the stack have the source too: what they take away is put back, and an image that has lost more than 70% is left out.
 - **Errors** of blank sky get smaller with more images, by as much as the sky of the stack shows. Those on stars and galaxies do not, as a subtraction leaves the same there each time.
 - **The same pixels.** Exposures of a visit, and often of the next visits, have a source on the same pixels of a detector, whose flaws add up like a source. `nPlaces` tells how many different places there are, and `restSnr` what is left without the best of them.
-- **The same references.** A flaw of the references is in all images of a stack. In the differences of the references themselves it has the other sign: `refDiffFlux`.
+- **The same references.** A flaw of the references is in all images of a stack. In the differences of the references themselves it has the other sign: `refDiffFlux`. ZTF's references have none, so there it is the flux in the first 16 images of the place or more, taken at least 30 days before the stack, with the other sign.
 - **Scores** are not from a model yet but from a rule with these numbers: 0.9 on blank sky, 0.5 on a star or galaxy, and 0.05 for what fails, such as what is more than 1.25 times as wide as a source, what one image shows better alone, or what gets fainter where the references have no differences of their own to check it with. What alerts of single images already show gets 0.
 
 Alerts of stacks have a record `stack` in addition, with the names that the alerts of Argus have for the length of the stack (`alertCadence`), its start, end and mean time, and its exposure time. Objects, detections and fluxes have the mean time of the images that are on the place, as a stack does not have the same ones everywhere. Their schema has the number 1000010 in Kafka, and they need a topic of their own. They only have a cutout of the difference.
@@ -164,7 +179,7 @@ skydiff-alerts measure jobs/NAME.json packs/NAME.pack --model none
 python model/train.py jobs packs model/roman.json --stars star-jobs star-packs --variables variables.txt --test 7,9
 ```
 
-All exposures of a visit should get the same sources. Everything else that is found counts as false, but little if it is in more than one of them, and not at all if it is at a place of `variables.txt`: known variable stars, and what was found at three visits or more, as most of that varies too. The trees go to `roman.json` and the network to `roman.net`.
+All exposures of a visit should get the same sources. Everything else that is found counts as false, but little if it is in more than one of them, and not at all if it is at a place of `variables.txt`: known variable stars, and what was found at three visits or more, as most of that varies too. The trees go to `roman.json` and the network to `roman.net`. ZTF's model is trained with `--pixel 1.01 --threshold 0.7`.
 
 ## The alerts
 
