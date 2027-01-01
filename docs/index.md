@@ -12,7 +12,7 @@ Astronomical image subtraction in Rust (with Python bindings and optional NVIDIA
 | **Python package (`skydiff`)** | NumPy/Astropy interface for SFFT, ZOGY, mosaicking, stacking, GPU execution, and resumable batch runs | Any NumPy/FITS image | [Python API](python-api.md) |
 | **CUDA library (`cuda/`)** | Runtime-loaded `libsfft_cuda.so` for multi-stream GPU SFFT | Any 2D image | [Benchmarks & Testing](benchmarks.md) |
 | **`forced-phot` / `roman-phot`** | Cutout-based forced-photometry light curves over line-delimited JSON | Roman WFI, JWST NIRCam, ZTF, DECam, ATLAS | [Protocol](forced-phot-protocol.md), [Surveys](surveys.md) |
-| **`skydiff-alerts`** | MAST watcher, undersampled subtraction, SQLite object linking, stacking, RAPID/BOOM Avro + Kafka alerts | Roman WFI, JWST NIRCam | [Operations](alerts-operations.md), [Alert Schema](alert-schema.md) |
+| **`skydiff-alerts`** | MAST watcher, undersampled subtraction, SQLite object linking, stacking, RAPID/BOOM Avro + Kafka alerts | Roman WFI, JWST NIRCam, ZTF | [Operations](alerts-operations.md), [Alert Schema](alert-schema.md) |
 
 ## Quickstart
 

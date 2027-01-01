@@ -10,7 +10,7 @@ use crate::fits::part;
 use crate::healpix::cell;
 use crate::pack::Cutouts;
 use crate::store::{FIRST, History, Object, Point, Source, Stored};
-use crate::{Error, Header, Name, Neighbor, Pack, Span, Stacked};
+use crate::{Error, Header, Name, Neighbor, Pack, Span, Stacked, Telescope};
 
 /// The version of RAPID's packets that these are.
 const VERSION: &str = "00.10";
@@ -210,6 +210,9 @@ impl Packets {
         let about = name.as_ref().filter(|name| name.plan.is_some());
         let about = about.and_then(|name| program(name.program?));
         let dates = header.references.iter().map(|(_, mjd, _)| *mjd);
+        // That of a reference of ZTF is when its last exposure was taken.
+        let first_date = finite(dates.clone().fold(f64::INFINITY, f64::min))
+            .filter(|_| Telescope::of(&s.image.name) != Telescope::Ztf);
         let depth = -2.5 * (5.0 * header.depth).log10() + ZERO_POINT;
         let [flux, error] = whole(s);
         let held = flux - s.flux;
@@ -255,7 +258,7 @@ impl Packets {
             "reliabilityVersion": self.model,
             "psfFitFlags": 0,
             "isSSCandidate": s.motion.map(|_| true),
-            "firstRefMjd": finite(dates.clone().fold(f64::INFINITY, f64::min)),
+            "firstRefMjd": first_date,
             "lastRefMjd": finite(dates.clone().fold(f64::NEG_INFINITY, f64::max)),
             "refMayContainObject": s.whole.is_none() && dates.clone().any(|mjd| mjd >= first),
             "field": 0,
