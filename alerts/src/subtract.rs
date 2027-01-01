@@ -215,10 +215,10 @@ impl<'a> Subtraction<'a> {
             }
         }
         let offset = offset(middle).unwrap_or_default();
-        let back = Mapping::new(science.image.dim(), |at| {
+        let back = |at| {
             let q = reference.wcs.locate(science.wcs.direction(at))?;
             Some(shift.there(q))
-        });
+        };
         let quality = Quality {
             expected,
             found,
@@ -229,10 +229,11 @@ impl<'a> Subtraction<'a> {
         };
         if let Some(ground) = &mut self.ground {
             let there = |q| science.wcs.locate(reference.wcs.direction(shift.back(q)));
-            let added = ground.add(reference, &back, there, scale);
+            let added = ground.add(reference, back, there, scale);
             added.map_err(|why| Unused::Unmatched(why.to_string()))?;
             return Ok(quality);
         }
+        let back = Mapping::new(science.image.dim(), back);
         let there = Mapping::new(reference.image.dim(), |q| {
             science.wcs.locate(reference.wcs.direction(shift.back(q)))
         });

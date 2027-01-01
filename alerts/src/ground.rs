@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 
-use ndarray::{Array2, Zip, s};
+use ndarray::{Array2, Ix2, SliceInfo, SliceInfoElem, Zip, s};
 use phot::Exposure;
 use skydiff::{
     Basis, Changes, Coadd, Mapping, Model, PairDifference, Regularization, Scaling, compose,
@@ -20,10 +20,45 @@ const SCALE_DEGREE: usize = 1;
 /// or in those beside it.
 const SAME: f64 = 2.0;
 
-/// The references of an image, on its pixels.
+/// An image with more sky on each side. A difference has no values near the edges of what
+/// it is made of. With so much more, it has them wherever a whole star is on the image.
+#[derive(Clone, Copy)]
+struct Frame {
+    shape: (usize, usize),
+    beyond: usize,
+    /// The pixels this far from the edges help to match the images and to tell how well they
+    /// match. The masks miss some bad ones that are nearer.
+    far_in: usize,
+}
+
+impl Frame {
+    fn wide(&self) -> (usize, usize) {
+        let (ny, nx) = self.shape;
+        (ny + 2 * self.beyond, nx + 2 * self.beyond)
+    }
+
+    /// The pixels of the image.
+    fn inner(&self) -> SliceInfo<[SliceInfoElem; 2], Ix2, Ix2> {
+        let (ny, nx) = self.shape;
+        s![self.beyond..self.beyond + ny, self.beyond..self.beyond + nx]
+    }
+
+    fn is_far_in(&self, (y, x): (usize, usize)) -> bool {
+        let (ny, nx) = self.shape;
+        y.min(x).min(ny - 1 - y).min(nx - 1 - x) >= self.far_in
+    }
+
+    fn widen<T: Copy>(&self, image: &Array2<T>, around: T) -> Array2<T> {
+        let mut wide = Array2::from_elem(self.wide(), around);
+        wide.slice_mut(self.inner()).assign(image);
+        wide
+    }
+}
+
+/// The references of an image, on its pixels and those around it.
 pub(crate) struct Ground {
     references: Coadd<f32>,
-    shape: (usize, usize),
+    frame: Frame,
     /// The flux scale of the first.
     scale: f64,
     /// Their sources.
@@ -38,9 +73,16 @@ pub(crate) fn is_from_ground(image: &Exposure) -> bool {
 
 impl Ground {
     pub fn new(science: &Exposure) -> Ground {
-        Ground {
-            references: Coadd::new(science.image.dim(), science.camera.interpolation),
+        let half = science.psf.stamp([0.0; 2]).nrows() / 2;
+        let beyond = half + science.camera.half_width;
+        let frame = Frame {
             shape: science.image.dim(),
+            beyond,
+            far_in: beyond + half,
+        };
+        Ground {
+            references: Coadd::new(frame.wide(), science.camera.interpolation),
+            frame,
             scale: 1.0,
             sources: Vec::new(),
             taken: HashSet::new(),
@@ -51,12 +93,12 @@ impl Ground {
         self.references.len()
     }
 
-    /// `back` leads from the pixels of the image to those of the reference, and `there`
+    /// `back` leads from a place on the image to that on the reference, and `there`
     /// the other way. `scale` brings the fluxes of the reference to those of the image.
     pub fn add(
         &mut self,
         reference: &Exposure,
-        back: &Mapping,
+        back: impl Fn([f64; 2]) -> Option<[f64; 2]> + Sync,
         there: impl Fn([f64; 2]) -> Option<[f64; 2]>,
         scale: f64,
     ) -> Result<(), Error> {
@@ -65,8 +107,10 @@ impl Ground {
         }
         let (variance, psf) = parts(reference);
         let layer = exposure(reference, &variance, &psf);
-        self.references.add(&layer, back, scale / self.scale)?;
-        let (ny, nx) = self.shape;
+        let beyond = self.frame.beyond as f64;
+        let back = Mapping::new(self.frame.wide(), |at| back(at.map(|v| v - beyond)));
+        self.references.add(&layer, &back, scale / self.scale)?;
+        let (ny, nx) = self.frame.shape;
         let inside = |at: &[f64; 2]| {
             (0.0..ny as f64 - 1.0).contains(&at[0]) && (0.0..nx as f64 - 1.0).contains(&at[1])
         };
@@ -85,7 +129,7 @@ impl Ground {
 
     pub fn finish(self, science: &Exposure) -> Result<Subtracted, Error> {
         let none = || Error::Input("no reference matches the image".into());
-        let reference = self.references.finish().ok_or_else(none)?;
+        let (frame, reference) = (self.frame, self.references.finish().ok_or_else(none)?);
         let model = Model {
             half_width: science.camera.half_width,
             kernel: Basis::Polynomial { degree: 0 },
@@ -96,9 +140,19 @@ impl Ground {
             regularization: None::<Regularization>,
         };
         let (variance, psf) = parts(science);
+        let image = frame.widen(&science.image, f32::NAN);
+        let fit = Array2::from_shape_fn(frame.shape, |at| science.fit[at] && frame.is_far_in(at));
+        let fit = frame.widen(&fit, false);
+        let variance = frame.widen(&variance, (science.noise as f32).powi(2));
         let difference = subtract_pair(
             &model,
-            &exposure(science, &variance, &psf),
+            &skydiff::Exposure {
+                image: image.view(),
+                variance: variance.view(),
+                psf: psf.view(),
+                sky_sigma: science.noise,
+                sources: fit.view(),
+            },
             &skydiff::Exposure {
                 image: reference.image.view(),
                 variance: reference.variance.view(),
@@ -117,8 +171,11 @@ impl Ground {
             science: own,
             ..
         } = difference;
+        let inner = frame.inner();
+        let [image, variance, own, plain] =
+            [image, variance, own, reference.image].map(|wide| wide.slice(inner).to_owned());
+        let used = reference.used.slice(inner);
         let weights: Vec<f32> = reference.weights.iter().map(|w| *w as f32).collect();
-        let (plain, used) = (reference.image, reference.used);
         let reference = own - &image;
         let depth = Zip::from(&image)
             .and(&used)
@@ -135,7 +192,11 @@ impl Ground {
                 (true, true) => all,
                 (true, false) => !used & all,
             });
-        let (variance, doubt, inexact) = with_doubt(science, &shape, &image, variance, &reference);
+        let far_in = Array2::from_shape_fn(frame.shape, |at| match frame.is_far_in(at) {
+            true => image[at],
+            false => f32::NAN,
+        });
+        let (variance, doubt, inexact) = with_doubt(science, &shape, &far_in, variance, &reference);
         Ok(Subtracted {
             disagreement: Array2::zeros(image.dim()),
             image,
