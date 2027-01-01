@@ -99,7 +99,7 @@ does the same for images of NIRCam, with a folder of their own. `search` and `al
 skydiff-alerts watch all survey --telescope ztf --kafka kafka.properties
 ```
 
-makes alerts for the images that are put into `survey/images`, under the names that [IRSA](https://irsa.ipac.caltech.edu/data/ZTF/docs/ztf_explanatory_supplement.pdf) gives them: each exposure of a quadrant (`…_sciimg.fits`) with its mask (`…_mskimg.fits`), and the reference image of the field, filter and quadrant (`…_refimg.fits`). Write a file under another name and rename it once it is complete. Nothing in that folder is removed. `search` reads the folder of `--images`.
+makes alerts for the images that are put into `survey/images`, under the names that [IRSA](https://irsa.ipac.caltech.edu/data/ZTF/docs/ztf_explanatory_supplement.pdf) gives them: each exposure of a quadrant (`…_sciimg.fits`) with its mask (`…_mskimg.fits`), and the reference image of the field, filter and quadrant (`…_refimg.fits`). An exposure waits until the folder has both. Write a file under another name and rename it once it is complete. Nothing in that folder is removed. `search` reads the folder of `--images`.
 
 - ZTF's pixels sample its PSF well enough to resample the reference, so the two images are matched with SFFT as in [`skydiff`](../README.md), and convolved with each other's PSF. The noise of the difference is made independent from pixel to pixel again. The reference in the cutouts is the one before that.
 - The new image does not need to be from after the reference. An object that is in the reference has only its change in the alerts.

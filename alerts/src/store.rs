@@ -6,7 +6,7 @@ use rayon::prelude::*;
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
-use crate::stacks::Place;
+use crate::stacks::{Place, Window};
 use crate::subtract::is_placed;
 use crate::{
     Candidate, Cell, Error, Forced, Grid, Header, Name, Pack, Packed, Quality, Reference, Telescope,
@@ -107,7 +107,7 @@ CREATE TABLE IF NOT EXISTS retired (
 CREATE INDEX IF NOT EXISTS retired_object ON retired (object);
 CREATE TABLE IF NOT EXISTS windows (
     band TEXT NOT NULL, cell_row INTEGER NOT NULL, cell_column INTEGER NOT NULL,
-    after REAL NOT NULL, until REAL NOT NULL
+    after REAL NOT NULL, until REAL NOT NULL, images REAL
 );
 ";
 
@@ -167,9 +167,21 @@ impl Stored {
         Telescope::of(&self.name).coarse()
     }
 
-    /// Whether it can reach a place.
+    /// The cell of a stack. Its name has the row.
+    fn cell(&self) -> Option<Cell> {
+        let name = self.name.strip_prefix("stack_")?;
+        let row: i32 = name.rsplit('_').nth(4)?.parse().ok()?;
+        let mut cells = Grid::ALL.iter().map(|grid| grid.cell(self.middle));
+        cells.find(|cell| cell.row == row)
+    }
+
+    /// Whether it can have the flux of a place. Stacks next to each other share some, which
+    /// only the one of its cell gives.
     fn reaches(&self, sky: [f64; 2]) -> bool {
-        separation(sky, self.middle) < Telescope::of(&self.name).reach()
+        match self.cell() {
+            Some(cell) => cell.grid.cell(sky) == cell,
+            None => separation(sky, self.middle) < Telescope::of(&self.name).reach(),
+        }
     }
 }
 
@@ -251,15 +263,18 @@ impl Store {
         Ok(())
     }
 
-    /// The times that stacks were made of, by band and the row and column of the cell.
-    pub(crate) fn windows(&self) -> Result<HashMap<Place, Vec<[f64; 2]>>, Error> {
-        let sql = "SELECT band, cell_row, cell_column, after, until FROM windows";
+    /// The times that stacks were made of and how many images they had, by band and the row
+    /// and column of the cell.
+    pub(crate) fn windows(&self) -> Result<HashMap<Place, Vec<Window>>, Error> {
+        let sql = "SELECT band, cell_row, cell_column, after, until, coalesce(images, 0)
+                   FROM windows";
         let mut ask = self.db.prepare(sql)?;
         let rows = ask.query_map([], |row| {
             let place = (row.get(0)?, row.get(1)?, row.get(2)?);
-            Ok((place, [row.get(3)?, row.get(4)?]))
+            let count: f64 = row.get(5)?;
+            Ok((place, ([row.get(3)?, row.get(4)?], count as usize)))
         })?;
-        let mut windows: HashMap<Place, Vec<[f64; 2]>> = HashMap::new();
+        let mut windows: HashMap<Place, Vec<Window>> = HashMap::new();
         for row in rows {
             let (place, window) = row?;
             windows.entry(place).or_default().push(window);
@@ -270,10 +285,10 @@ impl Store {
     pub(crate) fn close(
         &self,
         (band, row, column): &Place,
-        [start, end]: [f64; 2],
+        ([start, end], count): Window,
     ) -> Result<(), Error> {
-        let sql = "INSERT INTO windows VALUES (?1, ?2, ?3, ?4, ?5)";
-        let row = params![band, row, column, start, end];
+        let sql = "INSERT INTO windows VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
+        let row = params![band, row, column, start, end, count as f64];
         self.db.prepare_cached(sql)?.execute(row)?;
         Ok(())
     }
@@ -290,6 +305,7 @@ impl Store {
             ("forced", "base"),
             ("forced", "mjd"),
             ("sources", "mjd"),
+            ("windows", "images"),
         ] {
             let sql = "SELECT count(*) FROM pragma_table_info(?1) WHERE name = ?2";
             if db.query_row(sql, [table, name], |row| row.get::<_, i64>(0))? == 0 {

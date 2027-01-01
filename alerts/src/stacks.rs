@@ -38,6 +38,9 @@ pub struct Stacks {
 /// A [`Cell`] in a band. The band tells its grid.
 pub(crate) type Place = (String, i32, i32);
 
+/// The start and the end of a window that is over, and how many images were in it.
+pub(crate) type Window = ([f64; 2], usize);
+
 fn place(band: &str, cell: Cell) -> Place {
     (band.into(), cell.row, cell.column)
 }
@@ -66,7 +69,7 @@ pub(crate) struct Running<'a> {
     packets: Packets,
     /// The images that are in no window that is over.
     waiting: BTreeMap<(String, Cell), Vec<Arc<Stored>>>,
-    over: HashMap<Place, Vec<[f64; 2]>>,
+    over: HashMap<Place, Vec<Window>>,
     /// The last image that was looked at.
     seen: i64,
 }
@@ -183,12 +186,13 @@ impl<'a> Running<'a> {
                     return Ok(false);
                 }
                 let some = &self.waiting[&key][..count];
-                let made = shorter.iter().any(|one| one.has(&place, some));
+                let made = shorter.iter().any(|one| one.has(&place, some, count));
                 if !made && !self.make(images, &key, count, window, say)? {
                     break;
                 }
-                self.store.close(&place, window)?;
-                self.over.entry(place.clone()).or_default().push(window);
+                self.store.close(&place, (window, count))?;
+                let over = self.over.entry(place.clone()).or_default();
+                over.push((window, count));
                 let left = self.waiting.get_mut(&key);
                 left.map(|left| left.drain(..count));
             }
@@ -201,11 +205,12 @@ impl<'a> Running<'a> {
         Ok(true)
     }
 
-    /// Whether one window that is over has all of these images.
-    fn has(&self, place: &Place, images: &[Arc<Stored>]) -> bool {
-        let holds = |[start, end]: &[f64; 2]| {
+    /// Whether one window that is over holds the times of all of these images and had at
+    /// least so many.
+    fn has(&self, place: &Place, images: &[Arc<Stored>], least: usize) -> bool {
+        let holds = |([start, end], count): &Window| {
             let mut times = images.iter().map(|image| image.mjd);
-            times.all(|mjd| *start < mjd && mjd <= *end)
+            *count >= least && times.all(|mjd| *start < mjd && mjd <= *end)
         };
         self.over
             .get(place)
@@ -215,7 +220,7 @@ impl<'a> Running<'a> {
     /// An image that came after the stack of its window was made is in none.
     fn take(&mut self, image: Arc<Stored>) {
         for cell in image.grid().around(image.middle) {
-            if self.has(&place(&image.band, cell), std::slice::from_ref(&image)) {
+            if self.has(&place(&image.band, cell), std::slice::from_ref(&image), 0) {
                 continue;
             }
             let images = self.waiting.entry((image.band.clone(), cell)).or_default();
@@ -373,8 +378,11 @@ mod tests {
         assert!(all.next(&cell, then + 1.5, &filed(0.6)).is_some());
 
         let place = place(&cell.0, cell.1);
-        all.store.close(&place, [start, end]).unwrap();
+        all.store.close(&place, ([start, end], count)).unwrap();
         let mut again = Running::open(&folder, &about, 0.3).unwrap();
+        // Another window may have more images of the same time.
+        let same: Vec<_> = (0..3).map(|i| image(i, then + 0.1 * i as f64)).collect();
+        assert!(again.has(&place, &same[..2], 2) && !again.has(&place, &same, 3));
         again.take(image(3, then + 0.5));
         assert!(!again.waiting.contains_key(&cell));
         again.take(image(4, then + 1.1));

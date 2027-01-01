@@ -59,7 +59,7 @@ Compares GPU differences against CPU differences and checks multi-stream executi
 ### Python Tests
 ```bash
 cd python
-pip install -e ".[test]"   # or build wheel with maturin
+pip install -e . pytest   # or build wheel with maturin
 pytest
 ```
 
