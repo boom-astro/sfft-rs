@@ -1,56 +1,101 @@
 use serde::{Deserialize, Serialize};
 
-use crate::Error;
+use crate::{Error, Telescope};
 
-/// What the name of a Roman exposure says, such as
-/// `r0104903003001002001_0001_wfi07_f158`.
+/// The detectors of NIRCam, numbered from 1.
+pub(crate) const NIRCAM: [&str; 10] = [
+    "NRCA1", "NRCA2", "NRCA3", "NRCA4", "NRCALONG", "NRCB1", "NRCB2", "NRCB3", "NRCB4", "NRCBLONG",
+];
+
+/// What the name of an exposure says, such as `r0104903003001002001_0001_wfi07_f158` of
+/// Roman or `jw01727053001_02101_00001_nrcb4` of JWST.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Name {
     pub program: i32,
-    pub plan: i32,
-    pub pass: i32,
-    pub segment: i32,
+    /// Only Roman has these three.
+    pub plan: Option<i32>,
+    pub pass: Option<i32>,
+    pub segment: Option<i32>,
     pub observation: i32,
     pub visit: i32,
+    /// JWST counts them anew for each filter.
     pub exposure: i32,
     pub detector: i32,
-    pub band: String,
+    /// The names of JWST do not tell.
+    pub band: Option<String>,
 }
 
 impl Name {
     pub fn parse(name: &str) -> Result<Name, Error> {
-        Self::read(name).ok_or_else(|| Error::Input(format!("{name:?} names no Roman exposure")))
+        let telescope = Telescope::of(name);
+        let short = name.strip_suffix(telescope.ending()).unwrap_or(name);
+        let parts = match telescope {
+            Telescope::Roman => Self::roman(short),
+            Telescope::Jwst => Self::jwst(short),
+        };
+        parts.ok_or_else(|| Error::Input(format!("{name:?} names no exposure")))
     }
 
-    fn read(name: &str) -> Option<Name> {
-        let name = name.strip_suffix("_cal.asdf").unwrap_or(name);
+    fn roman(name: &str) -> Option<Name> {
         let mut parts = name.split('_');
-        let visit = parts.next()?.strip_prefix('r')?;
-        if visit.len() != 19 || !visit.is_ascii() {
-            return None;
-        }
-        let number = |from: usize, to: usize| visit[from..to].parse().ok();
+        let visit = numbers(parts.next()?.strip_prefix('r')?, [5, 2, 3, 3, 3, 3])?;
+        let [program, plan, pass, segment, observation, visit] = visit;
         let out = Name {
-            program: number(0, 5)?,
-            plan: number(5, 7)?,
-            pass: number(7, 10)?,
-            segment: number(10, 13)?,
-            observation: number(13, 16)?,
-            visit: number(16, 19)?,
+            program,
+            plan: Some(plan),
+            pass: Some(pass),
+            segment: Some(segment),
+            observation,
+            visit,
             exposure: parts.next()?.parse().ok()?,
             detector: parts.next()?.strip_prefix("wfi")?.parse().ok()?,
-            band: parts.next()?.to_uppercase(),
+            band: Some(parts.next()?.to_uppercase()),
         };
         parts.next().is_none().then_some(out)
     }
 
-    /// The visit's part of the name.
-    pub fn visit_id(&self) -> String {
-        format!(
-            "{:05}{:02}{:03}{:03}{:03}{:03}",
-            self.program, self.plan, self.pass, self.segment, self.observation, self.visit
-        )
+    fn jwst(name: &str) -> Option<Name> {
+        let mut parts = name.split('_');
+        let visit = numbers(parts.next()?.strip_prefix("jw")?, [5, 3, 3])?;
+        let [program, observation, visit] = visit;
+        let _activity = parts.next().filter(|activity| activity.len() == 5)?;
+        let exposure = parts.next()?.parse().ok()?;
+        let detector = nircam(parts.next()?)?;
+        let out = Name {
+            program,
+            plan: None,
+            pass: None,
+            segment: None,
+            observation,
+            visit,
+            exposure,
+            detector,
+            band: None,
+        };
+        parts.next().is_none().then_some(out)
     }
+}
+
+/// The number of a detector of NIRCam.
+pub(crate) fn nircam(detector: &str) -> Option<i32> {
+    let same = |name: &&str| name.eq_ignore_ascii_case(detector);
+    let place = NIRCAM.iter().position(same)?;
+    Some(place as i32 + 1)
+}
+
+/// Numbers with so many digits each, one after another.
+fn numbers<const N: usize>(text: &str, digits: [usize; N]) -> Option<[i32; N]> {
+    if text.len() != digits.iter().sum::<usize>() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut out = [0; N];
+    let mut rest = text;
+    for (number, digits) in out.iter_mut().zip(digits) {
+        let (own, after) = rest.split_at(digits);
+        *number = own.parse().ok()?;
+        rest = after;
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -60,16 +105,29 @@ mod tests {
     #[test]
     fn a_name_gives_its_parts() {
         let name = Name::parse("r0104903003001002001_0001_wfi07_f158_cal.asdf").unwrap();
-        assert_eq!((name.program, name.plan, name.pass), (1049, 3, 3));
-        assert_eq!((name.segment, name.observation, name.visit), (1, 2, 1));
+        let of_roman = [name.plan, name.pass, name.segment];
+        assert_eq!((name.program, of_roman), (1049, [3, 3, 1].map(Some)));
+        assert_eq!((name.observation, name.visit), (2, 1));
         assert_eq!((name.exposure, name.detector), (1, 7));
-        assert_eq!(name.band, "F158");
-        assert_eq!(name.visit_id(), "0104903003001002001");
+        assert_eq!(name.band.as_deref(), Some("F158"));
+
+        let name = Name::parse("jw01727053001_0210b_00003_nrcblong_cal.fits").unwrap();
+        assert_eq!((name.program, name.plan), (1727, None));
+        assert_eq!((name.observation, name.visit), (53, 1));
+        assert_eq!((name.exposure, name.detector), (3, 10));
+        assert_eq!(name.band, None);
     }
 
     #[test]
     fn other_names_are_refused() {
-        for name in ["", "r01049", "r01400_p_v01061001001001_035m03x26y38_f087"] {
+        for name in [
+            "",
+            "r01049",
+            "r01400_p_v01061001001001_035m03x26y38_f087",
+            "jw01727053001_02101_00001_mirimage",
+            "jw01727-o053_t001_nircam_clear-f115w",
+            "jw01727053001_02101_00001_nrcb4_i2d",
+        ] {
             assert!(Name::parse(name).is_err(), "{name}");
         }
     }

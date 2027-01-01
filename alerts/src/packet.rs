@@ -200,8 +200,10 @@ impl Packets {
         let c = &header.candidates[s.candidate];
         let scale = header.plate.scale();
         let name = Name::parse(&s.image.name).ok();
-        let part = |f: fn(&Name) -> i32| name.as_ref().map(f);
-        let about = name.as_ref().and_then(|name| program(name.program));
+        let part = |f: fn(&Name) -> Option<i32>| name.as_ref().and_then(f);
+        // The list of programs is Roman's.
+        let about = name.as_ref().filter(|name| name.plan.is_some());
+        let about = about.and_then(|name| program(name.program));
         let dates = header.references.iter().map(|(_, mjd, _)| *mjd);
         let depth = -2.5 * (5.0 * header.depth).log10() + ZERO_POINT;
         let [flux, error] = whole(s);
@@ -256,13 +258,13 @@ impl Packets {
             "hp9": cell(9, s.sky),
             "diffImageId": s.image.id,
             "observationId": s.image.name,
-            "program": part(|n| n.program),
+            "program": part(|n| Some(n.program)),
             "plan": part(|n| n.plan),
             "pass": part(|n| n.pass),
             "segment": part(|n| n.segment),
-            "observation": part(|n| n.observation),
-            "visit": part(|n| n.visit),
-            "exposure": part(|n| n.exposure),
+            "observation": part(|n| Some(n.observation)),
+            "visit": part(|n| Some(n.visit)),
+            "exposure": part(|n| Some(n.exposure)),
             "survey": about.map(|a| a[2]),
             "programCategory": about.map(|a| a[1]),
         })

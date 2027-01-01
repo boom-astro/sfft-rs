@@ -1,6 +1,6 @@
 # skydiff-alerts
 
-Alerts for what changed on the sky, from the calibrated images of the Roman Space Telescope that enter the public archive at [MAST](https://archive.stsci.edu). It looks for new images, subtracts earlier ones of the same sky, scores what is left, links it to objects and writes alerts in the format of [RAPID](https://github.com/Caltech-IPAC/rapid), so that brokers that read RAPID's alerts read these too. It runs on CPUs and needs nothing but the images.
+Alerts for what changed on the sky, from the calibrated images of the Roman Space Telescope, or of [NIRCam on JWST](#jwst), that enter the public archive at [MAST](https://archive.stsci.edu). It looks for new images, subtracts earlier ones of the same sky, scores what is left, links it to objects and writes alerts in the format of [RAPID](https://github.com/Caltech-IPAC/rapid), so that brokers that read RAPID's alerts read these too. It runs on CPUs and needs nothing but the images.
 
 ```
 skydiff-alerts watch all survey --since 2026-12-28T00:00:00 --kafka kafka.properties
@@ -73,9 +73,24 @@ skydiff-alerts alerts store.sqlite alerts                      # write what was 
 
 Only `measure` takes long, and its jobs do not depend on each other. [`osg`](osg) runs them on HTCondor. Each needs about 2 GB of images, which it gets from the archive. `batch` measures a list of jobs, several at a time, and goes on where it was if it is started again.
 
-`measure` also takes exposures of JWST's NIRCam, by the paths of their files (`*_cal.fits`). The search of the archive and the model that scores detections are for Roman alone. Where only two older images of NIRCam cover a place and disagree, the new one decides, as bad pixels can be dark there; a source that is already in one of the two is then missed.
-
 `alerts` with `--each` writes one message per file in a folder for each day, as [BOOM](https://github.com/boom-astro/boom) reads them.
+
+## JWST
+
+```
+skydiff-alerts watch all survey --telescope jwst --since 2026-12-28T00:00:00 --kafka kafka.properties
+```
+
+does the same for images of NIRCam, with a folder of their own. `search` and `alerts` take `--telescope jwst` too, and the other steps tell by the names of the images.
+
+- The first start asks the archive for all images of NIRCam, which takes some minutes. After that it asks every ten minutes.
+- An image counts as new when it becomes public. For about half of them that is a year after they were taken.
+- Only images of whole detectors, in focus and of a fixed place on the sky are taken. MIRI is not read.
+- References are mostly from other programs, so that the number of a program in place of `all` only tells which images are new.
+- Alerts have the schema of Roman's, for the topic `jwst_alerts` if `--topic` does not name another. `detector` is 1–5 for NRCA1–4 and NRCALONG, and 6–10 for those of module B. `observationId` has the whole name of the exposure. The statistics for each filter in `diaObject` are for Roman's filters, and stay empty.
+- The scores are from the model for Roman. In 60 images of COSMOS-Web, with references from half a year earlier, 11 of 16 published supernovae get alerts, and there is about one other alert per image. Of sources added at 10 to 20 times the error, 92% get one on blank sky and 80% on other light.
+- Where only two older images cover a place and disagree, the new one decides, as bad pixels can be dark there. A source that is already in one of the two is then missed.
+- `stack` is for Roman alone.
 
 ## A large part of the sky
 
