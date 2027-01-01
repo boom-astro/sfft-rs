@@ -6,8 +6,8 @@ mod common;
 use std::sync::{Arc, Mutex};
 
 use alerts::{
-    Area, Cell, Error, FEATURES, Job, Model, Pack, Packed, Packets, Quality, Store, Stored,
-    Subtraction, examine, measure, stack,
+    Area, Error, FEATURES, Grid, Job, Model, Pack, Packed, Packets, Quality, Stacks, Store, Stored,
+    Subtraction, Survey, examine, measure, stack,
 };
 use apache_avro::types::Value;
 use common::Random;
@@ -497,8 +497,9 @@ fn a_stack_has_the_date_of_the_images_that_a_place_is_on() {
     let images = store.taken("F158", [0.0, 1e6]).unwrap();
     let stacked = |images: &[Stored], threshold: f64| {
         let stack = stack(
-            [images, &[]],
-            Cell::of(sky),
+            images,
+            &|_| Ok(None),
+            Grid::Roman.cell(sky),
             [61_374.0, 8.0],
             (3, threshold),
         );
@@ -583,13 +584,14 @@ fn a_source_too_faint_for_an_image_becomes_an_alert_of_a_stack() {
     assert_eq!(store.taken("F158", [61_375.0, 61_380.0]).unwrap().len(), 5);
     assert!(store.taken("F129", [0.0, 1e6]).unwrap().is_empty());
     let images = store.taken("F158", [0.0, 1e6]).unwrap();
-    let cell = Cell::of(sky);
+    let cell = Grid::Roman.cell(sky);
+    let none = |_: &str| Ok(None);
     assert!(
-        stack([&images, &[]], cell, [61_374.0, 8.0], (9, 5.0))
+        stack(&images, &none, cell, [61_374.0, 8.0], (9, 5.0))
             .unwrap()
             .is_none()
     );
-    let stacked = stack([&images, &[]], cell, [61_374.0, 8.0], (3, 5.0))
+    let stacked = stack(&images, &none, cell, [61_374.0, 8.0], (3, 5.0))
         .unwrap()
         .unwrap();
     let found = stacked
@@ -608,8 +610,8 @@ fn a_source_too_faint_for_an_image_becomes_an_alert_of_a_stack() {
     assert!((0.9..1.3).contains(&share), "{share}");
     for i in 0..9 {
         let [dy, dx] = [i / 3, i % 3].map(|k| 0.1 * f64::from(k - 1));
-        let near = Cell::of([sky[0] + dx, sky[1] + dy]);
-        let beside = stack([&images, &[]], near, [61_374.0, 8.0], (3, 5.0)).unwrap();
+        let near = Grid::Roman.cell([sky[0] + dx, sky[1] + dy]);
+        let beside = stack(&images, &none, near, [61_374.0, 8.0], (3, 5.0)).unwrap();
         let depth = beside.map(|pack| pack.header.depth);
         assert!(depth.is_none_or(f64::is_finite), "{near:?}: {depth:?}");
     }
@@ -642,5 +644,64 @@ fn a_source_too_faint_for_an_image_becomes_an_alert_of_a_stack() {
         Value::Bytes(_)
     ));
     assert_eq!(field_of(&alert, "cutoutScience"), &Value::Null);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn a_survey_makes_stacks_of_its_images() {
+    let earlier = field();
+    let at = [7.0 * 48.0 + 5.25, 6.0 * 48.0 + 5.0];
+    let now = [earlier.as_slice(), &[(at, 75.0, WIDTH)]].concat();
+    let folder = std::env::temp_dir().join(format!("skydiff-live-{}", std::process::id()));
+    let mut survey = Survey::new(&folder).unwrap();
+    let stacks = [8.0, 7.0].map(|days| Stacks { days, topic: None });
+    survey.stacks = stacks.into();
+    let model = model();
+    let wcs = exposure(&earlier, [0.0; 2], 61_375.0, 1).wcs;
+    let sky = wcs.sky(at);
+    let far = |a: [f64; 2]| (a[0] - sky[0]).hypot(a[1] - sky[1]) / PIXEL;
+    let mut packs = Vec::new();
+    for i in 0..9 {
+        let name = format!("r0104903003001002001_000{}_wfi07_f158", i + 1);
+        let shift = [
+            f64::from(i) * 5.37 - 14.0,
+            f64::from(i * 3 % 8) * 4.71 - 11.0,
+        ];
+        // The last one is after the first seven days.
+        let mjd = 61_375.0 + f64::from(i) * 0.8 + if i == 8 { 3.0 } else { 0.0 };
+        let path = folder.join(format!("packs/{name}.pack"));
+        let science = exposure(&now, shift, mjd, 70 + i as u64);
+        pack(&science, &earlier, &name, &model)
+            .write(&path)
+            .unwrap();
+        packs.push(path);
+    }
+    let mut store = Store::open(&folder.join("store.sqlite")).unwrap();
+    store.add(&packs, 0.0).unwrap();
+    let alerts = folder.join("stacks/7d/alerts");
+    let files = || std::fs::read_dir(&alerts).unwrap().count();
+    survey.stack(&|_| ()).unwrap();
+    let stacks = Store::open(&folder.join("stacks/7d/store.sqlite")).unwrap();
+    let images = stacks.taken("F158", [0.0, 1e6]).unwrap();
+    let cell = Grid::Roman.cell(sky);
+    let of_cell = |image: &&Stored| Grid::Roman.cell(image.middle) == cell;
+    let image = images.iter().find(of_cell).unwrap();
+    let header = Pack::header(&image.pack).unwrap();
+    assert_eq!(header.stacked.unwrap().images.len(), 8);
+    let place = header.candidates.iter().position(|c| far(c.sky) < 0.5);
+    let sources = (1..).map_while(|i| stacks.source(8_000_001_000_000_000 + i).ok());
+    let mut sources = sources.filter(|s| s.image.id == image.id);
+    let source = sources.find(|s| Some(s.candidate) == place).unwrap();
+    assert!(source.sent && files() > 0);
+    // The longer window has the same images.
+    let packs = std::fs::read_dir(folder.join("stacks/8d/packs")).unwrap();
+    assert_eq!(packs.count(), 0);
+    // No window is stacked twice.
+    let made = (images.len(), files());
+    survey.stack(&|_| ()).unwrap();
+    assert_eq!(
+        (stacks.taken("F158", [0.0, 1e6]).unwrap().len(), files()),
+        made
+    );
     std::fs::remove_dir_all(&folder).unwrap();
 }

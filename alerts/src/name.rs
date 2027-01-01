@@ -83,6 +83,11 @@ pub(crate) fn nircam(detector: &str) -> Option<i32> {
     Some(place as i32 + 1)
 }
 
+/// Whether a detector of NIRCam takes the long waves, with pixels twice as wide.
+pub(crate) fn is_long(detector: i32) -> bool {
+    detector % 5 == 0
+}
+
 /// Numbers with so many digits each, one after another.
 fn numbers<const N: usize>(text: &str, digits: [usize; N]) -> Option<[i32; N]> {
     if text.len() != digits.iter().sum::<usize>() || !text.bytes().all(|b| b.is_ascii_digit()) {

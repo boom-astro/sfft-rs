@@ -138,6 +138,11 @@ impl Packets {
             "prvDiaForcedSources": recent.iter().map(|p| forced(p, object, now)).collect::<Vec<_>>(),
         });
         let stack = header.stacked.as_ref();
+        if stack.is_some() != (self.number == STACK_SCHEMA) {
+            return Err(Error::Input(
+                "alerts of stacks, and only those, need --stacks".into(),
+            ));
+        }
         let stack = stack.zip(header.candidates[source.candidate].span.as_ref());
         if let Some((stack, span)) = stack {
             alert["stack"] = stack_record(stack, span);

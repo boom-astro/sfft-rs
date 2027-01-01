@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::LazyLock;
 
 use ndarray::{Array2, s};
@@ -6,23 +6,15 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use skydiff::Mapping;
 
+use crate::name::is_long;
 use crate::pack::{Packed, TILE};
 use crate::store::{Stored, moved, separation};
-use crate::{Candidate, Cutouts, Error, Header, Pack, Plate};
+use crate::{Candidate, Cutouts, Error, Header, Pack, Plate, Telescope};
 
-/// The side of a cell of the sky in degrees.
-const CELL: f64 = 0.1;
-/// The number of rows of cells from pole to pole.
-const ROWS: i32 = 1800;
-/// A pixel of a stack in degrees, half of a detector's, as each image lies on the sky in
-/// its own way.
-const PIXEL: f64 = 0.055 / 3600.0;
 /// The pixels along a side: those of a cell, and more than a cutout around them.
 const SIDE: usize = 52 * TILE;
 /// The least part of a source that an image must have left.
 const LEFT: f64 = 0.3;
-/// A detector reaches at most this far from its middle, in degrees.
-const REACH: f64 = 0.1;
 /// Fluxes further from the median of an image's place than this many errors are left out,
 /// unless a source that changes by this part could have them.
 const CLIP: f32 = 4.0;
@@ -62,51 +54,129 @@ const STEP: f64 = 0.05;
 /// Half the side of a cutout.
 const HALF: usize = 31;
 
-/// A square of the sky, by its place among those of the same declination.
+/// How the sky is cut into cells, by the size of the pixels of a detector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Cell {
-    row: i32,
-    column: i32,
+pub enum Grid {
+    Roman,
+    /// The detectors of NIRCam for short waves, and those for long ones.
+    Short,
+    Long,
 }
 
-impl Cell {
-    /// The cell that holds a place.
-    pub fn of([ra, dec]: [f64; 2]) -> Cell {
-        let row = ((dec + 90.0) / CELL).floor() as i32;
-        let column = (ra.rem_euclid(360.0) / Cell::width(row)).floor() as i32;
-        Cell { row, column }
+impl Grid {
+    pub fn of(telescope: Telescope, detector: i32) -> Grid {
+        match telescope {
+            Telescope::Roman => Grid::Roman,
+            Telescope::Jwst if is_long(detector) => Grid::Long,
+            Telescope::Jwst => Grid::Short,
+        }
     }
 
-    /// Those that an image can reach into.
-    pub fn around(image: &Stored) -> Vec<Cell> {
-        let far = REACH + CELL / 2_f64.sqrt();
-        let [ra, dec] = image.middle;
-        let [low, high] = [dec - far, dec + far].map(|dec| Cell::of([ra, dec]).row);
-        let cells = (low.max(0)..=high.min(ROWS - 1)).flat_map(|row| {
-            let columns = 0..(360.0 / Cell::width(row)).round() as i32;
-            columns.map(move |column| Cell { row, column })
+    /// The cells in a degree.
+    fn fine(self) -> i32 {
+        match self {
+            Grid::Roman => 10,
+            Grid::Short => 40,
+            Grid::Long => 20,
+        }
+    }
+
+    /// The side of a cell in degrees.
+    fn side(self) -> f64 {
+        1.0 / f64::from(self.fine())
+    }
+
+    /// A pixel of a stack in degrees, half of a detector's, as each image lies on the sky
+    /// in its own way.
+    fn pixel(self) -> f64 {
+        let seconds = match self {
+            Grid::Roman => 0.055,
+            Grid::Short => 0.0155,
+            Grid::Long => 0.0315,
+        };
+        seconds / 3600.0
+    }
+
+    /// A detector reaches at most this far from its middle, in degrees.
+    fn reach(self) -> f64 {
+        match self {
+            Grid::Roman => 0.1,
+            Grid::Short => 0.015,
+            Grid::Long => 0.03,
+        }
+    }
+
+    /// The cell that holds a place.
+    pub fn cell(self, [ra, dec]: [f64; 2]) -> Cell {
+        let row = ((dec + 90.0) / self.side()).floor() as i32;
+        let column = (ra.rem_euclid(360.0) / self.width(row)).floor() as i32;
+        Cell {
+            grid: self,
+            row,
+            column,
+        }
+    }
+
+    /// The cells that a detector with its middle at a place can reach into.
+    pub fn around(self, place: [f64; 2]) -> Vec<Cell> {
+        let far = self.reach() + self.side() / 2_f64.sqrt();
+        let [ra, dec] = place;
+        let [low, high] = [dec - far, dec + far].map(|dec| self.cell([ra, dec]).row);
+        let widest = far / (dec.abs() + far).min(90.0).to_radians().cos().max(1e-6);
+        let cells = (low.max(0)..=high.min(180 * self.fine() - 1)).flat_map(|row| {
+            let all = (360.0 / self.width(row)).round() as i32;
+            let own = (ra.rem_euclid(360.0) / self.width(row)).floor() as i32;
+            let most = (widest / self.width(row)).ceil().min(f64::from(all)) as i32;
+            // Near a pole they go all the way around.
+            let columns = if 2 * most + 1 < all {
+                own - most..own + most + 1
+            } else {
+                0..all
+            };
+            columns.map(move |column| Cell {
+                grid: self,
+                row,
+                column: column.rem_euclid(all),
+            })
         });
-        cells
-            .filter(|cell| separation(cell.middle(), image.middle) < far)
-            .collect()
+        cells.filter(|cell| cell.is_near(place)).collect()
     }
 
     /// The degrees of right ascension that each cell of a row takes.
-    fn width(row: i32) -> f64 {
-        let edges = [row, row + 1].map(|row| f64::from(row) * CELL - 90.0);
+    fn width(self, row: i32) -> f64 {
+        let edges = [row, row + 1].map(|row| f64::from(row) * self.side() - 90.0);
         let widest = edges.map(|dec| dec.to_radians().cos());
-        360.0 / (360.0 * widest[0].max(widest[1]) / CELL).ceil().max(1.0)
+        360.0
+            / (360.0 * widest[0].max(widest[1]) / self.side())
+                .ceil()
+                .max(1.0)
+    }
+}
+
+/// A square of the sky, by its place among those of the same declination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Cell {
+    pub grid: Grid,
+    pub row: i32,
+    pub column: i32,
+}
+
+impl Cell {
+    /// Whether a detector with its middle at a place can reach into it.
+    pub fn is_near(self, place: [f64; 2]) -> bool {
+        let far = self.grid.reach() + self.grid.side() / 2_f64.sqrt();
+        separation(self.middle(), place) < far
     }
 
     pub fn middle(self) -> [f64; 2] {
         [
-            (f64::from(self.column) + 0.5) * Cell::width(self.row),
-            (f64::from(self.row) + 0.5) * CELL - 90.0,
+            (f64::from(self.column) + 0.5) * self.grid.width(self.row),
+            (f64::from(self.row) + 0.5) * self.grid.side() - 90.0,
         ]
     }
 
     fn plate(self) -> Plate {
-        Plate::flat(self.middle(), PIXEL, [SIDE; 2])
+        Plate::flat(self.middle(), self.grid.pixel(), [SIDE; 2])
     }
 }
 
@@ -157,18 +227,21 @@ pub struct Span {
 }
 
 impl Span {
-    /// How likely a candidate with this flux is to be real, by a rule that stands in for a
-    /// model: it stays without the images at any one place of a detector, looks like a
-    /// source, does not change more than its errors tell, and is not a flaw of the
-    /// references. What gets fainter on blank sky most often is one.
-    pub fn score(&self, flux: f64) -> f64 {
+    /// How likely a candidate with this flux and error is to be real, by a rule that stands
+    /// in for a model: no image alone shows it better, it stays without the images at any
+    /// one place of a detector, looks like a source, does not change more than its errors
+    /// tell, and is not a flaw of the references. What gets fainter most often is one, so
+    /// that it needs the references' own differences, and a known source.
+    pub fn score(&self, flux: f64, error: f64) -> f64 {
         let kind = usize::from(self.doubt > DARK);
         let steady = self.rest > REST && self.strongest < STRONGEST && self.chi2 < CHI2;
         let sharp = self.misfit < MISFIT && self.widths[0] < WIDEST;
-        let kept = self
-            .theirs
-            .is_none_or(|[theirs, _]| 1.0 + theirs / flux > KEPT);
-        if steady && sharp && kept && (kind == 1 || flux > 0.0) {
+        let together = self.single < (flux / error).abs();
+        let kept = match self.theirs {
+            Some([theirs, _]) => 1.0 + theirs / flux > KEPT,
+            None => flux > 0.0,
+        };
+        if steady && sharp && together && kept && (kind == 1 || flux > 0.0) {
             SCORES[kind]
         } else {
             UNLIKELY
@@ -229,7 +302,7 @@ impl Layer {
         let back = image.offset.map(|v| -v);
         let [ny, nx] = own.shape;
         let across = nx.div_ceil(TILE);
-        let reach = (SIDE as f64 * PIXEL + TILE as f64 * own.scale()) / 2_f64.sqrt();
+        let reach = (SIDE as f64 * plate.scale() + TILE as f64 * own.scale()) / 2_f64.sqrt();
         let square = |i: usize| {
             let middle = |i: usize| ((i * TILE) as f64) + (TILE - 1) as f64 / 2.0;
             let sky = moved(
@@ -424,10 +497,11 @@ struct Sum {
 /// have something there.
 ///
 /// Fluxes are those of a source that appeared before the images, but after any reference
-/// from before `start`. `earlier` has images from before it that can be references, to
-/// look for their flaws.
+/// from before `start`. `earlier` gives the references by their names, to look for their
+/// flaws, if they were measured themselves.
 pub fn stack(
-    [images, earlier]: [&[Stored]; 2],
+    images: &[Stored],
+    earlier: &dyn Fn(&str) -> Result<Option<Stored>, Error>,
     cell: Cell,
     [start, days]: [f64; 2],
     (least, threshold): (usize, f64),
@@ -454,16 +528,19 @@ pub fn stack(
     let peaks = sum.peaks(threshold as f32);
     let found = peaks.par_iter().filter_map(|&at| sum.measure(at, least));
     let mut candidates: Vec<Candidate> = found
-        .filter(|one| Cell::of(one.sky) == cell && (one.flux / one.error).abs() > threshold)
+        .filter(|one| cell.grid.cell(one.sky) == cell && (one.flux / one.error).abs() > threshold)
         .collect();
     candidates.sort_by(|a, b| a.at[0].total_cmp(&b.at[0]));
     sum.compare(&mut candidates, earlier)?;
     for one in &mut candidates {
-        one.score = one.span.as_ref().map(|span| span.score(one.flux));
+        one.score = one
+            .span
+            .as_ref()
+            .map(|span| span.score(one.flux, one.error));
     }
     let cutouts = candidates.iter().map(|one| sum.cutouts(one.at)).collect();
     let thousandth = |mjd: f64| (1000.0 * mjd).round() as i64;
-    let (band, Cell { row, column }) = (&images[0].band, cell);
+    let (band, Cell { row, column, .. }) = (&images[0].band, cell);
     let header = Header {
         name: format!(
             "stack_{}_{row}_{column}_{days}d_{}_{}",
@@ -519,7 +596,7 @@ impl Sum {
         }
         let width = layers.iter().map(|layer| layer.width).sum::<f64>() / layers.len() as f64;
         Sum {
-            width: width / PIXEL,
+            width: width / plate.scale(),
             layers,
             plate,
             flux,
@@ -570,24 +647,24 @@ impl Sum {
 
     /// Measures what the references of the images show at each candidate in their own
     /// differences.
-    fn compare(&self, candidates: &mut [Candidate], earlier: &[Stored]) -> Result<(), Error> {
+    fn compare(
+        &self,
+        candidates: &mut [Candidate],
+        earlier: &dyn Fn(&str) -> Result<Option<Stored>, Error>,
+    ) -> Result<(), Error> {
         if candidates.is_empty() {
             return Ok(());
         }
-        let mut used: BTreeMap<&str, Option<&Stored>> = BTreeMap::new();
-        for (name, _) in self.layers.iter().flat_map(|layer| &layer.references) {
-            used.insert(name, None);
-        }
-        for image in earlier {
-            if let Some(there) = used.get_mut(image.name.as_str()) {
-                *there = Some(image);
-            }
-        }
+        let used = self.layers.iter().flat_map(|layer| &layer.references);
+        let used: BTreeSet<&str> = used.map(|(name, _)| name.as_str()).collect();
+        let used = used
+            .into_iter()
+            .filter_map(|name| earlier(name).transpose());
+        let used: Vec<Stored> = used.collect::<Result<_, _>>()?;
         let skies: Vec<[f64; 2]> = candidates.iter().map(|one| one.sky).collect();
         let count = skies.len();
         let beside = skies.iter().map(|sky| moved(*sky, BESIDE));
         let places: Vec<[f64; 2]> = skies.iter().copied().chain(beside).collect();
-        let used: Vec<&Stored> = used.into_values().flatten().collect();
         let fluxes = used.par_iter().map(|image| {
             let back = image.offset.map(|v| -v);
             let places: Vec<[f64; 2]> = places.iter().map(|sky| moved(*sky, back)).collect();
@@ -878,17 +955,22 @@ mod tests {
 
     #[test]
     fn a_place_is_in_the_cell_that_it_is_nearest_to() {
-        for sky in [
-            [0.0, -89.99],
-            [359.999, 0.0],
-            [150.03, 2.21],
-            [264.7, 73.26],
-        ] {
-            let cell = Cell::of(sky);
-            assert_eq!(Cell::of(cell.middle()), cell);
-            assert!(separation(cell.middle(), sky) < CELL, "{sky:?}");
-            let at = cell.plate().around(sky).unwrap();
-            assert!(at.iter().all(|v| (0.0..SIDE as f64).contains(v)), "{at:?}");
+        for grid in [Grid::Roman, Grid::Short, Grid::Long] {
+            for sky in [
+                [0.0, -89.99],
+                [359.999, 0.0],
+                [150.03, 2.21],
+                [264.7, 73.26],
+            ] {
+                let cell = grid.cell(sky);
+                assert_eq!(grid.cell(cell.middle()), cell);
+                assert!(separation(cell.middle(), sky) < grid.side(), "{sky:?}");
+                assert!(grid.around(sky).contains(&cell));
+                // A cutout of a source at a corner fits too.
+                let at = cell.plate().around(sky).unwrap();
+                let inside = HALF as f64..(SIDE - HALF) as f64;
+                assert!(at.iter().all(|v| inside.contains(v)), "{at:?}");
+            }
         }
     }
 
@@ -932,7 +1014,7 @@ mod tests {
     }
 
     #[test]
-    fn what_the_references_have_with_the_other_sign_is_not_likely() {
+    fn flaws_of_the_references_and_what_one_image_shows_are_not_likely() {
         let span = Span {
             images: 12,
             start: 61_375.0,
@@ -951,19 +1033,31 @@ mod tests {
             theirs: Some([-10.0, 10.0]),
             known: 0.0,
         };
-        assert_eq!(span.score(100.0), SCORES[0]);
+        let score = |span: &Span, flux: f64| span.score(flux, 10.0);
+        assert_eq!(score(&span, 100.0), SCORES[0]);
         let flaw = Span {
             theirs: Some([-50.0, 10.0]),
             ..span
         };
-        assert_eq!(flaw.score(100.0), UNLIKELY);
+        assert_eq!(score(&flaw, 100.0), UNLIKELY);
+        let alone = Span {
+            single: 11.0,
+            ..span
+        };
+        assert_eq!(score(&alone, 100.0), UNLIKELY);
         let broad = Span {
             widths: [1.4, 1.1],
             ..span
         };
-        assert_eq!(broad.score(100.0), UNLIKELY);
+        assert_eq!(score(&broad, 100.0), UNLIKELY);
         // A source that is gone, not a flaw.
         let galaxy = Span { doubt: 0.9, ..flaw };
-        assert_eq!(galaxy.score(-100.0), SCORES[1]);
+        assert_eq!(score(&galaxy, -100.0), SCORES[1]);
+        let unknown = Span {
+            theirs: None,
+            ..galaxy
+        };
+        assert_eq!(score(&unknown, -100.0), UNLIKELY);
+        assert_eq!(score(&unknown, 100.0), SCORES[1]);
     }
 }
