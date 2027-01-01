@@ -14,11 +14,13 @@ use rayon::prelude::*;
 use crate::stacks::{Expected, Outlook, QUIET, Running, folders, store_in};
 use crate::{
     Archive, Error, Grid, Job, Known, Model, Pack, Packets, Rules, Shelf, Source, Stacks, Store,
-    Telescope, Topic, measure, open, plan,
+    Telescope, Topic, measure, noirlab, open, plan,
 };
 
 /// Images whose alerts are made at the same time.
 const AT_ONCE: usize = 16;
+/// Files copied at the same time before their images' turn. One of DECam takes minutes.
+const AHEAD: usize = 6;
 /// What was not sent is tried again after this long.
 const PAUSE: Duration = Duration::from_secs(60);
 /// Images can enter the archive's list up to this many days late.
@@ -77,6 +79,8 @@ struct Work {
     waiting: BTreeSet<(i64, Visit, i64, usize)>,
     /// To be tried again after the next look at the archive, which did not give them.
     later: Vec<usize>,
+    /// The files of several detectors that were asked for before their images' turn.
+    asked: HashSet<String>,
     refused: HashMap<usize, u32>,
     /// The visits with images still to be measured: how many, and when the archive had
     /// the last one (MJD).
@@ -111,6 +115,16 @@ impl Work {
         *open = (open.0 + 1, open.1.max(image.filed));
         let [hour, second] = [24.0, 86400.0].map(|n| (image.start * n) as i64);
         self.waiting.insert((hour, visit, second, i));
+    }
+
+    /// The next image whose file also has others and was not asked for yet.
+    fn ask(&mut self) -> Option<String> {
+        let waiting = self.waiting.iter().map(|(.., i)| &self.known[*i].name);
+        let mut files = waiting.filter_map(|name| Some((name, noirlab::detector(name)?.0)));
+        let (name, file) = files.find(|(_, file)| !self.asked.contains(*file))?;
+        let name = name.clone();
+        self.asked.insert(file.to_string());
+        Some(name)
     }
 
     /// Notes that an image is done, and tells when the archive had the last one of its
@@ -250,6 +264,11 @@ impl Survey {
             }
             drop(send_done);
             scope.spawn(|| self.look(&work, &more, once, say));
+            if self.telescope == Telescope::Decam {
+                for _ in 0..AHEAD {
+                    scope.spawn(|| self.copy(&work, &more));
+                }
+            }
             let adding = scope.spawn(|| {
                 let done = self.add_up(&mut stacks, of_images, &work, &more, say);
                 // Nothing else would tell the others.
@@ -368,7 +387,7 @@ impl Survey {
 
     fn look(&self, work: &Mutex<Work>, more: &Condvar, once: bool, say: Say) {
         // What a program of JWST can be compared with is mostly of others.
-        let program = self.program.filter(|_| self.telescope == Telescope::Roman);
+        let program = self.program.filter(|_| self.telescope != Telescope::Jwst);
         loop {
             let filed = |work: &Work| work.known.iter().map(|i| i.filed).fold(0.0, f64::max);
             let last = filed(&lock(work));
@@ -404,6 +423,23 @@ impl Survey {
             if wait(work) {
                 return;
             }
+        }
+    }
+
+    /// Copies files before their images' turn. Those who measure the images try again if
+    /// this fails.
+    fn copy(&self, work: &Mutex<Work>, more: &Condvar) {
+        loop {
+            let mut next = None;
+            let nothing = |work: &mut Work| {
+                next = work.ask();
+                next.is_none() && !work.last
+            };
+            drop(more.wait_while(lock(work), nothing));
+            let Some(name) = next else {
+                return;
+            };
+            self.archive.get(&name).ok();
         }
     }
 
@@ -510,8 +546,9 @@ impl Survey {
             let file = file?;
             let name = file.file_name().to_string_lossy().into_owned();
             let telescope = Telescope::of(&name);
-            // No archive gives those of ZTF again.
-            if telescope == Telescope::Ztf || !name.ends_with(telescope.ending()) {
+            // No archive gives those of ZTF again. The masks of DECam go with their images.
+            let is_mask = telescope == Telescope::Decam && !name.contains("_ooi_");
+            if telescope == Telescope::Ztf || is_mask || !name.ends_with(telescope.ending()) {
                 continue;
             }
             // Others can use the folder, and have removed it.
@@ -524,6 +561,10 @@ impl Survey {
         for (_, size, path) in files {
             sum += size;
             if sum > most {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                if Telescope::of(&name) == Telescope::Decam {
+                    std::fs::remove_file(path.with_file_name(noirlab::mask(&name))).ok();
+                }
                 std::fs::remove_file(path).ok();
             }
         }
@@ -543,7 +584,7 @@ fn visit(name: &str) -> Visit {
         Telescope::Roman => rest.split_once('_'),
         Telescope::Jwst => rest.rsplit_once('_'),
         // Each exposure is a visit of its own.
-        Telescope::Ztf => return (name.into(), String::new()),
+        Telescope::Ztf | Telescope::Decam => return (name.into(), String::new()),
     };
     (visit.into(), rest.map_or("", |(_, rest)| rest).into())
 }
@@ -701,6 +742,32 @@ mod tests {
         assert_ne!(visit("jw01727053001_02101_00001_nrcb3"), first);
         let roman = visit("r0140001063001001014_0002_wfi07_f146");
         assert_eq!(roman, ("r0140001063001001014".into(), "wfi07_f146".into()));
+    }
+
+    #[test]
+    fn a_file_with_many_detectors_is_asked_for_once() {
+        let mut work = Work::default();
+        for (exposure, start) in [
+            ("c4d_261230_070529_ooi_g_dsl", 100.1),
+            ("c4d_261230_043118_ooi_r_dsl", 100.0),
+        ] {
+            for detector in [1, 2] {
+                let image = Known {
+                    name: format!("{exposure}_ccd{detector:02}"),
+                    program: 589_422,
+                    detector,
+                    band: "g".into(),
+                    start,
+                    filed: start,
+                    exposure_time: None,
+                    corners: Vec::new(),
+                };
+                work.add(image, true);
+            }
+        }
+        assert_eq!(work.ask().unwrap(), "c4d_261230_043118_ooi_r_dsl_ccd01");
+        assert_eq!(work.ask().unwrap(), "c4d_261230_070529_ooi_g_dsl_ccd01");
+        assert_eq!(work.ask(), None);
     }
 
     #[test]

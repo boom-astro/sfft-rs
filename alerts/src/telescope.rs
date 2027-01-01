@@ -13,6 +13,8 @@ pub enum Telescope {
     Jwst,
     /// The Zwicky Transient Facility on the Samuel Oschin Telescope.
     Ztf,
+    /// The Dark Energy Camera on the Blanco Telescope.
+    Decam,
 }
 
 impl Telescope {
@@ -23,6 +25,8 @@ impl Telescope {
             Telescope::Jwst
         } else if image.starts_with("ztf_") {
             Telescope::Ztf
+        } else if image.starts_with("c4d_") {
+            Telescope::Decam
         } else {
             Telescope::Roman
         }
@@ -34,6 +38,7 @@ impl Telescope {
             Telescope::Roman => "_cal.asdf",
             Telescope::Jwst => "_cal.fits",
             Telescope::Ztf => "_sciimg.fits",
+            Telescope::Decam => ".fits.fz",
         }
     }
 
@@ -43,6 +48,7 @@ impl Telescope {
             Telescope::Roman => "roman_alerts",
             Telescope::Jwst => "jwst_alerts",
             Telescope::Ztf => "ztf_alerts",
+            Telescope::Decam => "decam_alerts",
         }
     }
 
@@ -52,6 +58,7 @@ impl Telescope {
             Telescope::Roman => 61_041.0,
             Telescope::Jwst => 59_700.0,
             Telescope::Ztf => 58_100.0,
+            Telescope::Decam => 56_170.0,
         }
     }
 
@@ -61,6 +68,7 @@ impl Telescope {
         match self {
             Telescope::Roman | Telescope::Jwst => 1.0,
             Telescope::Ztf => 10.0,
+            Telescope::Decam => 5.0,
         }
     }
 
@@ -69,13 +77,22 @@ impl Telescope {
         match self {
             Telescope::Roman | Telescope::Jwst => 0.1,
             Telescope::Ztf => 0.66,
+            Telescope::Decam => 0.18,
+        }
+    }
+
+    /// Two images can share sky when their middles are this close, in degrees.
+    pub(crate) fn near(self) -> f64 {
+        match self {
+            Telescope::Decam => 0.34,
+            _ => 0.19,
         }
     }
 
     /// Between two looks at its archive, which takes a minute to answer for JWST.
     pub(crate) fn pause(self) -> Duration {
         Duration::from_secs(match self {
-            Telescope::Roman | Telescope::Ztf => 60,
+            Telescope::Roman | Telescope::Ztf | Telescope::Decam => 60,
             Telescope::Jwst => 600,
         })
     }
@@ -89,7 +106,10 @@ impl FromStr for Telescope {
             "roman" => Ok(Telescope::Roman),
             "jwst" => Ok(Telescope::Jwst),
             "ztf" => Ok(Telescope::Ztf),
-            _ => Err(Error::Input(format!("{name:?} is not roman, jwst or ztf"))),
+            "decam" => Ok(Telescope::Decam),
+            _ => Err(Error::Input(format!(
+                "{name:?} is not roman, jwst, ztf or decam"
+            ))),
         }
     }
 }

@@ -60,7 +60,7 @@ Implements Zackay, Ofek & Gal-Yam (2016, ApJ, 830, 27) without fitting a convolu
 
 ## 3. Undersampled Space Alert Pipeline (`alerts/src/`)
 
-Space telescopes such as Roman WFI and JWST NIRCam have PSFs narrower than or comparable to one pixel. Resampling an image onto another pixel grid introduces large interpolation errors around sharp sources. `skydiff-alerts` avoids resampling the new science image altogether. ZTF's pixels do sample its PSF, so its images take another way through steps 2 and 3 (`alerts/src/ground.rs`): `subtract_pair` matches the one `*_refimg.fits` to the whole quadrant, and the later steps are the same:
+Space telescopes such as Roman WFI and JWST NIRCam have PSFs narrower than or comparable to one pixel. Resampling an image onto another pixel grid introduces large interpolation errors around sharp sources. `skydiff-alerts` avoids resampling the new science image altogether. The pixels of ZTF and DECam do sample their PSFs, so their images take another way through steps 2 and 3 (`alerts/src/ground.rs`): `subtract_pair` matches ZTF's one `*_refimg.fits`, or the sum of DECam's earlier images on the pixels of the new one (`Coadd`, `src/coadd.rs`), to the whole quadrant or detector. The later steps are the same:
 
 ```
   Earlier references (up to 16)                New science image (untouched)

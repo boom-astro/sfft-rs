@@ -37,6 +37,7 @@ mod align;
 mod basis;
 mod blocks;
 mod check;
+mod coadd;
 #[cfg(feature = "cuda")]
 pub mod cuda;
 mod decorrelate;
@@ -59,6 +60,7 @@ mod zogy;
 pub use align::{Interpolation, Mapping};
 pub use basis::Basis;
 pub use check::{Doubts, check_transients, find_cosmic_rays};
+pub use coadd::{Coadd, Coadded};
 pub use decorrelate::{Decorrelation, NoisePart, compose, convolve, psf_flux};
 pub use error::Error;
 pub use fit::{Noise, Solution};

@@ -50,6 +50,10 @@ impl Model {
                 include_bytes!("../model/ztf.json"),
                 include_bytes!("../model/ztf.net"),
             ),
+            Telescope::Decam => (
+                include_bytes!("../model/decam.json"),
+                include_bytes!("../model/decam.net"),
+            ),
         };
         Ok(Model {
             network: Some(Network::parse(network)?),
@@ -217,7 +221,12 @@ mod tests {
 
     #[test]
     fn the_model_for_roman_fits_the_features() {
-        for telescope in [Telescope::Roman, Telescope::Jwst, Telescope::Ztf] {
+        for telescope in [
+            Telescope::Roman,
+            Telescope::Jwst,
+            Telescope::Ztf,
+            Telescope::Decam,
+        ] {
             Model::of(telescope).unwrap();
         }
     }

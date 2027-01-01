@@ -12,7 +12,7 @@ Its core subtraction methods are the Saccadic Fast Fourier Transform (SFFT) algo
 | **[`python`](python)** | Python (`skydiff`) bindings for SFFT, ZOGY, mosaicking, stacking, GPU execution, and resumable batch runs | Any NumPy/FITS image | [`python/README.md`](python/README.md), [Python API](docs/python-api.md) |
 | **[`cuda`](cuda)** | Runtime-loaded NVIDIA CUDA library (`libsfft_cuda.so`) for multi-stream GPU SFFT | Any 2D image | [Benchmarks](docs/benchmarks.md) |
 | **[`phot`](phot)** (`forced-phot` / `roman-phot`) | Cutout-based forced-photometry light curves over line-delimited JSON | Roman WFI, JWST NIRCam, ZTF, DECam, ATLAS | [`phot/README.md`](phot/README.md), [Protocol](docs/forced-phot-protocol.md), [Surveys](docs/surveys.md) |
-| **[`alerts`](alerts)** (`skydiff-alerts`) | Full-frame MAST watcher, undersampled subtraction (SFFT for ZTF), SQLite object linking, difference stacking, RAPID/BOOM Avro + Kafka alerts | Roman WFI, JWST NIRCam, ZTF | [`alerts/README.md`](alerts/README.md), [Operations](docs/alerts-operations.md), [Alert Schema](docs/alert-schema.md) |
+| **[`alerts`](alerts)** (`skydiff-alerts`) | Full-frame MAST watcher, undersampled subtraction (SFFT for ZTF and DECam), SQLite object linking, difference stacking, RAPID/BOOM Avro + Kafka alerts | Roman WFI, JWST NIRCam, ZTF, DECam | [`alerts/README.md`](alerts/README.md), [Operations](docs/alerts-operations.md), [Alert Schema](docs/alert-schema.md) |
 
 ## Documentation
 
@@ -77,9 +77,9 @@ SFFT takes the PSFs and the noise to be the same over the whole image; ZOGY can 
 
 [`phot`](phot) holds `forced-phot`, a program that measures light curves of transients in the public images of the Roman and James Webb Space Telescopes, the Zwicky Transient Facility, the Dark Energy Camera and ATLAS. It does everything that takes around the subtraction: reading the files, sky coordinates, PSFs from the stars, and checks of the pointing and the zero points.
 
-## Alerts from Roman's, JWST's and ZTF's images
+## Alerts from Roman's, JWST's, ZTF's and DECam's images
 
-[`alerts`](alerts) holds `skydiff-alerts`, which watches the public archive of Roman or JWST, or a folder for images of ZTF, subtracts earlier images from each new one, tells real changes from false ones with a model trained on Roman's or ZTF's images, and writes alerts.
+[`alerts`](alerts) holds `skydiff-alerts`, which watches the public archive of Roman, JWST or DECam, or a folder for images of ZTF, subtracts earlier images from each new one, tells real changes from false ones with a model trained on images of Roman, ZTF or DECam, and writes alerts.
 
 ## Use
 

@@ -7,9 +7,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use alerts::{
-    Archive, Area, Cell, Error, FEW, Job, Known, Model, Pack, Packed, Packets, RULE, Rules, Shelf,
-    Stacks, Store, Stored, Survey, Telescope, Topic, append, choose, measure, open, plan, read,
-    send, send_each, stack_of, vary,
+    Archive, Area, Boom, Cell, Error, FEW, Job, Known, Model, Pack, Packed, Packets, RULE, Rules,
+    Shelf, Stacks, Store, Stored, Survey, Telescope, Topic, append, choose, measure, open, plan,
+    proposal, read, send, send_each, stack_of, vary,
 };
 use phot::parse_mjd;
 use rayon::prelude::*;
@@ -17,14 +17,20 @@ use rayon::prelude::*;
 const USAGE: &str = "usage:
   skydiff-alerts watch PROGRAM FOLDER [--telescope NAME] [--since DATE] [--kafka FILE]
               [--topic NAME] [--stacks DAYS,...] [--detectors 1,2,...] [--near RA,DEC,RADIUS]
-              [--together N] [--keep GB] [--once]
+              [--together N] [--keep GB] [--boom URL] [--once]
                                               makes alerts for the images of a program, or
                                               of `all`, that the archive gets from a date
                                               on, and sends them to a Kafka topic with the
                                               settings of a client properties file. Images
                                               of some days together make alerts too, for a
                                               topic of each length. The telescope is roman,
-                                              jwst or ztf
+                                              jwst, ztf or decam, whose programs are
+                                              proposals such as 2025B-589422. Images of
+                                              DECam get their zero points from the stars of
+                                              Gaia, from the API of a BOOM if one is named
+                                              here or in SKYDIFF_BOOM, with the login in
+                                              SKYDIFF_BOOM_USER and SKYDIFF_BOOM_PASSWORD,
+                                              or from public servers
 or, one step at a time:
   skydiff-alerts search PROGRAM SINCE CATALOG [--telescope NAME] [--images DIR]
                                               adds the images that the archive, or for ZTF
@@ -33,9 +39,10 @@ or, one step at a time:
                                               writes a job for each image filed since a
                                               date (MJD) that has earlier ones, or any
                                               taken this long before or after it
-  skydiff-alerts measure JOB PACK [--images DIR] [--model FILE]
+  skydiff-alerts measure JOB PACK [--images DIR] [--model FILE] [--boom URL]
                                               subtracts, and measures what changed
   skydiff-alerts batch FOLDER JOBS [--images DIR] [--together N] [--keep GB] [--model FILE]
+              [--boom URL]
                                               measures those of a list of jobs that the
                                               packs of a folder do not have yet
   skydiff-alerts score [--model FILE] PACK...    scores the candidates again
@@ -53,7 +60,8 @@ to find what is too faint for one image:
   skydiff-alerts stack STORE FOLDER DAYS [--end MJD] [--within W,E,S,N] [--least N]
                                               adds up the differences of the images of a
                                               store over the days before a time, for each
-                                              band and 0.1 degree of the sky (0.9 for ZTF)
+                                              band and 0.1 degree of the sky (0.9 for ZTF,
+                                              0.24 for DECam)
                                               with enough images, and measures what stands
                                               out in packs that can be linked in a store of
                                               their own. What alerts of its images show gets
@@ -107,7 +115,8 @@ fn run(arguments: &[&str]) -> Result<(), Error> {
         ["search", program, since, catalog, options @ ..] => {
             let options = Options::read(options, &["--telescope", "--images"], &[])?;
             let archive = Archive::new(options.get("--images").unwrap_or("images"));
-            let found = archive.search(options.telescope()?, one_program(program)?, since)?;
+            let telescope = options.telescope()?;
+            let found = archive.search(telescope, one_program(program, telescope)?, since)?;
             let new = append(Path::new(catalog), &found)?;
             say(format!("{new} new images"));
         }
@@ -139,7 +148,7 @@ fn run(arguments: &[&str]) -> Result<(), Error> {
             ));
         }
         ["watch", program, folder, options @ ..] => {
-            watch(one_program(program)?, folder, options, &say)?;
+            watch(program, folder, options, &say)?;
         }
         ["score", packs @ ..] => {
             let (model, packs) = match packs {
@@ -233,8 +242,9 @@ fn run(arguments: &[&str]) -> Result<(), Error> {
         }
         ["measure", job, pack, options @ ..] => {
             let job: Job = serde_json::from_slice(&std::fs::read(job)?)?;
-            let options = Options::read(options, &["--images", "--model"], &[])?;
-            let archive = Archive::new(options.get("--images").unwrap_or("images"));
+            let options = Options::read(options, &["--images", "--model", "--boom"], &[])?;
+            let mut archive = Archive::new(options.get("--images").unwrap_or("images"));
+            archive.boom = options.boom()?;
             let model = options.model(telescope(&job.science))?;
             let get = |file: &str, crowded| {
                 let path = PathBuf::from(file);
@@ -252,7 +262,7 @@ fn run(arguments: &[&str]) -> Result<(), Error> {
         ["batch", folder, jobs, options @ ..] => {
             let options = Options::read(
                 options,
-                &["--images", "--together", "--keep", "--model"],
+                &["--images", "--together", "--keep", "--model", "--boom"],
                 &[],
             )?;
             batch(folder, Path::new(jobs), &options, &say)?;
@@ -420,6 +430,13 @@ impl Options {
             .map_or(Ok(Telescope::default()), str::parse)
     }
 
+    /// The one that `SKYDIFF_BOOM` has if none is named.
+    fn boom(&self) -> Result<Option<Boom>, Error> {
+        let usual = std::env::var("SKYDIFF_BOOM").ok();
+        let address = self.get("--boom").map(str::to_string).or(usual);
+        address.map(|address| Boom::at(&address)).transpose()
+    }
+
     fn model(&self, telescope: Telescope) -> Result<Option<Model>, Error> {
         Ok(match self.get("--model") {
             Some("none") => None,
@@ -440,6 +457,7 @@ fn batch(
     if let Some(images) = options.get("--images") {
         survey.archive = Archive::new(images);
     }
+    survey.archive.boom = options.boom()?;
     if let Some(together) = options.get("--together") {
         survey.together = number(together)? as usize;
     }
@@ -465,10 +483,17 @@ fn batch(
     Ok(())
 }
 
-fn one_program(text: &str) -> Result<Option<i32>, Error> {
+fn one_program(text: &str, telescope: Telescope) -> Result<Option<i32>, Error> {
     Ok(match text {
+        "all" if telescope == Telescope::Decam => {
+            let why = "name one proposal of DECam, as all have too many images";
+            return Err(Error::Input(why.into()));
+        }
         "all" => None,
-        text => Some(number(text)? as i32),
+        text => {
+            let unknown = || Error::Input(format!("{text:?} is no program"));
+            Some(proposal(text).ok_or_else(unknown)?)
+        }
     })
 }
 
@@ -490,7 +515,7 @@ fn topic(options: &Options) -> Result<Option<Topic>, Error> {
 }
 
 fn watch(
-    program: Option<i32>,
+    program: &str,
     folder: &str,
     options: &[&str],
     say: &(dyn Fn(String) + Sync),
@@ -505,13 +530,15 @@ fn watch(
         "--near",
         "--together",
         "--keep",
+        "--boom",
     ];
     let options = Options::read(options, &with_value, &["--once"])?;
     let mut survey = Survey::new(folder)?;
-    survey.program = program;
     survey.telescope = options.telescope()?;
+    survey.program = one_program(program, survey.telescope)?;
     survey.model = Some(Model::of(survey.telescope)?);
     survey.topic = topic(&options)?;
+    survey.archive.boom = options.boom()?;
     if let Some(lengths) = options.get("--stacks") {
         let stacks = lengths.split(',').map(|days| {
             let (days, name) = (number(days)?, format!("{}_{days}d", topic_name(&options)?));

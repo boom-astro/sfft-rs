@@ -1,6 +1,6 @@
 # skydiff-alerts
 
-Alerts for what changed on the sky, from the calibrated images of the Roman Space Telescope, or of [NIRCam on JWST](#jwst), that enter the public archive at [MAST](https://archive.stsci.edu), and from those of [ZTF](#ztf) in a folder. It looks for new images, subtracts earlier ones of the same sky, scores what is left, links it to objects and writes alerts in the format of [RAPID](https://github.com/Caltech-IPAC/rapid), so that brokers that read RAPID's alerts read these too. It runs on CPUs and needs nothing but the images.
+Alerts for what changed on the sky, from the calibrated images of the Roman Space Telescope, or of [NIRCam on JWST](#jwst), that enter the public archive at [MAST](https://archive.stsci.edu), from those of [DECam](#decam) at [NOIRLab](https://astroarchive.noirlab.edu), and from those of [ZTF](#ztf) in a folder. It looks for new images, subtracts earlier ones of the same sky, scores what is left, links it to objects and writes alerts in the format of [RAPID](https://github.com/Caltech-IPAC/rapid), so that brokers that read RAPID's alerts read these too. It runs on CPUs and needs nothing but the images.
 
 ```
 skydiff-alerts watch all survey --since 2026-12-28T00:00:00 --kafka kafka.properties
@@ -108,6 +108,21 @@ makes alerts for the images that are put into `survey/images`, under the names t
 - Alerts have the schema of Roman's, for the topic `ztf_alerts` if `--topic` does not name another. `program` is the field, `detector` is 1–64, and `observation` is the night. The statistics for each filter in `diaObject` stay empty.
 - An image takes about ten seconds of one CPU core.
 
+## DECam
+
+```
+skydiff-alerts watch 2025B-589422 survey --telescope decam --since 2027-01-01T00:00:00 --boom http://localhost:4000
+```
+
+makes alerts for the images of a proposal as [NOIRLab's archive](https://astroarchive.noirlab.edu) gets them (`…_ooi_…fits.fz`, with the masks `…_ood_…`). Only public images are found.
+
+- Each of the 61 detectors that work is an image of its own, `…_ccd28` for the 28th, and is compared with up to eight earlier images of the proposal. They are added up on the pixels of the new image, weighted by how well each shows a faint source, and the sum is matched to it as for [ZTF](#ztf). On four detectors, eight references reached 0.6 mag deeper than one.
+- The zero points in *g*, *r*, *i* and *z* are measured with the stars of Gaia on six detectors of an exposure, as quick reductions have none and others can be wrong. Other filters need one in the header. `--boom`, or `SKYDIFF_BOOM` in the environment, is the address of the API of a [BOOM](https://github.com/boom-astro/boom) that has `Gaia_DR3` or `Gaia_DR4`, and `SKYDIFF_BOOM_USER` and `SKYDIFF_BOOM_PASSWORD` are the login. Public servers are asked if there is none or it does not answer. The colors of Gaia were matched to the magnitudes of DES for 2900 stars, which scatter by 0.01 to 0.02 mag.
+- The archive only has whole exposures, of 320 MB. They are fetched ahead of their turn, six at a time, and are removed as `--keep` says.
+- The score is from a [model](#training) of its own with the same design as Roman's, and alerts are sent from 0.7 on. In 228 images of a field that it was not trained on, 99.7% of the added sources that are found at five times their error or more get an alert, as do as many of the changes of stars. Without added sources there are three alerts per image on four nights of that field, and a little over one of them is at a place where no other exposure has one. All six transients that had been reported in the field and were still bright enough get alerts.
+- Stacks are made on 0.24° of the sky. Over those four nights the error of blank sky in g is 205 nJy, where the middle one of the images has 469, and there is one likely source in five stacks that no image shows alone.
+- Alerts have the schema of Roman's, for the topic `decam_alerts` if `--topic` does not name another. `program` is the number of the proposal, `detector` is 1–62, `observation` is the date and `visit` the time. The statistics for each filter in `diaObject` stay empty.
+
 ## A large part of the sky
 
 Many computers can link different areas at the same time:
@@ -144,7 +159,7 @@ skydiff-alerts follow stacks.sqlite store.sqlite               # objects of sing
 skydiff-alerts alerts stacks.sqlite alerts --stacks --each
 ```
 
-There is one stack for each filter and 0.1° of the sky (0.9° for ZTF) with at least three images (`--least`), and `--within` takes a part of the sky. A stack is a pack too, so `show`, `flux` and `maps` read it.
+There is one stack for each filter and 0.1° of the sky (0.9° for ZTF, 0.24° for DECam) with at least three images (`--least`), and `--within` takes a part of the sky. A stack is a pack too, so `show`, `flux` and `maps` read it.
 
 - **Fluxes** are those of a source that was there in all images of the stack and in no reference from before them. References from within the time of the stack have the source too: what they take away is put back, and an image that has lost more than 70% is left out.
 - **Errors** of blank sky get smaller with more images, by as much as the sky of the stack shows. Those on stars and galaxies do not, as a subtraction leaves the same there each time.
@@ -179,7 +194,7 @@ skydiff-alerts measure jobs/NAME.json packs/NAME.pack --model none
 python model/train.py jobs packs model/roman.json --stars star-jobs star-packs --variables variables.txt --test 7,9
 ```
 
-All exposures of a visit should get the same sources. Everything else that is found counts as false, but little if it is in more than one of them, and not at all if it is at a place of `variables.txt`: known variable stars, and what was found at three visits or more, as most of that varies too. The trees go to `roman.json` and the network to `roman.net`. ZTF's model is trained with `--pixel 1.01 --threshold 0.7`.
+All exposures of a visit should get the same sources. Those with a flux that is far from what was added, as on a cosmic ray, are left out. Everything else that is found counts as false, but little if it is in more than one of them, and not at all if it is at a place of `variables.txt`: known variable stars, and what was found at three visits or more, as most of that varies too. The trees go to `roman.json` and the network to `roman.net`. ZTF's model is trained with `--pixel 1.01 --threshold 0.7`, and DECam's with `--pixel 0.263 --threshold 0.7`.
 
 ## The alerts
 

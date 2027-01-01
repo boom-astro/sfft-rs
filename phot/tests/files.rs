@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use phot::{Error, Image, Light, Noise};
+use phot::{Error, Image, Light, Noise, zero_file};
 
 fn open(name: &str, position: [f64; 2]) -> Result<Image, Error> {
     let data = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data");
@@ -59,6 +59,26 @@ fn the_decam_detector_with_the_position_is_read() {
     }
     let elsewhere = open(name, [316.85, -66.0]).err().unwrap().to_string();
     assert_eq!(elsewhere, "the position is not on the image");
+}
+
+#[test]
+fn a_zero_point_that_was_measured_replaces_that_of_the_file() {
+    let data = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let folder = std::env::temp_dir().join(format!("phot-zero-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    for kind in ["ooi", "ood"] {
+        let name = format!("c4d_180802_062754_{kind}_i_v1.fits.fz");
+        std::fs::copy(data.join(&name), folder.join(&name)).unwrap();
+    }
+    let path = folder.join("c4d_180802_062754_ooi_i_v1.fits.fz");
+    let njy = || Image::open(&path, [316.8, -66.0]).unwrap().njy;
+    let zero = zero_file(&path);
+    assert_eq!(zero, folder.join("c4d_180802_062754_ooi_i_v1.zero"));
+    std::fs::write(&zero, "28.9\n").unwrap();
+    assert!((njy() - 10.0).abs() < 1e-9);
+    std::fs::write(&zero, "3 stars of Gaia are on it\n").unwrap();
+    assert!((njy() - 1.0).abs() < 1e-9);
+    std::fs::remove_dir_all(&folder).unwrap();
 }
 
 #[test]

@@ -2,7 +2,7 @@
 //! them (InstCal), from <https://astroarchive.noirlab.edu>: the image (`ooi`) with
 //! its mask (`ood`) beside it.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use skydiff::{Fits, Header, Interpolation};
 
@@ -31,17 +31,60 @@ pub fn holds(fits: &Fits) -> bool {
     instrument.is_ok_and(|name| name.eq_ignore_ascii_case("decam"))
 }
 
-pub fn open(path: &Path, mut fits: Fits, position: [f64; 2]) -> Result<Image, Error> {
+/// The file beside an image with the zero point that was measured for it.
+pub fn zero_file(path: &Path) -> PathBuf {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let name = name.trim_end_matches(".fz").trim_end_matches(".fits");
+    path.with_file_name(format!("{name}.zero"))
+}
+
+/// The one that was measured, or that of the file.
+fn zero_point(path: &Path, first: &Header) -> Result<f64, Error> {
+    let measured = std::fs::read_to_string(zero_file(path)).unwrap_or_default();
+    let measured = measured.trim();
+    if let Ok(zero_point) = measured.parse() {
+        return Ok(zero_point);
+    }
+    first.number("MAGZERO").map_err(|_| {
+        let why = "it has no zero point (MAGZERO), as files for the Legacy Surveys (_ls9, _ls10); \
+                   take the _v1, _v2 or _vx version";
+        Error::Input(match measured {
+            "" => why.into(),
+            measured => format!("it has no zero point: {measured}"),
+        })
+    })
+}
+
+/// The detector that holds a position.
+pub fn open(path: &Path, fits: Fits, position: [f64; 2]) -> Result<Image, Error> {
+    let detector = detector(&fits, position)?;
+    read(path, fits, detector, None)
+}
+
+/// A detector by its number (`CCDNUM`).
+pub fn numbered(path: &Path, number: i32, zero_point: Option<f64>) -> Result<Image, Error> {
+    let fits = Fits::open(path)?;
+    if !holds(&fits) {
+        return Err(Error::Input("it is not from DECam".into()));
+    }
+    let is = |header: &Header| header.number("CCDNUM") == Ok(f64::from(number));
+    let part = fits.headers().iter().position(is);
+    let part = part.ok_or_else(|| Error::Input(format!("it has no detector {number}")))?;
+    let header = fits.headers()[part].clone();
+    let wcs = skydiff::Wcs::from_header(&header)?;
+    read(path, fits, (part, header, wcs), zero_point)
+}
+
+fn read(
+    path: &Path,
+    mut fits: Fits,
+    (part, header, wcs): (usize, Header, skydiff::Wcs),
+    zero: Option<f64>,
+) -> Result<Image, Error> {
     let first = &fits.headers()[0];
     let band = first.text("FILTER")?.split(' ').next().unwrap_or("").into();
     let mjd = first.number("MJD-OBS")? + first.number("EXPTIME")? / 86_400.0 / 2.0;
-    let zero_point = first.number("MAGZERO").map_err(|_| {
-        let why = "it has no zero point (MAGZERO), as files for the Legacy Surveys (_ls9, _ls10); \
-                   take the _v1, _v2 or _vx version";
-        Error::Input(why.into())
-    })?;
-    let njy = njy(zero_point);
-    let (part, header, wcs) = detector(&fits, position)?;
+    let njy = njy(zero.map_or_else(|| zero_point(path, first), Ok)?);
     let mut data = fits.image(part)?;
 
     let mut mask = Fits::open(&beside(path, "_ooi_", "_ood_")?)?;

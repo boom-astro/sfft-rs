@@ -63,6 +63,7 @@ pub enum Grid {
     Short,
     Long,
     Ztf,
+    Decam,
 }
 
 impl Grid {
@@ -72,6 +73,7 @@ impl Grid {
             Telescope::Jwst if is_long(detector) => Grid::Long,
             Telescope::Jwst => Grid::Short,
             Telescope::Ztf => Grid::Ztf,
+            Telescope::Decam => Grid::Decam,
         }
     }
 
@@ -82,6 +84,7 @@ impl Grid {
             Grid::Short => 7200,
             Grid::Long => 3600,
             Grid::Ztf => 200,
+            Grid::Decam => 750,
         }
     }
 
@@ -98,6 +101,7 @@ impl Grid {
             Grid::Short => 0.0155,
             Grid::Long => 0.0315,
             Grid::Ztf => 0.5,
+            Grid::Decam => 0.1315,
         };
         seconds / 3600.0
     }
@@ -109,6 +113,7 @@ impl Grid {
             Grid::Short => 0.015,
             Grid::Long => 0.03,
             Grid::Ztf => Telescope::Ztf.reach(),
+            Grid::Decam => Telescope::Decam.reach(),
         }
     }
 
@@ -987,7 +992,7 @@ mod tests {
 
     #[test]
     fn a_place_is_in_the_cell_that_it_is_nearest_to() {
-        for grid in [Grid::Roman, Grid::Short, Grid::Long, Grid::Ztf] {
+        for grid in [Grid::Roman, Grid::Short, Grid::Long, Grid::Ztf, Grid::Decam] {
             for sky in [
                 [0.0, -89.99],
                 [359.999, 0.0],

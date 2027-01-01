@@ -10,7 +10,7 @@ use crate::fakes::{Fake, add_fakes};
 use crate::neighbors::Neighbors;
 use crate::pack::{Cutouts, Header, Pack};
 use crate::subtract::{Subtracted, Subtraction};
-use crate::{Beside, Candidate, Error, Model, Name, Plate, Shape, find};
+use crate::{Beside, Candidate, Error, Model, Name, Plate, Shape, find, noirlab};
 
 /// References that are read at the same time.
 const AT_ONCE: usize = 8;
@@ -53,8 +53,11 @@ fn threshold() -> f64 {
 /// Opens an image of a whole detector. It tells by itself whether it is crowded if this
 /// is not given.
 pub fn open(path: &Path, crowded: Option<bool>) -> Result<Exposure, Error> {
-    // Only the files of cameras with several detectors need a position.
-    let mut image = Image::open(path, [0.0; 2])?;
+    let mut image = match noirlab::split(path) {
+        Some((file, detector)) => Image::of_decam(&file, detector, None)?,
+        // Only the files of cameras with several detectors need a position.
+        None => Image::open(path, [0.0; 2])?,
+    };
     image.camera.crowded = crowded;
     // Not hidden, as many are gone in the difference.
     let spikes = image.camera.spikes.take();
@@ -98,6 +101,7 @@ pub fn measure(
     let base = |file: &str| {
         let name = Path::new(file).file_name().unwrap_or_default();
         let name = name.to_string_lossy();
+        let name = name.trim_end_matches(".fz");
         let name = name.trim_end_matches(".asdf").trim_end_matches(".fits");
         let name = name.trim_end_matches("_cal");
         name.trim_end_matches("_sciimg").to_string()

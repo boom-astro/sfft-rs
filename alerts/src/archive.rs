@@ -5,13 +5,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
-use phot::parse_mjd;
+use phot::{parse_mjd, zero_file};
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::name::{NIRCAM, nircam};
 use crate::plan::corners;
-use crate::{Error, Known, Telescope, now, ztf};
+use crate::{Boom, Error, Known, Telescope, noirlab, now, zero, ztf};
 
 const ROMAN: &str = "https://mast.stsci.edu/search/roman/api/v0.1";
 const JWST: &str = "https://mast.stsci.edu/search/jwst/api/v0.1";
@@ -25,11 +25,13 @@ const MANY: usize = 50_000;
 const RECENT: f64 = 30.0;
 const TRIES: u32 = 5;
 
-/// The public images of a telescope at MAST, or those of ZTF in a folder.
+/// The public images of a telescope at MAST or NOIRLab, or those of ZTF in a folder.
 pub struct Archive {
     agent: ureq::Agent,
     /// Where images are kept.
     pub images: PathBuf,
+    /// Tells where stars are, to calibrate images of DECam. Without it, public servers do.
+    pub boom: Option<Boom>,
     /// The images that are being copied, each by one thread.
     copying: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// The images of the folder that a search gave.
@@ -88,6 +90,7 @@ impl Archive {
         Archive {
             agent: config.into(),
             images: images.into(),
+            boom: None,
             copying: Mutex::default(),
             seen: Mutex::default(),
         }
@@ -104,6 +107,7 @@ impl Archive {
         match telescope {
             Telescope::Roman => self.roman(program, since),
             Telescope::Jwst => self.jwst(program, since),
+            Telescope::Decam => noirlab::search(&self.agent, program, since),
             Telescope::Ztf => {
                 let since = parse_mjd(since).ok_or_else(|| no_date(since))?;
                 let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
@@ -216,33 +220,68 @@ impl Archive {
                 .ok_or_else(|| Error::Input(format!("no {name} in {}", self.images.display())));
         }
         let name = name.trim_end_matches(ending);
-        let path = self.images.join(format!("{name}{ending}"));
+        let (file, archive) = match telescope {
+            Telescope::Decam => {
+                let parts = noirlab::detector(name);
+                let parts = parts.ok_or_else(|| Error::Input(format!("{name} has no _ccd")))?;
+                (parts.0, None)
+            }
+            Telescope::Jwst => (name, Some(JWST)),
+            _ => (name, Some(ROMAN)),
+        };
+        let path = self.images.join(format!("{file}{ending}"));
         let own = {
             let mut copying = self.copying.lock().unwrap_or_else(PoisonError::into_inner);
-            copying.entry(name.to_string()).or_default().clone()
+            copying.entry(file.to_string()).or_default().clone()
         };
         let _own = own.lock().unwrap_or_else(PoisonError::into_inner);
+        std::fs::create_dir_all(&self.images)?;
+        let Some(archive) = archive else {
+            self.exposure(file, &path)?;
+            return Ok(self.images.join(format!("{name}{ending}")));
+        };
         if path.exists() {
-            // The images used longest ago are the first to go.
-            if let Ok(file) = File::options().append(true).open(&path) {
-                file.set_modified(SystemTime::now())?;
-            }
+            touch(&path)?;
         } else {
-            std::fs::create_dir_all(&self.images)?;
-            retry(|| self.copy(name, &path))?;
+            let product = format!("{name}{ending}");
+            let address = format!("{archive}/retrieve_product");
+            retry(|| self.copy(&address, Some(&product), &path))?;
         }
         Ok(path)
     }
 
-    fn copy(&self, name: &str, path: &Path) -> Result<(), Error> {
-        let telescope = Telescope::of(name);
-        let archive = match telescope {
-            Telescope::Roman => ROMAN,
-            Telescope::Jwst => JWST,
-            Telescope::Ztf => return Err(Error::Input("ZTF's images are not copied".into())),
+    /// Copies an exposure of DECam with its mask, and calibrates it.
+    fn exposure(&self, file: &str, path: &Path) -> Result<(), Error> {
+        let mask = path.with_file_name(format!("{}.fits.fz", noirlab::mask(file)));
+        let files = [&mask, path];
+        if files.iter().all(|file| file.exists()) {
+            touch(path)?;
+        } else {
+            let [image, flags] = noirlab::addresses(&self.agent, file)?;
+            for (address, path) in [flags, image].iter().zip(files) {
+                if !path.exists() {
+                    retry(|| self.copy(address, None, path))?;
+                }
+            }
+        }
+        let zero = zero_file(path);
+        if zero.exists() {
+            return Ok(());
+        }
+        // Why there is none is kept too, so that the other detectors do not try again.
+        let text = match zero::measure(&self.agent, self.boom.as_ref(), path) {
+            Ok(zero_point) => format!("{zero_point:.4}"),
+            Err(Error::Input(why)) => why,
+            Err(why) => return Err(why),
         };
-        let ask = self.agent.get(format!("{archive}/retrieve_product"));
-        let ask = ask.query("product_name", format!("{name}{}", telescope.ending()));
+        Ok(std::fs::write(zero, text + "\n")?)
+    }
+
+    fn copy(&self, address: &str, product: Option<&str>, path: &Path) -> Result<(), Error> {
+        let mut ask = self.agent.get(address);
+        if let Some(product) = product {
+            ask = ask.query("product_name", product);
+        }
         let mut answer = ask.call().map_err(plain)?;
         let length = answer.headers().get("content-length");
         let length: Option<u64> = length.and_then(|v| v.to_str().ok()?.parse().ok());
@@ -254,6 +293,7 @@ impl Archive {
             if length.is_none_or(|length| length == copied) {
                 Ok(std::fs::rename(&part, path)?)
             } else {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
                 Err(Error::Archive(format!("{name} came cut short")))
             }
         });
@@ -264,7 +304,15 @@ impl Archive {
     }
 }
 
-fn no_date(text: &str) -> Error {
+/// Images used longest ago are the first to go.
+fn touch(path: &Path) -> Result<(), Error> {
+    if let Ok(file) = File::options().append(true).open(path) {
+        file.set_modified(SystemTime::now())?;
+    }
+    Ok(())
+}
+
+pub(crate) fn no_date(text: &str) -> Error {
     Error::Input(format!(
         "{text:?} is not a date such as 2026-12-28T03:00:00"
     ))
@@ -318,7 +366,7 @@ fn known_nircam(image: Image) -> Option<Known> {
 }
 
 /// Without the address, as those of files hold keys.
-fn plain(why: ureq::Error) -> Error {
+pub(crate) fn plain(why: ureq::Error) -> Error {
     Error::Archive(match why {
         ureq::Error::StatusCode(code) => format!("the archive answered with status {code}"),
         ureq::Error::Timeout(_) => "the archive took too long".into(),
@@ -327,7 +375,7 @@ fn plain(why: ureq::Error) -> Error {
     })
 }
 
-fn retry<T>(mut attempt: impl FnMut() -> Result<T, Error>) -> Result<T, Error> {
+pub(crate) fn retry<T>(mut attempt: impl FnMut() -> Result<T, Error>) -> Result<T, Error> {
     let mut wait = Duration::from_secs(3);
     for _ in 1..TRIES {
         match attempt() {

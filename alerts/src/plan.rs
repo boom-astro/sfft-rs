@@ -2,7 +2,7 @@ use phot::unit_vector;
 use serde::{Deserialize, Serialize};
 
 use crate::measure::Job;
-use crate::{Error, ztf};
+use crate::{Error, Telescope, ztf};
 
 /// Positions along each axis of a detector where its references are counted.
 const POINTS: usize = 12;
@@ -10,8 +10,6 @@ const POINTS: usize = 12;
 const SHARED: f64 = 0.1;
 /// A reference this many days old counts half as much as one of long ago.
 const OLD: f64 = 30.0;
-/// Two images can share sky when their middles are this close, in degrees.
-const NEAR: f64 = 0.19;
 
 /// An image that the archive has.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -146,7 +144,8 @@ pub fn plan(new: &Known, known: &[Known], rules: &Rules) -> Option<Job> {
             })
         })
         .collect();
-    let least = NEAR.to_radians().cos();
+    let near = Telescope::of(&new.name).near();
+    let least = near.to_radians().cos();
     let gap = |old: &Known| match new.start - old.start {
         gap if rules.later => gap.abs(),
         gap => gap,
@@ -156,7 +155,7 @@ pub fn plan(new: &Known, known: &[Known], rules: &Rules) -> Option<Job> {
         .filter(|old| old.band == new.band && gap(old) >= rules.gap)
         .filter(|old| {
             // Most are elsewhere, and this is quick to see.
-            (old.corners[0][1] - new.corners[0][1]).abs() < 2.0 * NEAR
+            (old.corners[0][1] - new.corners[0][1]).abs() < 2.0 * near
         })
         .filter(|old| {
             let v = old.middle();
@@ -210,7 +209,11 @@ pub fn plan(new: &Known, known: &[Known], rules: &Rules) -> Option<Job> {
         science: new.name.clone(),
         most: most.unwrap_or(references.len()),
         references,
-        beside: beside(new, known, rules),
+        // The masks of DECam tell what these would.
+        beside: match Telescope::of(&new.name) {
+            Telescope::Decam => Vec::new(),
+            _ => beside(new, known, rules),
+        },
         exposure_time: new.exposure_time,
         threshold: 5.0,
         fakes: Vec::new(),

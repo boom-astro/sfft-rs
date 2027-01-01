@@ -10,8 +10,8 @@ have changes of their stars instead, of which only what was added is used. --var
 has a right ascension and a declination on each line, of stars that are known to vary or
 that several visits show to do so: what is found there is not used. With --test,
 detectors are left out of the training and the shares found in them are printed.
---pixel is the width of a pixel in arcseconds, 1.01 for ZTF, and --threshold the score
-from which on a detection is taken to be real.
+--pixel is the width of a pixel in arcseconds, 1.01 for ZTF and 0.263 for DECam, and
+--threshold the score from which on a detection is taken to be real.
 
 Decision trees learn from the features. A small network learns from the cutouts and the
 features, and is written beside the trees as MODEL.net. Needs numpy, scipy, xgboost and
@@ -50,6 +50,9 @@ LEAST = 0.02
 MOST = 4000
 # What other exposures have too can be a real change, or the spikes of a star again.
 SEEN = 0.1
+# A source that was added is not used if its flux is wrong by more than both of these, in
+# units of its error and of the flux.
+OFF = (5, 0.5)
 # In units of the depth of an image.
 FLUXES = ((5, 10), (10, 30), (30, math.inf))
 PLACES = ("anywhere", "on light", "on centers")
@@ -81,6 +84,8 @@ class Measured:
         self.detector = header["detector"]
         if name[0] == "ztf":
             self.program, self.visit = name[2], (name[2], self.detector, name[3])
+        elif name[0] == "c4d":
+            self.program, self.visit = name[1], (name[1], self.detector)
         else:
             self.program, self.visit = name[0][:5], (name[0], self.detector)
         self.name, self.band, self.depth = header["name"], header["band"], header["depth"]
@@ -100,6 +105,11 @@ class Measured:
             k = distance[:, i].argmin()
             if distance[k, i] < 1 and self.flux[k] * fake["flux"] > 0:
                 self.which[k] = i
+        # Something else is there too, such as a cosmic ray, if the flux is far from it.
+        added_flux = np.array([fake["flux"] for fake in self.fakes])[self.which]
+        error = np.array([c["error"] for c in candidates])
+        off = np.abs(self.flux - added_flux)
+        self.which[(off > OFF[0] * error) & (off > OFF[1] * np.abs(added_flux))] = -1
         self.real = self.which >= 0
 
         # A smooth map from the sky to pixels tells which of them are on the detector.
