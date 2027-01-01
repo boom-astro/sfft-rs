@@ -69,3 +69,9 @@ A ZTF light curve of five nights takes 9 s on one core and 0.6 GB of memory.
 The container image `ghcr.io/boom-astro/skydiff` holds the program.
 
 As a library, `Image`, `Exposure` and `light_curve` do the same, and `Wcs`, `Sky` and `Psf` are useful on their own. For another camera, fill in an `Image` from its files, with the `Camera` that says how to treat them.
+
+## Further documentation
+
+- [Full stdin/stdout JSON protocol & Rust library reference](../docs/forced-phot-protocol.md)
+- [Supported surveys, zero points, masks & adding a camera](../docs/surveys.md)
+- [Benchmarks & testing](../docs/benchmarks.md)

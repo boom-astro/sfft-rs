@@ -57,7 +57,7 @@ makes alerts for each image that the archive gets from that date on, until it is
 - Over all 96 combinations of 31 programs and their filters, the median is 5 false detections per image, and the most is 119, in crowded fields.
 - Shares count places that no reference covers as not found.
 - What is left of the light of a bright star or galaxy is about 2–4% of it, and its error says so. A new source on a bright nucleus has to be brighter than that.
-- An image with 8 references takes 100 s on one core, or 12 s on 32, and about 3 GB of memory. With several at a time, 64 cores finish one every 4 s.
+- On an AMD EPYC 7763 with 8 threads per image, a full `4088 × 4088` Roman SCA takes **11–20 s** in sparse fields, **35 s** in the Galactic Bulge, and **49 s** in the LMC, using about 3–4 GB of memory (see [Benchmarks](../docs/benchmarks.md)).
 
 ## One step at a time
 
@@ -174,3 +174,10 @@ They follow version 00.10 of RAPID's schemas, which are in [`schema`](schema) wi
 - A source that was already there in the references, such as a supernova that lasts longer than the survey, only shows its change.
 - Asteroids leave trails in minutes and get low scores. What moves less than 10″ per hour is found, but its alerts do not say how fast, as the format has no place for it: `moving` does.
 - The model was trained on sources of 250 to 100 000 nJy, and on stars that change by 5% to ten times their light.
+
+## Further documentation
+
+- [Operations, full CLI, OSG/HTCondor & `store.sqlite` schema](../docs/alerts-operations.md)
+- [RAPID Avro alert schema, Kafka wire format & BOOM integration](../docs/alert-schema.md)
+- [Algorithms & undersampled scene architecture](../docs/algorithms.md)
+- [Benchmarks & reproducibility](../docs/benchmarks.md)
