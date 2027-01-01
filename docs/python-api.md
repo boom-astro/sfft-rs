@@ -22,6 +22,7 @@ The CUDA shared library (`libsfft_cuda.so`) is loaded automatically if placed be
 
 ### `Exposure(image, variance, psf, sky_sigma, sources, header=None)`
 Container for one background-subtracted image:
+
 - `image`: 2D array (`float32`), `NaN` on bad/missing pixels.
 - `variance`: 2D array (`float32`) of per-pixel variances.
 - `psf`: 2D odd-sided array (`float64`), centered on the PSF peak.
@@ -31,6 +32,7 @@ Container for one background-subtracted image:
 
 ### `Calibration(scale, background=0.0, shift=(0.0, 0.0))`
 Optional known photometric/astrometric calibration for `subtract_zogy`:
+
 - `scale`: science counts per reference count.
 - `background`: sky offset of science above scaled reference.
 - `shift`: `(dy, dx)` pixel shift of the aligned reference relative to science.
@@ -53,17 +55,20 @@ Combines an iterable/generator of finer-pixel `(image, variance, tile_header)` t
 
 ### `subtract(science, reference, *, half_width=1, kernel_degree=2, scale_degree=0, background_degree=None, interpolation="lanczos", change_sigma=5.0, change_share=0.05, device=None) -> Difference`
 Runs full SFFT alignment, cross-convolution, kernel fitting, optional change-rejected refit (`change_sigma=None` disables refit), and noise decorrelation.
+
 - `interpolation`: `"lanczos"` (Lanczos-3, recommended for ground images) or `"bilinear"`.
 - `device`: override global device for this call (`"cpu"`, `"gpu"`, `"gpu:0"`, etc.).
 
 ### `subtract_zogy(science, reference, *, calibration=None, position_error=0.03, part=512, psfs=(None, None), interpolation="lanczos") -> ZogyDifference`
 Runs tiled ZOGY subtraction on CPU.
+
 - `position_error`: per-axis astrometric uncertainty in pixels (enters `corrected_score`).
 - `part`: tile side length in pixels for locally varying noise/PSF filters.
 - `psfs`: `(science_psfs, reference_psfs)` where each entry is either `None` (use `Exposure.psf`) or a 4D `(rows, cols, side, side)` array of spatially varying PSF stamps.
 
 ### `find_transients(difference, psf, *, threshold=5.0) -> structured ndarray`
 Detects positive and negative point-source peaks in a single `Difference` or `ZogyDifference` above `threshold`σ. Returns a structured NumPy array with dtype `FOUND`:
+
 - `y`, `x` (`float64`): sub-pixel coordinates (0 at center of first pixel).
 - `flux`, `error` (`float64`): matched-filter flux and 1σ error in science counts.
 - `misfit` (`float64`): fractional non-PSF residual (`~0` for stars, `~1` for cosmic rays/dipoles/trails).
@@ -79,20 +84,20 @@ Inspects the pre-subtraction images at every detection in `found`. Returns struc
 ### `Difference` (returned by `subtract`)
 - **Attributes**: `image`, `variance`, `science` (`float32` 2D arrays), `fitted` (`int`), `changed` (`int`).
 - **Methods**:
-  - `psf(science_psf) -> ndarray[float64]`: effective PSF in the decorrelated difference.
-  - `reference_share(science_psf) -> float`: fraction of flux variance coming from the reference.
-  - `residual(sources) -> float | None`: global bright-source residual fraction (`< 0.1` good).
-  - `residuals(sources, parts=4) -> ndarray[float64]`: `parts × parts` local residual grid.
-  - `scale_at(y, x) -> float`, `background_at(y, x) -> float`, `kernel_at(y, x) -> ndarray[float64]`.
+    - `psf(science_psf) -> ndarray[float64]`: effective PSF in the decorrelated difference.
+    - `reference_share(science_psf) -> float`: fraction of flux variance coming from the reference.
+    - `residual(sources) -> float | None`: global bright-source residual fraction (`< 0.1` good).
+    - `residuals(sources, parts=4) -> ndarray[float64]`: `parts × parts` local residual grid.
+    - `scale_at(y, x) -> float`, `background_at(y, x) -> float`, `kernel_at(y, x) -> ndarray[float64]`.
 
 ### `ZogyDifference` (returned by `subtract_zogy`)
 - **Attributes**: `image`, `variance`, `science`, `flux`, `error`, `corrected_score`, `covered` (`float32` 2D arrays), `fitted` (`int`), `changed` (`int`), `scale` (`float`), `background` (`float`), `shift` (`(dy, dx)`).
 - **Methods**:
-  - `psf(science_psf, position=None) -> ndarray[float64]`
-  - `reference_share(science_psf, position=None) -> float`
-  - `flux_at(y, x) -> (flux, error) | None`
-  - `score() -> ndarray[float32]` (uncorrected score $S$)
-  - `residual(sources) -> float | None`, `residuals(sources, parts=4) -> ndarray[float64]`
+    - `psf(science_psf, position=None) -> ndarray[float64]`
+    - `reference_share(science_psf, position=None) -> float`
+    - `flux_at(y, x) -> (flux, error) | None`
+    - `score() -> ndarray[float32]` (uncorrected score $S$)
+    - `residual(sources) -> float | None`, `residuals(sources, parts=4) -> ndarray[float64]`
 
 ### `Stack(layers, header=None, shape=None, clip=4.0)`
 Combines multiple `Layer` objects sharing the same reference into inverse-variance-weighted `flux`, `error`, and `used` arrays (`clip=None` disables ≥3-layer outlier rejection). Call `stack.find_transients(threshold=5.0)` to extract transients across the stack.
@@ -102,9 +107,9 @@ Combines multiple `Layer` objects sharing the same reference into inverse-varian
 ## Exceptions (`skydiff.errors`)
 
 - `SkydiffError` — base class for all package errors.
-  - `InputError` — invalid shapes, WCS headers, or parameters.
-  - `FitError` — singular matrix, insufficient weights, or non-convergence.
-  - `GpuError` — CUDA runtime/device failure.
+    - `InputError` — invalid shapes, WCS headers, or parameters.
+    - `FitError` — singular matrix, insufficient weights, or non-convergence.
+    - `GpuError` — CUDA runtime/device failure.
 
 ---
 

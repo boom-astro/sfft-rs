@@ -68,6 +68,7 @@ pytest
 ## 4. Determinism & Reproducibility
 
 `skydiff`, `forced-phot`, and `skydiff-alerts` are designed and tested to produce **bit-identical outputs across thread counts**:
+
 - Parallel reductions in `Psf::from_stars` / `Psf::without_neighbours` (`phot/src/psf.rs`), `Scene::new` (`alerts/src/scene.rs`), SFFT normal-equation assembly (`src/solver.rs`), and GPU reductions (`cuda/sfft.cu`) use fixed chunking and deterministic merge order independent of `RAYON_NUM_THREADS`.
 - Unit tests (`from_stars_is_independent_of_thread_count`, `scene_is_identical_across_thread_counts`) explicitly assert byte-for-byte equality across varying Rayon pool sizes.
 - Control thread count explicitly via `RAYON_NUM_THREADS=N` when running multiple workers per host.

@@ -27,9 +27,9 @@
 - **Files**: Level-2b single-detector calibrated FITS (`*_cal.fits`, in MJy/sr). MIRI is not supported.
 - **Detectors**: Numbered `1–5` for `NRCA1–4`, `NRCALONG` and `6–10` for `NRCB1–4`, `NRCBLONG`.
 - **Preprocessing**:
-  - Masks `BAD` (`DQ & 1`) and marks `SUSPECT` (`DQ & 6`, jump/saturated ramp pixels).
-  - Removes 1/f readout stripes along rows (`READ = 512` amplifier strips, rejecting pixels >2.5σ above sky or >5σ dark).
-  - Masks 8-direction diffraction spikes (`30°` hex mirror + `0°/180°` strut) and halos.
+    - Masks `BAD` (`DQ & 1`) and marks `SUSPECT` (`DQ & 6`, jump/saturated ramp pixels).
+    - Removes 1/f readout stripes along rows (`READ = 512` amplifier strips, rejecting pixels >2.5σ above sky or >5σ dark).
+    - Masks 8-direction diffraction spikes (`30°` hex mirror + `0°/180°` strut) and halos.
 - **PSF**: Uses bundled [STPSF](https://stpsf.readthedocs.io) templates (`phot/psf/jwst.gz`) per detector and filter, refined by up to 10% from available field stars (since high-latitude JWST fields often have fewer than 12 bright stars).
 - **Zero point**: Total flux (all light, AB nJy) from STPSF normalization.
 - **Alert pipeline**: Supported via `--telescope jwst` (default Kafka topic `jwst_alerts`). Uses the Roman-trained model (`roman-4`), pulls references across all programs, filters `FULL` subarray and `FIXED` targets (resolving pupil-wheel narrow/medium filters), and leaves Roman-specific `diaObject` band statistics and `plan`/`pass`/`segment` fields `null`. Where only two references cover a pixel and disagree, the science image breaks the tie (`dark_defects = true`) to handle dark bad pixels. `stack` is Roman-only.
