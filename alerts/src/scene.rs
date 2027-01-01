@@ -18,6 +18,8 @@ const STEP: usize = 16;
 /// How much the sky is held to what a PSF can show, relative to a pixel of one image.
 const HOLD: f32 = 1e-3;
 const ITERATIONS: usize = 30;
+/// The most images that the bits of `Scene::holes` can tell apart.
+pub const MOST_IMAGES: usize = 32;
 /// A pixel is left out if it is this many times its noise away from what a PSF can make
 /// of the other images: up to this many times more or less light than around it.
 const CLIP: f32 = 5.0;
@@ -174,7 +176,7 @@ fn clean(shape: (usize, usize), images: &mut [Earlier], dark: f32, judge: Option
     if images.len() < 2 {
         return;
     }
-    assert!(images.len() <= 32, "holes mask supports at most 32 images");
+    assert!(images.len() <= MOST_IMAGES);
     let (ny, nx) = shape;
     let moved: Vec<Array2<f32>> = images
         .iter()
@@ -525,7 +527,7 @@ impl TileWork {
             for x in 0..w {
                 let d = around(&self.squares.count, y, x);
                 out.depth[[y, x]] = d;
-                out.weight[[y, x]] = d * typical;
+                out.weight[[y, x]] = around(&self.squares.shares, y, x) * typical;
                 out.misfit[[y, x]] = around(&self.misfit, y, x) / d.max(0.1);
             }
         }
@@ -658,6 +660,7 @@ struct Squares {
     pairs: Vec<f32>,
     target: Vec<f32>,
     count: Vec<f32>,
+    shares: Vec<f32>,
 }
 
 fn node(y: usize, x: usize) -> usize {
@@ -831,6 +834,7 @@ impl Squares {
             pairs: vec![0.0; SIDE * NEAR.len() * PAIR_STRIDE],
             target: vec![0.0; NODES],
             count: vec![0.0; NODES],
+            shares: vec![0.0; NODES],
         }
     }
 
@@ -838,6 +842,7 @@ impl Squares {
         self.pairs.fill(0.0);
         self.target.fill(0.0);
         self.count.fill(0.0);
+        self.shares.fill(0.0);
     }
 
     #[inline(always)]
@@ -845,6 +850,7 @@ impl Squares {
         assert!(
             self.pairs.len() >= SIDE * NEAR.len() * PAIR_STRIDE
                 && self.count.len() >= NODES
+                && self.shares.len() >= NODES
                 && self.target.len() >= NODES
         );
         for s in samples {
@@ -869,13 +875,16 @@ impl Squares {
         let tv = tw * s.value;
 
         for (j, &wyj) in wy.iter().enumerate() {
-            let c_row = times * s.share * wyj;
+            let c_row = times * wyj;
+            let s_row = c_row * s.share;
             let t_row = tv * wyj;
             let base = node0 + j * STRIDE;
             let cnt = &mut self.count[base..base + 4];
+            let shr = &mut self.shares[base..base + 4];
             let tgt = &mut self.target[base..base + 4];
             for k in 0..4 {
                 cnt[k] += c_row * wx[k];
+                shr[k] += s_row * wx[k];
                 tgt[k] += t_row * wx[k];
             }
         }
@@ -1507,12 +1516,12 @@ mod tests {
                 })
                 .collect();
             let scene = Scene::new(SHAPE, &mut images, &likeness(), None);
-            (scene.light[[90, 90]], scene.depth[at])
+            (scene.light[[90, 90]], scene.weight[at], scene.depth[at])
         };
-        let (light, depth) = left(true);
+        let (light, weight, depth) = left(true);
         assert!(
-            light.abs() < 0.1 && (6.5..7.9).contains(&depth),
-            "{light} {depth}"
+            light.abs() < 0.1 && (6.5..7.9).contains(&weight) && depth > 7.9,
+            "{light} {weight} {depth}"
         );
         assert!(left(false).0 < -2.0);
     }

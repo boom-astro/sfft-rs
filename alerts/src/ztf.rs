@@ -2,8 +2,8 @@
 //! (`mskimg`), and the reference image (`refimg`) of its field, filter and quadrant.
 
 use std::collections::HashSet;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::time::UNIX_EPOCH;
 
 use skydiff::{Fits, Header, Wcs};
 
@@ -21,8 +21,8 @@ pub(crate) fn reference(name: &str) -> Option<String> {
     Some(format!("ztf_{field}_{filter}_{ccd}_{quadrant}_refimg.fits"))
 }
 
-/// The exposures in a folder that are newer than a date (MJD), with their masks, but those
-/// in `seen`, to which it adds them.
+/// The exposures that a folder has with their masks and references since a date (MJD), but
+/// those in `seen`, to which it adds them.
 pub(crate) fn search(
     folder: &Path,
     since: f64,
@@ -35,11 +35,18 @@ pub(crate) fn search(
         let Some(name) = name.strip_suffix(Telescope::Ztf.ending()) else {
             continue;
         };
-        if seen.contains(name) || !folder.join(format!("{name}_mskimg.fits")).exists() {
+        if seen.contains(name) {
             continue;
         }
-        let age = file.metadata()?.modified()?.duration_since(UNIX_EPOCH);
-        let filed = UNIX + age.map_or(0.0, |age| age.as_secs_f64() / 86_400.0);
+        let Some(reference) = reference(name) else {
+            continue;
+        };
+        let mask = folder.join(format!("{name}_mskimg.fits"));
+        let parts = [file.path(), mask, folder.join(reference)];
+        let parts: Option<Vec<f64>> = parts.iter().map(|part| arrival(part)).collect();
+        let Some(filed) = parts.map(|parts| parts.into_iter().fold(0.0, f64::max)) else {
+            continue;
+        };
         if filed < since {
             continue;
         }
@@ -47,6 +54,12 @@ pub(crate) fn search(
         found.extend(known(name, &file.path(), filed));
     }
     Ok(found)
+}
+
+/// When a file was put where it is (MJD). Copies can keep an older date of modification.
+fn arrival(path: &Path) -> Option<f64> {
+    let about = path.symlink_metadata().ok()?;
+    Some(UNIX + about.ctime() as f64 / 86_400.0)
 }
 
 /// `None` if the file is no whole exposure.
