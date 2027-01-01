@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use skydiff::Mapping;
 
 use crate::blend::Blend;
+use crate::leftover::Spiky;
 use crate::points::{self, Change, Frame};
 use crate::polish::Missed;
 use crate::sample::chosen;
@@ -23,7 +24,7 @@ const STEADY: f64 = 0.15;
 /// With this many stars in both images, some must tell the scale if both are sharp.
 const MANY: usize = 25;
 /// The median of the square of a normal value.
-const MEDIAN: f32 = 0.454_936;
+pub(crate) const MEDIAN: f32 = 0.454_936;
 /// The coordinates of images whose stars scatter less, in arcseconds, agree with each other.
 const PLACED: f64 = 0.05;
 /// A reference gives an image its coordinates if its stars tell them this well, in pixels, in
@@ -89,6 +90,8 @@ pub struct Subtraction<'a> {
     /// What a star looks like in each.
     shapes: Vec<Shape>,
     placed: Option<Placed>,
+    /// The spikes of its stars, unless it is crowded.
+    spikes: Option<Spiky>,
 }
 
 /// A new image less its references.
@@ -117,6 +120,8 @@ pub struct Subtracted {
     pub weights: Vec<f32>,
     /// Better coordinates of the new image, if its own are poor.
     pub placed: Option<Placed>,
+    /// Where spikes of bright stars are left.
+    pub spikes: Option<Array2<bool>>,
 }
 
 impl<'a> Subtraction<'a> {
@@ -140,6 +145,7 @@ impl<'a> Subtraction<'a> {
             references: Vec::new(),
             shapes: Vec::new(),
             placed: None,
+            spikes: Spiky::find(science),
         }
     }
 
@@ -205,6 +211,9 @@ impl<'a> Subtraction<'a> {
             back,
         });
         self.shapes.push(shape);
+        if let (Some(spikes), Some(added)) = (&mut self.spikes, self.references.last()) {
+            spikes.add(reference, added);
+        }
         Ok(Quality {
             expected,
             found,
@@ -271,6 +280,7 @@ impl<'a> Subtraction<'a> {
         Zip::from(&mut variance)
             .and(&scene.weight)
             .par_for_each(|v, weight| *v += shared / weight);
+        let spikes = self.spikes.map(|spikes| spikes.left(&image, &variance));
         let inexact = inexact(&image, &variance, &change, science.fit.view());
         // Where stars crowd, what they leave also comes from those that nobody can tell apart.
         let left = science
@@ -291,6 +301,7 @@ impl<'a> Subtraction<'a> {
                     *doubt = own / *v;
                 }
             });
+        let spikes = spikes.map(|left| left.add_to(&mut variance, &mut doubt));
         let inexact = inexact * (more.0[more.0.len() / 2].1 / 2.0).exp();
         Ok(Subtracted {
             image,
@@ -304,6 +315,7 @@ impl<'a> Subtraction<'a> {
             holes: scene.holes,
             weights,
             placed: self.placed,
+            spikes,
         })
     }
 }

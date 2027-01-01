@@ -18,6 +18,7 @@ mod find;
 mod fits;
 mod healpix;
 mod kafka;
+mod leftover;
 mod look;
 mod measure;
 mod name;

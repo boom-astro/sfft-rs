@@ -12,7 +12,7 @@ use alerts::{
 use apache_avro::types::Value;
 use common::Random;
 use ndarray::Array2;
-use phot::{Camera, Exposure, Image, Light, Noise, Wcs};
+use phot::{Camera, Exposure, Image, Light, Noise, Spikes, Wcs};
 use serde_json::json;
 use skydiff::{Fits, Header, Interpolation};
 
@@ -344,6 +344,42 @@ fn alerts_of_jwst_have_the_same_schema() {
         &Value::String(name.into())
     );
     std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn what_spikes_leave_is_no_source() {
+    let mut random = Random(8);
+    // Between the rows of sources.
+    let row = 5.0 * 48.0 + 5.0;
+    let star = ([row, 250.0], 200_000.0, 2.5);
+    let earlier = [field().as_slice(), &[star]].concat();
+    let spike = (20..120).filter(|i| (i - 50_i32).abs() > 2).map(|i| {
+        let flux = 1000.0 * random.uniform();
+        ([row, 5.0 * f64::from(i)], flux, 1.0)
+    });
+    let at = [row, 332.0];
+    let new = (at, 20_000.0, WIDTH);
+    let now: Vec<Source> = earlier.iter().copied().chain(spike).chain([new]).collect();
+    let mut science = exposure(&now, [0.0; 2], 61_375.0, 95);
+    let found = |science: &Exposure| {
+        let name = "r0104903003001001002_0001_wfi07_f158";
+        let pack = pack(science, &earlier, name, &model());
+        let on = |c: &[f64; 2]| (c[0] - row).abs() < 3.0 && (c[1] - star.0[1]).abs() > 16.0;
+        let all = pack.header.candidates.iter().map(|c| c.at);
+        all.filter(on).collect::<Vec<_>>()
+    };
+    assert!(found(&science).len() > 20);
+    science.camera.spikes = Some(Spikes {
+        directions: &[0.0, 180.0],
+        loose: 0.0,
+        between: 12.0,
+        least: 2,
+        fades: false,
+        halo: false,
+    });
+    let left = found(&science);
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert!((left[0][1] - at[1]).abs() < 0.3, "{left:?}");
 }
 
 #[test]
