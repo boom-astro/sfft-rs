@@ -71,7 +71,8 @@ pub fn open(path: &Path) -> Result<Image, Error> {
     });
     let suspect = flags.mapv(|flags| flags & HARMLESS != 0);
     // Short series of reads come without a search for jumps.
-    let rays_marked = flags.iter().any(|flags| flags & JUMP != 0);
+    let rays = flags.mapv(|flags| flags & JUMP != 0);
+    let rays_marked = rays.iter().any(|ray| *ray);
     drop(flags);
     let error: Array2<f32> = file.image(roman.at("err")?)?;
     if error.dim() != data.dim() {
@@ -92,6 +93,7 @@ pub fn open(path: &Path) -> Result<Image, Error> {
         data,
         suspect: Some(suspect),
         rays_marked,
+        rays: Some(rays),
         // Without a fit to stars, the coordinates are those of the pointing.
         scatter: Some(scatter.filter(|v| v.is_finite()).unwrap_or(f64::MAX)),
         noise: Noise::Error(error),
