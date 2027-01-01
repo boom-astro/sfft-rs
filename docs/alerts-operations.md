@@ -89,9 +89,9 @@ Because `measure` jobs are completely independent, large backlogs can be fanned 
    mkdir -p packs logs
    ```
 2. Submit with [`alerts/osg/measure.sub`](https://github.com/boom-astro/skydiff/blob/main/alerts/osg/measure.sub) and [`alerts/osg/measure.sh`](https://github.com/boom-astro/skydiff/blob/main/alerts/osg/measure.sh):
-   - Uses `/cvmfs/singularity.opensciencegrid.org/boom-astro/skydiff:latest` (synced from `ghcr.io/boom-astro/skydiff`).
-   - Requests `4` CPUs (`RAYON_NUM_THREADS=4`), `4 GB` RAM, `8 GB` scratch disk, downloads images from MAST inside the job, writes `packs/$(name).pack`, and removes scratch images on exit.
-   - Retries up to 3 times on transient archive/network failures (`max_retries = 3`).
+    - Uses `/cvmfs/singularity.opensciencegrid.org/boom-astro/skydiff:latest` (synced from `ghcr.io/boom-astro/skydiff`).
+    - Requests `4` CPUs (`RAYON_NUM_THREADS=4`), `4 GB` RAM, `8 GB` scratch disk, downloads images from MAST inside the job, writes `packs/$(name).pack`, and removes scratch images on exit.
+    - Retries up to 3 times on transient archive/network failures (`max_retries = 3`).
 3. Link packs locally or sharded by sky region (`images` + `link --part N --within ...`), then emit alerts with `alerts`.
 
 ---

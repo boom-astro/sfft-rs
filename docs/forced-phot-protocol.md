@@ -40,6 +40,7 @@ Reads and extracts a cutout around `(RA, DEC)`, subtracts sky, estimates the PSF
 ```json
 {"image":"bad_image.fits","error":"it is in ZTF_r, and the others in ZTF_g"}
 ```
+
 - Failed `exposure` entries are recorded and re-reported in `left_out` when `measure` runs.
 - Failed `template` entries are reported in the immediate JSON error line and ignored.
 
