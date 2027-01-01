@@ -1313,73 +1313,52 @@ impl SystemPart {
             .as_slice()
             .expect("contiguous stamp variance");
 
-        if interior {
-            // Every integer pixel in the stamp shares the same fractional node position.
+        // Interior stamps share one fractional node offset across every integer pixel.
+        let fixed = interior.then(|| {
             let (ry0, rx0) = (ny0 as usize - 1, nx0 as usize - 1);
             let (wy, wx) = (spline(ny0 - ny0.floor()), spline(nx0 - nx0.floor()));
             let wx_rows = [0, 1, 2, 3].map(|ix| [0, 1, 2, 3].map(|jx| wx[ix] * wx[jx]));
-            for y in rows.clone() {
-                let ry = ry0 + (y - rows.start) * fine;
-                let row_off = y * nx_s;
-                for x in cols.clone() {
-                    let idx = row_off + x;
-                    let data = data_slice[idx];
-                    if data.is_nan() {
-                        continue;
-                    }
-                    let (value, m) = (data * inv_flux, model[idx]);
-                    let error2 = var_slice[idx] * inv_flux2 + (VARIATION * m).powi(2);
-                    if clip
-                        && (value - m).powi(2) > OUTLIER * OUTLIER * (error2 + (0.1 * m).powi(2))
-                    {
-                        continue;
-                    }
-                    let rx = rx0 + (x - cols.start) * fine;
-                    add_upper_pixel(
-                        &mut self.upper,
-                        &mut self.right,
-                        side,
-                        ry,
-                        rx,
-                        &wy,
-                        &wx,
-                        &wx_rows,
-                        value,
-                        1.0 / error2,
-                    );
+            (ry0, rx0, wy, wx, wx_rows)
+        });
+
+        for y in rows.clone() {
+            let row_off = y * nx_s;
+            for x in cols.clone() {
+                let idx = row_off + x;
+                let data = data_slice[idx];
+                if data.is_nan() {
+                    continue;
                 }
-            }
-        } else {
-            for y in rows {
-                let row_off = y * nx_s;
-                for x in cols.clone() {
-                    let idx = row_off + x;
-                    let data = data_slice[idx];
-                    if data.is_nan() {
-                        continue;
-                    }
-                    let (value, m) = (data * inv_flux, model[idx]);
-                    let error2 = var_slice[idx] * inv_flux2 + (VARIATION * m).powi(2);
-                    if clip
-                        && (value - m).powi(2) > OUTLIER * OUTLIER * (error2 + (0.1 * m).powi(2))
-                    {
-                        continue;
-                    }
+                let (value, m) = (data * inv_flux, model[idx]);
+                let error2 = var_slice[idx] * inv_flux2 + (VARIATION * m).powi(2);
+                if clip && (value - m).powi(2) > OUTLIER * OUTLIER * (error2 + (0.1 * m).powi(2)) {
+                    continue;
+                }
+                let (ry, rx, wy, wx, wx_rows) = if let Some((ry0, rx0, wy, wx, wx_rows)) = fixed {
+                    (
+                        ry0 + (y - rows.start) * fine,
+                        rx0 + (x - cols.start) * fine,
+                        wy,
+                        wx,
+                        wx_rows,
+                    )
+                } else {
                     let ([ry, rx], [wy, wx]) = self.grid.weights(stamp.offset((y, x)), spline);
                     let wx_rows = [0, 1, 2, 3].map(|ix| [0, 1, 2, 3].map(|jx| wx[ix] * wx[jx]));
-                    add_upper_pixel(
-                        &mut self.upper,
-                        &mut self.right,
-                        side,
-                        ry,
-                        rx,
-                        &wy,
-                        &wx,
-                        &wx_rows,
-                        value,
-                        1.0 / error2,
-                    );
-                }
+                    (ry, rx, wy, wx, wx_rows)
+                };
+                add_upper_pixel(
+                    &mut self.upper,
+                    &mut self.right,
+                    side,
+                    ry,
+                    rx,
+                    &wy,
+                    &wx,
+                    &wx_rows,
+                    value,
+                    1.0 / error2,
+                );
             }
         }
     }
@@ -2040,15 +2019,28 @@ mod tests {
             middle: [0.0; 2],
         };
         let mut noise = Noise(88_172_645_463_325_252);
-        let mut system = System::new(grid);
         let reach = REACH as i32;
-        for (star, y, x) in (0..2)
+        let samples: Vec<([f64; 2], f64)> = (0..2)
             .flat_map(|s| (-reach..=reach).map(move |y| (s, y)))
             .flat_map(|(s, y)| (-reach..=reach).map(move |x| (s, y, x)))
-        {
-            let offset = [y, x].map(|v| f64::from(v) + 0.4 * f64::from(star));
-            system.add_pixel(offset, truth(offset) + 0.01 * noise.normal(), 1e4);
-        }
+            .map(|(star, y, x)| {
+                let offset = [y, x].map(|v| f64::from(v) + 0.4 * f64::from(star));
+                (offset, truth(offset) + 0.01 * noise.normal())
+            })
+            .collect();
+        let dummy = [Stamp {
+            first: [0, 0],
+            data: Array2::zeros((1, 1)),
+            variance: Array2::ones((1, 1)),
+            center: [0.0, 0.0],
+            flux: 1.0,
+        }];
+        let mut pool = SystemPool::new(grid, dummy.len());
+        let system = pool.build(&dummy, |local, _| {
+            for &(offset, val) in &samples {
+                local.add_pixel(offset, val, 1e4);
+            }
+        });
         system.add_smoothness(&psf.brightness());
         let from_psf = system.solve(&psf.nodes);
         let from_zero = system.solve(&Array2::zeros(psf.nodes.dim()));
@@ -2218,5 +2210,236 @@ mod tests {
             })
         };
         assert_eq!(clean(2).nodes, clean(6).nodes);
+    }
+
+    #[test]
+    fn eval_box_matches_pointwise_inside_and_at_edge() {
+        let grid = Grid::new(1.0);
+        let psf = Psf {
+            grid,
+            nodes: Array2::from_shape_fn((grid.side(), grid.side()), |(y, x)| {
+                let d = grid.distance((y, x));
+                0.25 / (1.0 + d * d).powf(1.8)
+                    + 1e-3 * ((y as f64 * 0.3).sin() + (x as f64 * 0.2).cos())
+            }),
+            middle: [0.0; 2],
+        };
+        let side = grid.stamp();
+        let reach = psf.reach() as f64;
+        let mut scratch = EvalScratch::default();
+        // Interior center (all pixels inside grid) and shifted centers hitting grid edges.
+        for center in [
+            [reach + 0.27, reach - 0.31],
+            [reach + 1.35, reach - 1.42],
+            [2.4, side as f64 - 2.6],
+        ] {
+            let rows = active_span(center[0], reach, side);
+            let cols = active_span(center[1], reach, side);
+            let mut got_val = vec![f64::NAN; side * side];
+            psf.eval_box(
+                center,
+                rows.clone(),
+                cols.clone(),
+                &mut scratch,
+                |y, x, v| {
+                    got_val[y * side + x] = v;
+                },
+            );
+            let mut got_slope = vec![(f64::NAN, [f64::NAN; 2]); side * side];
+            psf.eval_box_and_slope(
+                center,
+                rows.clone(),
+                cols.clone(),
+                &mut scratch,
+                |y, x, v, s| {
+                    got_slope[y * side + x] = (v, s);
+                },
+            );
+            for y in rows {
+                for x in cols.clone() {
+                    let off = [y as f64 - center[0], x as f64 - center[1]];
+                    let exp_v = psf.value(off);
+                    let (exp_vs, exp_s) = psf.value_and_slope(off);
+                    let idx = y * side + x;
+                    assert!((got_val[idx] - exp_v).abs() < 1e-14);
+                    assert!((got_slope[idx].0 - exp_vs).abs() < 1e-14);
+                    assert!((got_slope[idx].1[0] - exp_s[0]).abs() < 1e-14);
+                    assert!((got_slope[idx].1[1] - exp_s[1]).abs() < 1e-14);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn build_normal_equations_matches_direct_sums() {
+        let side = 15usize;
+        let npix = side * side;
+        let mut noise = Noise(98_765_432_109_876);
+        let sw: Vec<f64> = (0..npix).map(|_| 0.5 + noise.uniform()).collect();
+        let sw_v: Vec<f64> = (0..npix).map(|_| noise.normal()).collect();
+        // Three overlapping sources (including one zero-flux) plus one disjoint source,
+        // with odd widths to cover the 4-lane remainder path.
+        let boxes = [
+            [1, 9, 2, 11],
+            [4, 13, 5, 14],
+            [2, 10, 4, 13],
+            [11, 15, 0, 5],
+        ];
+        let flux = [120.0, 0.0, 85.0, 40.0];
+        let m = boxes.len();
+
+        for with_shifts in [false, true] {
+            let n = if with_shifts { 1 + 3 * m } else { 1 + m };
+            let stride = if with_shifts { 3 } else { 1 };
+            let mut basis = vec![0.0; m * stride * npix];
+            for (i, &[y0, y1, x0, x1]) in boxes.iter().enumerate() {
+                for comp in 0..stride {
+                    if comp > 0 && flux[i] == 0.0 {
+                        continue;
+                    }
+                    let dst = &mut basis[(i * stride + comp) * npix..][..npix];
+                    for y in y0..y1 {
+                        for x in x0..x1 {
+                            dst[y * side + x] = noise.normal();
+                        }
+                    }
+                }
+            }
+
+            let mut a = vec![0.0; n * n];
+            let mut b = vec![0.0; n];
+            build_normal_equations(
+                &basis,
+                &sw,
+                &sw_v,
+                &boxes,
+                &flux,
+                with_shifts,
+                side,
+                &mut a,
+                &mut b,
+            );
+
+            // Assemble dense design matrix columns directly and compare lower triangle and RHS.
+            let mut cols: Vec<Vec<f64>> = vec![vec![0.0; npix]; n];
+            cols[0] = sw.clone();
+            for i in 0..m {
+                cols[1 + i] = basis[(i * stride) * npix..][..npix].to_vec();
+                if with_shifts && flux[i] != 0.0 {
+                    cols[1 + m + 2 * i] = basis[(i * stride + 1) * npix..][..npix].to_vec();
+                    cols[2 + m + 2 * i] = basis[(i * stride + 2) * npix..][..npix].to_vec();
+                }
+            }
+            for r in 0..n {
+                let exp_b: f64 = cols[r].iter().zip(&sw_v).map(|(x, y)| x * y).sum();
+                assert!(
+                    (b[r] - exp_b).abs() < 1e-12,
+                    "b[{r}] with_shifts={with_shifts}"
+                );
+                for c in 0..=r {
+                    let exp_a: f64 = cols[r].iter().zip(&cols[c]).map(|(x, y)| x * y).sum();
+                    assert!(
+                        (a[r * n + c] - exp_a).abs() < 1e-12,
+                        "a[{r},{c}] with_shifts={with_shifts}: got {} exp {}",
+                        a[r * n + c],
+                        exp_a
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn system_pool_refined_matches_direct_pixel_sums() {
+        let grid = Grid::new(1.0);
+        let psf = Psf {
+            grid,
+            nodes: Array2::from_shape_fn((grid.side(), grid.side()), |node| {
+                0.2 / (1.0 + grid.distance(node).powi(2)).powf(2.0) + 1e-4
+            }),
+            middle: [0.0; 2],
+        };
+        let reach_lim = psf.reach() as f64;
+        let side = grid.stamp();
+        let mut noise = Noise(55_443_322_110_099);
+        // Build enough stamps to span multiple parallel chunks, mixing interior and edge centers.
+        let stamps: Vec<Stamp> = (0..20)
+            .map(|k| {
+                let shift = if k % 4 == 0 {
+                    [1.35, -1.25] // hits grid boundary
+                } else {
+                    [0.4 * noise.uniform() - 0.2, 0.4 * noise.uniform() - 0.2]
+                };
+                let center = [reach_lim + shift[0], reach_lim + shift[1]];
+                let flux = 800.0 + 100.0 * (k as f64);
+                let mut data = Array2::from_shape_fn((side, side), |(y, x)| {
+                    flux * psf.value([y as f64 - center[0], x as f64 - center[1]])
+                        + 2.0 * noise.normal()
+                });
+                let variance = Array2::from_elem((side, side), 4.0);
+                // Inject a NaN and a bright outlier to test masking and clipping.
+                data[[side / 2, side / 2 + 1]] = f64::NAN;
+                data[[side / 2 - 1, side / 2]] += 500.0;
+                Stamp {
+                    first: [0, 0],
+                    data,
+                    variance,
+                    center,
+                    flux,
+                }
+            })
+            .collect();
+
+        for clip in [false, true] {
+            let mut pool = SystemPool::new(grid, stamps.len());
+            let fast = pool.build(&stamps, |local, stamp| {
+                local.add_stamp_refined(&psf, stamp, clip, reach_lim);
+            });
+            let mut direct = System::new(grid);
+            for stamp in &stamps {
+                for ((y, x), &data) in stamp.data.indexed_iter() {
+                    if data.is_nan() {
+                        continue;
+                    }
+                    let offset = stamp.offset((y, x));
+                    if offset.iter().any(|v| v.abs() > reach_lim) {
+                        continue;
+                    }
+                    let value = data / stamp.flux;
+                    let model = psf.value(offset);
+                    let error2 =
+                        stamp.variance[[y, x]] / stamp.flux.powi(2) + (VARIATION * model).powi(2);
+                    if clip
+                        && (value - model).powi(2)
+                            > OUTLIER * OUTLIER * (error2 + (0.1 * model).powi(2))
+                    {
+                        continue;
+                    }
+                    direct.add_pixel(offset, value, 1.0 / error2);
+                }
+            }
+            let max_rhs = direct
+                .right
+                .iter()
+                .zip(&fast.right)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            let max_mat = direct
+                .matrix
+                .iter()
+                .flatten()
+                .zip(fast.matrix.iter().flatten())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            let scale_rhs = direct.right.iter().map(|v| v.abs()).fold(1.0_f64, f64::max);
+            let scale_mat = direct
+                .matrix
+                .iter()
+                .flatten()
+                .map(|v| v.abs())
+                .fold(1.0_f64, f64::max);
+            assert!(max_rhs < 1e-12 * scale_rhs, "clip={clip} max_rhs={max_rhs}");
+            assert!(max_mat < 1e-12 * scale_mat, "clip={clip} max_mat={max_mat}");
+        }
     }
 }
