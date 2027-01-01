@@ -150,9 +150,9 @@ fn dark(images: &[Earlier]) -> f32 {
     images.iter().map(of).fold(0.0, f32::min)
 }
 
-/// Median of up to 32 finite values using a small stack buffer; falls back to `select_nth` for more.
+/// Lower median of up to 33 finite values using a small stack buffer.
 #[inline]
-fn fast_lower_median(buf: &mut [f32; 32], n: usize) -> f32 {
+fn fast_lower_median(buf: &mut [f32; 33], n: usize) -> f32 {
     let k = (n - 1) / 2;
     for i in 1..n {
         let key = buf[i];
@@ -171,6 +171,7 @@ fn clean(shape: (usize, usize), images: &mut [Earlier], dark: f32, judge: Option
     if images.len() < 2 {
         return;
     }
+    assert!(images.len() <= 32, "holes mask supports at most 32 images");
     let (ny, nx) = shape;
     let moved: Vec<Array2<f32>> = images
         .iter()
@@ -180,63 +181,42 @@ fn clean(shape: (usize, usize), images: &mut [Earlier], dark: f32, judge: Option
         })
         .collect();
     let mut median = Array2::from_elem(shape, f32::NAN);
-    let judge_slice = judge.as_ref().and_then(|j| j.as_slice());
     let moved_slices: Vec<&[f32]> = moved
         .iter()
         .map(|m| m.as_slice().expect("contiguous moved"))
         .collect();
-    let rows = median.axis_iter_mut(ndarray::Axis(0)).into_par_iter();
-    rows.enumerate()
-        .for_each_init(Vec::new, |values, (y, mut row)| {
+    median
+        .axis_iter_mut(ndarray::Axis(0))
+        .into_par_iter()
+        .enumerate()
+        .for_each(|(y, mut row)| {
             let out = row.as_slice_mut().expect("contiguous median row");
             let m_rows: Vec<&[f32]> = moved_slices
                 .iter()
                 .map(|m| &m[y * nx..(y + 1) * nx])
                 .collect();
-            let j_row = judge_slice.map(|s| &s[y * nx..(y + 1) * nx]);
-            if moved.len() < 32 {
-                let mut stack = [0.0f32; 32];
-                for x in 0..nx {
-                    let mut n = 0usize;
-                    for mr in &m_rows {
-                        let v = mr[x];
-                        if v.is_finite() {
-                            stack[n] = v;
-                            n += 1;
-                        }
-                    }
-                    if n == 2 {
-                        let jv =
-                            j_row.map_or_else(|| judge.map_or(f32::NAN, |j| j[[y, x]]), |r| r[x]);
-                        if jv.is_finite() {
-                            stack[2] = jv;
-                            n = 3;
-                        }
-                    }
-                    if n > 0 {
-                        // Of two, the fainter, as defects are bright.
-                        out[x] = fast_lower_median(&mut stack, n);
+            let mut stack = [0.0f32; 33];
+            for (x, dst) in out.iter_mut().enumerate() {
+                let mut n = 0usize;
+                for mr in &m_rows {
+                    let v = mr[x];
+                    if v.is_finite() {
+                        stack[n] = v;
+                        n += 1;
                     }
                 }
-            } else {
-                for (x, dst) in out.iter_mut().enumerate() {
-                    values.clear();
-                    for mr in &m_rows {
-                        let v = mr[x];
-                        if v.is_finite() {
-                            values.push(v);
-                        }
+                if n == 2
+                    && let Some(j) = judge
+                {
+                    let jv = j[[y, x]];
+                    if jv.is_finite() {
+                        stack[2] = jv;
+                        n = 3;
                     }
-                    if let Some(j) = judge.filter(|_| values.len() == 2) {
-                        let jv = j[[y, x]];
-                        if jv.is_finite() {
-                            values.push(jv);
-                        }
-                    }
-                    if !values.is_empty() {
-                        let k = (values.len() - 1) / 2;
-                        *dst = *values.select_nth_unstable_by(k, f32::total_cmp).1;
-                    }
+                }
+                if n > 0 {
+                    // Of two, the fainter, as defects are bright.
+                    *dst = fast_lower_median(&mut stack, n);
                 }
             }
         });
@@ -410,6 +390,35 @@ impl TileWork {
         images: &[Earlier],
         likeness: &Likeness,
         dark: f32,
+        out: TileOut<'_>,
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            #[target_feature(enable = "avx2,fma")]
+            fn wide(
+                work: &mut TileWork,
+                corner: [usize; 2],
+                images: &[Earlier],
+                likeness: &Likeness,
+                dark: f32,
+                out: TileOut<'_>,
+            ) {
+                work.solve_inner(corner, images, likeness, dark, out);
+            }
+            // SAFETY: the processor supports AVX2 and FMA.
+            unsafe { wide(self, corner, images, likeness, dark, out) };
+            return;
+        }
+        self.solve_inner(corner, images, likeness, dark, out);
+    }
+
+    #[inline(always)]
+    fn solve_inner(
+        &mut self,
+        corner: [usize; 2],
+        images: &[Earlier],
+        likeness: &Likeness,
+        dark: f32,
         mut out: TileOut<'_>,
     ) {
         let (h, w) = out.weight.dim();
@@ -436,7 +445,7 @@ impl TileWork {
         self.squares.add_all(&self.samples, 1.0);
         self.c.fill(0.0);
         self.u.fill(0.0);
-        self.squares.least(
+        self.squares.descend(
             &mut self.c,
             &mut self.u,
             CgScratch {
@@ -453,22 +462,11 @@ impl TileWork {
         self.out_samples.clear();
         self.kept_samples.clear();
         self.misfit.fill(0.0);
-        filter_outliers(
-            &self.samples,
-            &self.c,
-            dark,
-            &self.ends,
-            images,
-            corner,
-            &mut self.holes,
-            &mut self.out_samples,
-            &mut self.kept_samples,
-            &mut self.misfit,
-        );
+        self.filter_outliers(dark, images, corner);
         if !self.out_samples.is_empty() {
             out.holes.assign(&self.holes.slice(s![..h, ..w]));
             self.squares.add_all(&self.out_samples, -1.0);
-            self.squares.least(
+            self.squares.descend(
                 &mut self.c,
                 &mut self.u,
                 CgScratch {
@@ -483,7 +481,7 @@ impl TileWork {
                 false,
             );
             self.misfit.fill(0.0);
-            accumulate_misfit(&self.kept_samples, &self.c, &mut self.misfit);
+            self.accumulate_misfit();
         }
         let first = FINE * MARGIN + 1;
         const W: [f32; 3] = [1.0 / 6.0, 4.0 / 6.0, 1.0 / 6.0];
@@ -506,14 +504,9 @@ impl TileWork {
                 let r1 = &hbuf[(y + 1) % 3][..out_w];
                 let r2 = &hbuf[(y + 2) % 3][..out_w];
                 let mut out_row = out.light.row_mut(y);
-                if let Some(dst) = out_row.as_slice_mut() {
-                    for x in 0..out_w {
-                        dst[x] = W[0] * r0[x] + W[1] * r1[x] + W[2] * r2[x];
-                    }
-                } else {
-                    for x in 0..out_w {
-                        out_row[x] = W[0] * r0[x] + W[1] * r1[x] + W[2] * r2[x];
-                    }
+                let dst = out_row.as_slice_mut().expect("contiguous light row");
+                for x in 0..out_w {
+                    dst[x] = W[0] * r0[x] + W[1] * r1[x] + W[2] * r2[x];
                 }
             }
         }
@@ -531,6 +524,66 @@ impl TileWork {
                 out.depth[[y, x]] = d;
                 out.weight[[y, x]] = d * typical;
                 out.misfit[[y, x]] = around(&self.misfit, y, x) / d.max(0.1);
+            }
+        }
+    }
+
+    /// Checks each sample against the fitted sky and records outliers; while no outlier has
+    /// appeared, also spreads each kept sample's normalized squared residual into `misfit`.
+    #[inline(always)]
+    fn filter_outliers(&mut self, dark: f32, images: &[Earlier], corner: [usize; 2]) {
+        let mut img_idx = 0usize;
+        let mut track_misfit = true;
+        assert!(self.c.len() >= NODES && self.misfit.len() >= NODES);
+        for (k, &s) in self.samples.iter().enumerate() {
+            debug_assert!(usize::from(s.y) <= SIDE - 4 && usize::from(s.x) <= SIDE - 4);
+            let (wy, wx) = (spline(s.part[0]), spline(s.part[1]));
+            let light = s.eval_light(&self.c, &wy, &wx);
+            let diff = s.value - light;
+            let diff2 = diff * diff;
+            let error = s.variance + (INEXACT * (light - dark)).powi(2);
+            if diff2 > CLIP * CLIP * error {
+                while self.ends[img_idx] <= k {
+                    img_idx += 1;
+                }
+                left_out(&mut self.holes, &images[img_idx], corner, s.at(), img_idx);
+                self.out_samples.push(s);
+                track_misfit = false;
+            } else {
+                self.kept_samples.push(s);
+                if track_misfit {
+                    let norm = diff2 / s.variance;
+                    let base = s.node_idx();
+                    for (j, &wyj) in wy.iter().enumerate() {
+                        let v = norm * wyj;
+                        let dst = &mut self.misfit[base + j * STRIDE..][..4];
+                        dst[0] += v * wx[0];
+                        dst[1] += v * wx[1];
+                        dst[2] += v * wx[2];
+                        dst[3] += v * wx[3];
+                    }
+                }
+            }
+        }
+    }
+
+    /// Spreads each kept sample's normalized squared residual over its surrounding nodes.
+    #[inline(always)]
+    fn accumulate_misfit(&mut self) {
+        assert!(self.c.len() >= NODES && self.misfit.len() >= NODES);
+        for s in &self.kept_samples {
+            debug_assert!(usize::from(s.y) <= SIDE - 4 && usize::from(s.x) <= SIDE - 4);
+            let (wy, wx) = (spline(s.part[0]), spline(s.part[1]));
+            let diff = s.value - s.eval_light(&self.c, &wy, &wx);
+            let norm = (diff * diff) / s.variance;
+            let base = s.node_idx();
+            for (j, &wyj) in wy.iter().enumerate() {
+                let v = norm * wyj;
+                let dst = &mut self.misfit[base + j * STRIDE..][..4];
+                dst[0] += v * wx[0];
+                dst[1] += v * wx[1];
+                dst[2] += v * wx[2];
+                dst[3] += v * wx[3];
             }
         }
     }
@@ -761,169 +814,6 @@ impl Sample {
     }
 }
 
-/// Checks each sample against the fitted sky and records outliers; while no outlier has
-/// appeared, also spreads each kept sample's normalized squared residual into `misfit`.
-#[allow(clippy::too_many_arguments)]
-fn filter_outliers(
-    samples: &[Sample],
-    c: &[f32],
-    dark: f32,
-    ends: &[usize],
-    images: &[Earlier],
-    corner: [usize; 2],
-    holes: &mut Array2<u32>,
-    out_samples: &mut Vec<Sample>,
-    kept_samples: &mut Vec<Sample>,
-    misfit: &mut [f32],
-) {
-    #[cfg(target_arch = "x86_64")]
-    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-        #[target_feature(enable = "avx2,fma")]
-        #[allow(clippy::too_many_arguments)]
-        fn wide(
-            samples: &[Sample],
-            c: &[f32],
-            dark: f32,
-            ends: &[usize],
-            images: &[Earlier],
-            corner: [usize; 2],
-            holes: &mut Array2<u32>,
-            out_samples: &mut Vec<Sample>,
-            kept_samples: &mut Vec<Sample>,
-            misfit: &mut [f32],
-        ) {
-            filter_outliers_inner(
-                samples,
-                c,
-                dark,
-                ends,
-                images,
-                corner,
-                holes,
-                out_samples,
-                kept_samples,
-                misfit,
-            );
-        }
-        // SAFETY: the processor supports AVX2 and FMA.
-        unsafe {
-            wide(
-                samples,
-                c,
-                dark,
-                ends,
-                images,
-                corner,
-                holes,
-                out_samples,
-                kept_samples,
-                misfit,
-            )
-        };
-        return;
-    }
-    filter_outliers_inner(
-        samples,
-        c,
-        dark,
-        ends,
-        images,
-        corner,
-        holes,
-        out_samples,
-        kept_samples,
-        misfit,
-    );
-}
-
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn filter_outliers_inner(
-    samples: &[Sample],
-    c: &[f32],
-    dark: f32,
-    ends: &[usize],
-    images: &[Earlier],
-    corner: [usize; 2],
-    holes: &mut Array2<u32>,
-    out_samples: &mut Vec<Sample>,
-    kept_samples: &mut Vec<Sample>,
-    misfit: &mut [f32],
-) {
-    let mut img_idx = 0usize;
-    let mut track_misfit = true;
-    assert!(c.len() >= NODES && misfit.len() >= NODES);
-    for (k, &s) in samples.iter().enumerate() {
-        if usize::from(s.y) > SIDE - 4 || usize::from(s.x) > SIDE - 4 {
-            continue;
-        }
-        let (wy, wx) = (spline(s.part[0]), spline(s.part[1]));
-        let light = s.eval_light(c, &wy, &wx);
-        let diff = s.value - light;
-        let diff2 = diff * diff;
-        let error = s.variance + (INEXACT * (light - dark)).powi(2);
-        if diff2 > CLIP * CLIP * error {
-            while ends[img_idx] <= k {
-                img_idx += 1;
-            }
-            left_out(holes, &images[img_idx], corner, s.at(), img_idx);
-            out_samples.push(s);
-            track_misfit = false;
-        } else {
-            kept_samples.push(s);
-            if track_misfit {
-                let norm = diff2 / s.variance;
-                let base = s.node_idx();
-                for (j, &wyj) in wy.iter().enumerate() {
-                    let v = norm * wyj;
-                    let dst = &mut misfit[base + j * STRIDE..][..4];
-                    dst[0] += v * wx[0];
-                    dst[1] += v * wx[1];
-                    dst[2] += v * wx[2];
-                    dst[3] += v * wx[3];
-                }
-            }
-        }
-    }
-}
-
-/// Spreads each kept sample's normalized squared residual over its surrounding nodes.
-fn accumulate_misfit(samples: &[Sample], c: &[f32], out: &mut [f32]) {
-    #[cfg(target_arch = "x86_64")]
-    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-        #[target_feature(enable = "avx2,fma")]
-        fn wide(samples: &[Sample], c: &[f32], out: &mut [f32]) {
-            accumulate_misfit_inner(samples, c, out);
-        }
-        // SAFETY: the processor supports AVX2 and FMA.
-        unsafe { wide(samples, c, out) };
-        return;
-    }
-    accumulate_misfit_inner(samples, c, out);
-}
-
-#[inline(always)]
-fn accumulate_misfit_inner(samples: &[Sample], c: &[f32], out: &mut [f32]) {
-    assert!(c.len() >= NODES && out.len() >= NODES);
-    for s in samples {
-        if usize::from(s.y) > SIDE - 4 || usize::from(s.x) > SIDE - 4 {
-            continue;
-        }
-        let (wy, wx) = (spline(s.part[0]), spline(s.part[1]));
-        let diff = s.value - s.eval_light(c, &wy, &wx);
-        let norm = (diff * diff) / s.variance;
-        let base = s.node_idx();
-        for (j, &wyj) in wy.iter().enumerate() {
-            let v = norm * wyj;
-            let dst = &mut out[base + j * STRIDE..][..4];
-            dst[0] += v * wx[0];
-            dst[1] += v * wx[1];
-            dst[2] += v * wx[2];
-            dst[3] += v * wx[3];
-        }
-    }
-}
-
 impl Squares {
     fn new() -> Squares {
         Squares {
@@ -939,24 +829,13 @@ impl Squares {
         self.count.fill(0.0);
     }
 
+    #[inline(always)]
     fn add_all(&mut self, samples: &[Sample], times: f32) {
         assert!(
             self.pairs.len() >= SIDE * NEAR.len() * PAIR_STRIDE
                 && self.count.len() >= NODES
                 && self.target.len() >= NODES
         );
-        #[cfg(target_arch = "x86_64")]
-        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-            #[target_feature(enable = "avx2,fma")]
-            fn wide(sq: &mut Squares, samples: &[Sample], times: f32) {
-                for s in samples {
-                    sq.add_one(s, times);
-                }
-            }
-            // SAFETY: the processor supports AVX2 and FMA.
-            unsafe { wide(self, samples, times) };
-            return;
-        }
         for s in samples {
             self.add_one(s, times);
         }
@@ -971,9 +850,7 @@ impl Squares {
     #[inline(always)]
     fn add_one(&mut self, s: &Sample, times: f32) {
         let (y0, x0) = (usize::from(s.y), usize::from(s.x));
-        if y0 > SIDE - 4 || x0 > SIDE - 4 {
-            return;
-        }
+        debug_assert!(y0 <= SIDE - 4 && x0 <= SIDE - 4);
         let (wy, wx) = (spline(s.part[0]), spline(s.part[1]));
         let col = PAIR_PAD + x0;
         let node0 = (y0 + PAD) * STRIDE + PAD + x0;
@@ -1201,38 +1078,8 @@ impl Squares {
         self.times_and_dot(x, &zeros, 0.0, out);
     }
 
-    /// The coefficients of the least sum. They start from what `c` has, the likeness
-    /// times `u`.
-    fn least(
-        &self,
-        c: &mut [f32],
-        u: &mut [f32],
-        scratch: CgScratch<'_>,
-        likeness: &Likeness,
-        hold: f32,
-        start_zero: bool,
-    ) {
-        #[cfg(target_arch = "x86_64")]
-        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-            #[target_feature(enable = "avx2,fma")]
-            fn wide(
-                of: &Squares,
-                c: &mut [f32],
-                u: &mut [f32],
-                scratch: CgScratch<'_>,
-                likeness: &Likeness,
-                hold: f32,
-                start_zero: bool,
-            ) {
-                of.descend(c, u, scratch, likeness, hold, start_zero);
-            }
-            // SAFETY: the processor has these instructions.
-            return unsafe { wide(self, c, u, scratch, likeness, hold, start_zero) };
-        }
-        self.descend(c, u, scratch, likeness, hold, start_zero);
-    }
-
-    /// By conjugate gradients in steps that look like the sky.
+    /// Finds the coefficients of the least sum by conjugate gradients, starting from `c`
+    /// (`likeness` times `u`).
     #[inline(always)]
     fn descend(
         &self,
