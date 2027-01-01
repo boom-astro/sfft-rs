@@ -1526,6 +1526,7 @@ struct SfftGpu {
     // `download_chunked` overlaps GPU compute with zero mid-pipeline host syncs.
     bool sq_ready[2] = {false, false};
     prepare_compact_variance_kernels(g, d, sq_ready);
+    g = grid_of(d.grid);  // the kernels' own grid may have cleared it
 
     // Queue all three output kernels asynchronously on `stream` first, recording
     // an event after each so `copy_stream` + CPU chunked D2H overlap GPU compute.

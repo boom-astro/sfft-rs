@@ -9,6 +9,7 @@ use skydiff::Stack;
 use crate::fakes::{Fake, add_fakes};
 use crate::neighbors::Neighbors;
 use crate::pack::{Cutouts, Header, Pack};
+use crate::scene::MOST_IMAGES;
 use crate::subtract::{Subtracted, Subtraction};
 use crate::{Beside, Candidate, Error, Model, Name, Plate, Shape, find};
 
@@ -115,8 +116,9 @@ pub fn measure(
     let mut subtraction = Subtraction::new(&science);
     let mut used = Vec::new();
     let mut left = job.references.as_slice();
-    while !left.is_empty() && used.len() < job.most {
-        let some = AT_ONCE.min(job.most - used.len()).min(left.len());
+    let most = job.most.min(MOST_IMAGES);
+    while !left.is_empty() && used.len() < most {
+        let some = AT_ONCE.min(most - used.len()).min(left.len());
         let files;
         (files, left) = left.split_at(some);
         for (file, reference) in files.iter().zip(read(files, Some(science.crowded), get)) {
