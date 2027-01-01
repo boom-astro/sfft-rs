@@ -14,9 +14,10 @@ use crate::{Error, Known, Telescope, date, now};
 
 const FIND: &str = "https://astroarchive.noirlab.edu/api/adv_search/find/";
 pub(crate) const RETRIEVE: &str = "https://astroarchive.noirlab.edu/api/retrieve";
-const MANY: usize = 20_000;
-/// The days that one question asks for.
-const WINDOW: f64 = 60.0;
+/// The rows of one page of an answer.
+const PAGE: usize = 20_000;
+/// The year of the camera's first images.
+const FIRST: i32 = 2012;
 /// The detectors in each row of the camera, from the north. In a row, they go from west to
 /// east.
 const ROWS: [i32; 12] = [3, 4, 5, 6, 6, 7, 7, 6, 6, 5, 4, 3];
@@ -93,22 +94,43 @@ pub fn proposal(text: &str) -> Option<i32> {
     Some((year.parse::<i32>().ok()? * 10 + half) * 10_000 + number)
 }
 
+/// What the archive can call the proposal of a number, which has no semester if it is longer
+/// than four digits.
+fn names(number: i32, year: i32) -> Vec<String> {
+    let halves = ["A", "B"];
+    let (semester, digits) = (number / 10_000, number % 10_000);
+    if semester / 10 >= FIRST {
+        let half = halves[usize::from(semester % 10 != 1)];
+        return vec![format!("{}{half}-{digits:04}", semester / 10)];
+    }
+    let years = FIRST..=year;
+    let names = years.flat_map(|year| halves.map(|half| format!("{year}{half}-{number}")));
+    names.collect()
+}
+
 fn ask(agent: &ureq::Agent, search: &Value, fields: &[&str]) -> Result<Vec<Row>, Error> {
     let question = json!({"outfields": fields, "search": search}).to_string();
-    let rows: Vec<Value> = retry(|| {
-        let ask = agent.post(format!("{FIND}?limit={MANY}"));
-        let ask = ask.header("Content-Type", "application/json");
-        let mut answer = ask.send(&question).map_err(plain)?;
-        let body = answer.body_mut().with_config().limit(1 << 28);
-        Ok(serde_json::from_str(
-            &body.read_to_string().map_err(plain)?,
-        )?)
-    })?;
-    // The first tells about the search.
-    let rows = rows.into_iter().skip(1);
-    Ok(rows
-        .filter_map(|row| serde_json::from_value(row).ok())
-        .collect())
+    let mut found = Vec::new();
+    for page in 0.. {
+        let start = page * PAGE;
+        let rows: Vec<Value> = retry(|| {
+            let ask = agent.post(format!("{FIND}?limit={PAGE}&offset={start}&sort=md5sum"));
+            let ask = ask.header("Content-Type", "application/json");
+            let mut answer = ask.send(&question).map_err(plain)?;
+            let body = answer.body_mut().with_config().limit(1 << 28);
+            Ok(serde_json::from_str(
+                &body.read_to_string().map_err(plain)?,
+            )?)
+        })?;
+        // The first tells about the search.
+        let is_last = rows.len() <= PAGE;
+        let rows = rows.into_iter().skip(1);
+        found.extend(rows.filter_map(|row| serde_json::from_value(row).ok()));
+        if is_last {
+            break;
+        }
+    }
+    Ok(found)
 }
 
 /// The images of each detector in the exposures, of a proposal or of all, that became public
@@ -133,38 +155,37 @@ pub(crate) fn search(
         "ra_center",
         "dec_center",
     ];
+    let mut wanted = vec![
+        json!(["instrument", "decam"]),
+        json!(["proc_type", "instcal"]),
+        json!(["prod_type", "image"]),
+        json!(["obs_type", "object"]),
+    ];
+    if let Some(number) = program {
+        let year = today[..4].parse().unwrap_or(FIRST);
+        let names = names(number, year).into_iter();
+        wanted.push(["proposal".into()].into_iter().chain(names).collect());
+    }
     // Of an exposure that was calibrated more than once, the one that came last.
     let mut found: HashMap<String, Row> = HashMap::new();
-    let mut from = since;
-    while from < now {
-        let to = (from + WINDOW).min(now + 1.0);
-        for public in [
-            json!([
-                ["updated", date(from), date(to)],
-                ["release_date", "2012-01-01", today]
-            ]),
-            json!([["release_date", day(from), day(to.min(now))]]),
-        ] {
-            let mut search = vec![
-                json!(["instrument", "decam"]),
-                json!(["proc_type", "instcal"]),
-                json!(["prod_type", "image"]),
-                json!(["obs_type", "object"]),
-            ];
-            search.extend(public.as_array().into_iter().flatten().cloned());
-            for row in ask(agent, &json!(search), &fields)? {
-                let is_wanted = program.is_none_or(|own| proposal(&row.proposal) == Some(own));
-                if !is_wanted || !is_subtracted(&row) {
-                    continue;
-                }
-                let exposure = row.name().rsplit_once('_').map_or("", |(name, _)| name);
-                let newer = |old: &Row| old.updated < row.updated;
-                if found.get(exposure).is_none_or(newer) {
-                    found.insert(exposure.into(), row);
-                }
+    for public in [
+        vec![
+            json!(["updated", date(since), date(now + 1.0)]),
+            json!(["release_date", "2012-01-01", today]),
+        ],
+        vec![json!(["release_date", day(since), today])],
+    ] {
+        let search = [&wanted[..], &public].concat();
+        for row in ask(agent, &json!(search), &fields)? {
+            if !is_subtracted(&row) {
+                continue;
+            }
+            let exposure = row.name().rsplit_once('_').map_or("", |(name, _)| name);
+            let newer = |old: &Row| old.updated < row.updated;
+            if found.get(exposure).is_none_or(newer) {
+                found.insert(exposure.into(), row);
             }
         }
-        from = to;
     }
     let images = found.values().filter_map(known).flatten();
     let mut images: Vec<Known> = images.filter(|image| image.filed >= since).collect();
@@ -324,6 +345,16 @@ mod tests {
         assert_eq!(proposal("2013B-0613"), Some(201_320_613));
         assert_eq!(proposal("2013A-0613"), Some(201_310_613));
         assert_eq!(proposal("Commissioning"), None);
+    }
+
+    #[test]
+    fn a_number_leads_to_the_names_of_its_proposal() {
+        for name in ["2012B-0001", "2013A-0613", "2016A-0327"] {
+            assert_eq!(names(proposal(name).unwrap(), 2026), [name]);
+        }
+        let names = names(589_422, 2026);
+        assert_eq!(names.len(), 30);
+        assert!(names.contains(&"2025B-589422".to_string()));
     }
 
     #[test]
