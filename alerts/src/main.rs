@@ -8,21 +8,24 @@ use std::time::Instant;
 
 use alerts::{
     Archive, Area, Cell, Error, Job, Known, Model, Pack, Packed, Packets, Rules, Shelf, Store,
-    Stored, Survey, Topic, append, choose, measure, open, plan, read, send, send_each, stack, vary,
+    Stored, Survey, Telescope, Topic, append, choose, measure, open, plan, read, send, send_each,
+    stack, vary,
 };
 use phot::parse_mjd;
 use rayon::prelude::*;
 
 const USAGE: &str = "usage:
-  skydiff-alerts watch PROGRAM FOLDER [--since DATE] [--kafka FILE] [--topic NAME]
-              [--detectors 1,2,...] [--near RA,DEC,RADIUS] [--together N] [--keep GB]
-              [--once]                        makes alerts for the images of a program, or
+  skydiff-alerts watch PROGRAM FOLDER [--telescope NAME] [--since DATE] [--kafka FILE]
+              [--topic NAME] [--detectors 1,2,...] [--near RA,DEC,RADIUS] [--together N]
+              [--keep GB] [--once]            makes alerts for the images of a program, or
                                               of `all`, that the archive gets from a date
                                               on, and sends them to a Kafka topic with the
-                                              settings of a client properties file
+                                              settings of a client properties file. The
+                                              telescope is roman, or jwst
 or, one step at a time:
-  skydiff-alerts search PROGRAM SINCE CATALOG    adds the images that the archive got
-                                              since a date to a catalog
+  skydiff-alerts search PROGRAM SINCE CATALOG [--telescope NAME]
+                                              adds the images that the archive got since a
+                                              date to a catalog
   skydiff-alerts plan CATALOG SINCE JOBS [--apart HOURS]
                                               writes a job for each image filed since a
                                               date (MJD) that has earlier ones, or any
@@ -37,7 +40,8 @@ or, one step at a time:
   skydiff-alerts link STORE PACK...              links what changed to objects
   skydiff-alerts follow STORE EARLIER            gives objects the numbers they have in the
                                               store of an earlier run
-  skydiff-alerts alerts STORE FOLDER [--each] [--stacks] [--kafka FILE] [--topic NAME]
+  skydiff-alerts alerts STORE FOLDER [--each] [--stacks] [--telescope NAME]
+              [--kafka FILE] [--topic NAME]
                                               writes, and sends, alerts for what is likely
                                               to be real: a file for each image, or for
                                               each alert, in a folder for each day, as BOOM
@@ -79,7 +83,6 @@ const THRESHOLD: f64 = 5.0;
 /// Images measured before those that take too much space are removed.
 const AT_ONCE: usize = 54;
 const STACK: usize = 64 << 20;
-const TOPIC: &str = "roman_alerts";
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -100,8 +103,10 @@ fn run(arguments: &[&str]) -> Result<(), Error> {
     let start = Instant::now();
     let say = |line: String| eprintln!("{:6.1} s  {line}", start.elapsed().as_secs_f64());
     match arguments {
-        ["search", program, since, catalog] => {
-            let found = Archive::new(".").search(one_program(program)?, since)?;
+        ["search", program, since, catalog, options @ ..] => {
+            let telescope = Options::read(options, &["--telescope"], &[])?.telescope()?;
+            let archive = Archive::new(".");
+            let found = archive.search(telescope, one_program(program)?, since)?;
             let new = append(Path::new(catalog), &found)?;
             say(format!("{new} new images"));
         }
@@ -204,7 +209,8 @@ fn run(arguments: &[&str]) -> Result<(), Error> {
         }
         ["alerts", store, folder, options @ ..] => {
             let switches = ["--each", "--stacks"];
-            let options = Options::read(options, &["--kafka", "--topic"], &switches)?;
+            let options =
+                Options::read(options, &["--kafka", "--topic", "--telescope"], &switches)?;
             let topic = topic(&options)?;
             let model = Model::roman()?;
             let packets = match options.get("--stacks") {
@@ -405,6 +411,11 @@ impl Options {
         found.map(|(_, value)| value.as_str())
     }
 
+    fn telescope(&self) -> Result<Telescope, Error> {
+        self.get("--telescope")
+            .map_or(Ok(Telescope::default()), str::parse)
+    }
+
     fn model(&self) -> Result<Option<Model>, Error> {
         Ok(match self.get("--model") {
             Some("none") => None,
@@ -459,8 +470,9 @@ fn one_program(text: &str) -> Result<Option<i32>, Error> {
 
 fn topic(options: &Options) -> Result<Option<Topic>, Error> {
     let name = options.get("--topic");
+    let usual = options.telescope()?.topic();
     match options.get("--kafka") {
-        Some(file) => Ok(Some(Topic::open(name.unwrap_or(TOPIC), Path::new(file))?)),
+        Some(file) => Ok(Some(Topic::open(name.unwrap_or(usual), Path::new(file))?)),
         None if name.is_some() => Err(Error::Input("--topic needs --kafka".into())),
         None => Ok(None),
     }
@@ -476,6 +488,7 @@ fn watch(
         "--since",
         "--kafka",
         "--topic",
+        "--telescope",
         "--detectors",
         "--near",
         "--together",
@@ -484,6 +497,7 @@ fn watch(
     let options = Options::read(options, &with_value, &["--once"])?;
     let mut survey = Survey::new(folder)?;
     survey.program = program;
+    survey.telescope = options.telescope()?;
     survey.topic = topic(&options)?;
     if let Some(since) = options.get("--since") {
         survey.since = parse_mjd(since).ok_or_else(|| {

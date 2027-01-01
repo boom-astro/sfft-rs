@@ -297,6 +297,56 @@ fn a_new_source_becomes_an_alert() {
 }
 
 #[test]
+fn alerts_of_jwst_have_the_same_schema() {
+    let earlier = field();
+    let at = [300.0, 420.0];
+    let now = [earlier.as_slice(), &[(at, 6000.0, WIDTH)]].concat();
+    let mut science = exposure(&now, [0.0; 2], 61_375.0, 90);
+    science.band = "F115W".into();
+    let sky = science.wcs.sky(at);
+    let name = "jw01727053001_02101_00003_nrcb4";
+    let folder = std::env::temp_dir().join(format!("skydiff-jwst-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join(format!("{name}.pack"));
+    pack(&science, &earlier, name, &model())
+        .write(&path)
+        .unwrap();
+    let mut store = Store::open(&folder.join("store.sqlite")).unwrap();
+    store.add(&[path], 0.5).unwrap();
+    let sources = store.unsent(0.5).unwrap();
+    let place = |s: &&alerts::Source| (s.sky[0] - sky[0]).hypot(s.sky[1] - sky[1]) < 0.5 * PIXEL;
+    let source = sources.iter().find(place).unwrap();
+
+    let packets = Packets::new(0.5, "test").unwrap();
+    let shown = Pack::shown(&source.image.pack, &[source.candidate]).unwrap();
+    let history = store.history(source.object).unwrap();
+    let alert = packets.alert(source, &history, &shown, 61_376.0).unwrap();
+    assert_eq!(
+        packets.message(alert.clone()).unwrap()[..5],
+        [0, 0, 0, 0, 10]
+    );
+    let about = field_of(&alert, "diaSource");
+    for (field, number) in [
+        ("detector", 9),
+        ("program", 1727),
+        ("observation", 53),
+        ("visit", 1),
+        ("exposure", 3),
+    ] {
+        assert_eq!(field_of(about, field), &Value::Int(number), "{field}");
+    }
+    for field in ["plan", "pass", "segment", "survey", "programCategory"] {
+        assert_eq!(field_of(about, field), &Value::Null, "{field}");
+    }
+    assert_eq!(field_of(about, "band"), &Value::String("F115W".into()));
+    assert_eq!(
+        field_of(about, "observationId"),
+        &Value::String(name.into())
+    );
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
 fn a_star_that_changes_is_found_where_it_is() {
     let earlier = field();
     let star = (0..earlier.len())

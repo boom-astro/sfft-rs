@@ -12,18 +12,18 @@ use phot::{separation, unit_vector};
 use rayon::prelude::*;
 
 use crate::{
-    Archive, Error, Job, Known, Model, Pack, Packets, Rules, Shelf, Source, Store, Topic, measure,
-    open, plan,
+    Archive, Error, Job, Known, Model, Pack, Packets, Rules, Shelf, Source, Store, Telescope,
+    Topic, measure, open, plan,
 };
 
 /// Images whose alerts are made at the same time.
 const AT_ONCE: usize = 16;
+/// What was not sent is tried again after this long.
 const PAUSE: Duration = Duration::from_secs(60);
 /// Images can enter the archive's list up to this many days late.
 const OVERLAP: f64 = 0.5;
 /// Looks after which an image that the archive does not give is left out.
 const TRIES: u32 = 20;
-const BEGINNING: f64 = 61_041.0;
 
 /// Unix time in days, as MJD.
 pub fn now() -> f64 {
@@ -35,6 +35,7 @@ pub fn now() -> f64 {
 /// alerts.
 pub struct Survey {
     pub folder: PathBuf,
+    pub telescope: Telescope,
     pub archive: Archive,
     /// Without it there are no scores.
     pub model: Option<Model>,
@@ -125,6 +126,7 @@ impl Survey {
         Ok(Survey {
             archive: Archive::new(folder.join("images")),
             folder,
+            telescope: Telescope::default(),
             model: Some(Model::roman()?),
             rules: Rules::default(),
             program: None,
@@ -254,11 +256,14 @@ impl Survey {
     }
 
     fn look(&self, work: &Mutex<Work>, more: &Condvar, once: bool, say: Say) {
+        // What a program of JWST can be compared with is mostly of others.
+        let program = self.program.filter(|_| self.telescope == Telescope::Roman);
         loop {
             let filed = |work: &Work| work.known.iter().map(|i| i.filed).fold(0.0, f64::max);
             let last = filed(&lock(work));
-            let from = BEGINNING.max(last - OVERLAP);
-            match self.archive.search(self.program, &date(from)) {
+            let from = self.telescope.beginning().max(last - OVERLAP);
+            let archive = &self.archive;
+            match archive.search(self.telescope, program, &date(from)) {
                 Ok(found) => {
                     match append(&self.catalog(), &found) {
                         Ok(0) => {}
@@ -281,7 +286,8 @@ impl Survey {
             work.last |= once;
             more.notify_all();
             let wait = |work: MutexGuard<'_, Work>| -> bool {
-                let ended = more.wait_timeout_while(work, PAUSE, |work| !work.last);
+                let pause = self.telescope.pause();
+                let ended = more.wait_timeout_while(work, pause, |work| !work.last);
                 ended.map_or(true, |(work, _)| work.last)
             };
             if wait(work) {
@@ -388,7 +394,8 @@ impl Survey {
         let mut files = Vec::new();
         for file in read_dir(&self.archive.images)? {
             let file = file?;
-            if !file.file_name().to_string_lossy().ends_with("_cal.asdf") {
+            let name = file.file_name().to_string_lossy().into_owned();
+            if !name.ends_with(Telescope::of(&name).ending()) {
                 continue;
             }
             // Others can use the folder, and have removed it.
@@ -412,11 +419,15 @@ fn lock(work: &Mutex<Work>) -> MutexGuard<'_, Work> {
     work.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The part of an image's name that its visit, detector and filter share with it.
+/// The part of an image's name that its visit, detector and filter share with it. Names of
+/// JWST do not tell the filter.
 fn visit(name: &str) -> Visit {
     let (visit, rest) = name.split_once('_').unwrap_or((name, ""));
-    let rest = rest.split_once('_').map_or("", |(_, rest)| rest);
-    (visit.into(), rest.into())
+    let rest = match Telescope::of(name) {
+        Telescope::Roman => rest.split_once('_'),
+        Telescope::Jwst => rest.rsplit_once('_'),
+    };
+    (visit.into(), rest.map_or("", |(_, rest)| rest).into())
 }
 
 /// Sends alerts for the detections that none was sent for, to a topic if there is one,
@@ -562,6 +573,16 @@ mod tests {
             let mjd = parse_mjd(text).unwrap();
             assert_eq!(date(mjd + 1e-6), text);
         }
+    }
+
+    #[test]
+    fn a_visit_has_all_exposures_of_a_detector() {
+        let first = visit("jw01727053001_02101_00001_nrcb4");
+        assert_eq!(first, ("jw01727053001".into(), "nrcb4".into()));
+        assert_eq!(visit("jw01727053001_04101_00002_nrcb4"), first);
+        assert_ne!(visit("jw01727053001_02101_00001_nrcb3"), first);
+        let roman = visit("r0140001063001001014_0002_wfi07_f146");
+        assert_eq!(roman, ("r0140001063001001014".into(), "wfi07_f146".into()));
     }
 
     #[test]

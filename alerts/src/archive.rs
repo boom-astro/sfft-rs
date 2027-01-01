@@ -9,15 +9,23 @@ use phot::parse_mjd;
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::name::{NIRCAM, nircam};
 use crate::plan::corners;
-use crate::{Error, Known};
+use crate::{Error, Known, Telescope, now};
 
-const ARCHIVE: &str = "https://mast.stsci.edu/search/roman/api/v0.1";
+const ROMAN: &str = "https://mast.stsci.edu/search/roman/api/v0.1";
+const JWST: &str = "https://mast.stsci.edu/search/jwst/api/v0.1";
+/// The search for JWST above knows exposures. This one knows each detector's images.
+const IMAGES: &str = "https://mast.stsci.edu/api/v0/invoke";
 /// Images asked for at a time.
 const PAGE: usize = 5000;
+const MANY: usize = 50_000;
+/// A search for JWST that goes back further than this many days is split, as it takes the
+/// archive too long.
+const RECENT: f64 = 30.0;
 const TRIES: u32 = 5;
 
-/// The public Roman images at MAST.
+/// The public images of a telescope at MAST.
 pub struct Archive {
     agent: ureq::Agent,
     /// Where images are kept.
@@ -44,6 +52,30 @@ struct Row {
     access: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct Images {
+    status: String,
+    #[serde(default)]
+    data: Vec<Image>,
+}
+
+/// An image of NIRCam.
+#[derive(Deserialize)]
+struct Image {
+    filename: String,
+    program: i32,
+    detector: String,
+    filter: String,
+    pupil: String,
+    subarray: String,
+    targtype: String,
+    date_obs_mjd: f64,
+    #[serde(rename = "publicReleaseDate_mjd")]
+    public: f64,
+    effexptm: Option<f64>,
+    s_region: Option<String>,
+}
+
 impl Archive {
     pub fn new(images: impl Into<PathBuf>) -> Archive {
         let config = ureq::Agent::config_builder()
@@ -58,9 +90,80 @@ impl Archive {
         }
     }
 
-    /// The calibrated images, of a program or of all, that the archive got after a date
+    /// The calibrated images, of a program or of all, that became public after a date
     /// (UTC), such as `2026-12-28T03:00:00`.
-    pub fn search(&self, program: Option<i32>, since: &str) -> Result<Vec<Known>, Error> {
+    pub fn search(
+        &self,
+        telescope: Telescope,
+        program: Option<i32>,
+        since: &str,
+    ) -> Result<Vec<Known>, Error> {
+        match telescope {
+            Telescope::Roman => self.roman(program, since),
+            Telescope::Jwst => self.jwst(program, since),
+        }
+    }
+
+    fn jwst(&self, program: Option<i32>, since: &str) -> Result<Vec<Known>, Error> {
+        let bad = || {
+            Error::Input(format!(
+                "{since:?} is not a date such as 2026-12-28T03:00:00"
+            ))
+        };
+        let (since, now) = (parse_mjd(since).ok_or_else(bad)?, now());
+        let together = if now - since < RECENT {
+            NIRCAM.len()
+        } else {
+            1
+        };
+        let mut found = Vec::new();
+        for detectors in NIRCAM.chunks(together) {
+            let is = |name: &str, values: serde_json::Value| json!({"paramName": name, "values": values});
+            let mut filters = vec![
+                is("productLevel", json!(["2b"])),
+                is("exp_type", json!(["NRC_IMAGE"])),
+                is("detector", json!(detectors)),
+                is("publicReleaseDate_mjd", json!([{"min": since, "max": now}])),
+                json!({"paramName": "filename", "values": [], "freeText": "%_cal.fits"}),
+            ];
+            filters.extend(program.map(|program| is("program", json!([program.to_string()]))));
+            for page in 1.. {
+                let question = json!({
+                    "service": "Mast.Jwst.Filtered.Nircam",
+                    "params": {
+                        "columns": "filename,program,detector,filter,pupil,subarray,targtype,\
+                            date_obs_mjd,publicReleaseDate_mjd,effexptm,s_region",
+                        "filters": filters,
+                    },
+                    "format": "json",
+                    "pagesize": MANY,
+                    "page": page,
+                });
+                let images = retry(|| self.images(&question.to_string()))?;
+                let rows = images.len();
+                found.extend(images.into_iter().filter_map(known_nircam));
+                if rows < MANY {
+                    break;
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    fn images(&self, question: &str) -> Result<Vec<Image>, Error> {
+        let ask = self.agent.post(IMAGES);
+        let mut answer = ask.send_form([("request", question)]).map_err(plain)?;
+        let body = answer.body_mut().with_config().limit(1 << 28);
+        let answer: Images = serde_json::from_str(&body.read_to_string().map_err(plain)?)?;
+        match answer.status.as_str() {
+            "COMPLETE" => Ok(answer.data),
+            status => Err(Error::Archive(format!(
+                "the archive answered with {status}"
+            ))),
+        }
+    }
+
+    fn roman(&self, program: Option<i32>, since: &str) -> Result<Vec<Known>, Error> {
         let mut conditions = vec![
             json!({"product_type": "l2"}),
             json!({"exposure_type": "WFI_IMAGE"}),
@@ -80,7 +183,7 @@ impl Archive {
                 "skip_count": true,
             });
             let answer: Answer = retry(|| {
-                let mut answer = self.agent.post(format!("{ARCHIVE}/search"));
+                let mut answer = self.agent.post(format!("{ROMAN}/search"));
                 answer = answer.header("Content-Type", "application/json");
                 let mut answer = answer.send(question.to_string()).map_err(plain)?;
                 let body = answer.body_mut().with_config().limit(1 << 28);
@@ -99,8 +202,9 @@ impl Archive {
 
     /// The file of an image, copied from the archive unless it is here.
     pub fn get(&self, name: &str) -> Result<PathBuf, Error> {
-        let name = name.trim_end_matches("_cal.asdf");
-        let path = self.images.join(format!("{name}_cal.asdf"));
+        let ending = Telescope::of(name).ending();
+        let name = name.trim_end_matches(ending);
+        let path = self.images.join(format!("{name}{ending}"));
         let own = {
             let mut copying = self.copying.lock().unwrap_or_else(PoisonError::into_inner);
             copying.entry(name.to_string()).or_default().clone()
@@ -119,9 +223,13 @@ impl Archive {
     }
 
     fn copy(&self, name: &str, path: &Path) -> Result<(), Error> {
-        let from = format!("{ARCHIVE}/retrieve_product");
-        let ask = self.agent.get(from);
-        let ask = ask.query("product_name", format!("{name}_cal.asdf"));
+        let telescope = Telescope::of(name);
+        let archive = match telescope {
+            Telescope::Roman => ROMAN,
+            Telescope::Jwst => JWST,
+        };
+        let ask = self.agent.get(format!("{archive}/retrieve_product"));
+        let ask = ask.query("product_name", format!("{name}{}", telescope.ending()));
         let mut answer = ask.call().map_err(plain)?;
         let length = answer.headers().get("content-length");
         let length: Option<u64> = length.and_then(|v| v.to_str().ok()?.parse().ok());
@@ -159,6 +267,37 @@ fn known(row: Row) -> Option<Known> {
     })
 }
 
+/// `None` for an image that cannot be subtracted: of a part of a detector, of something
+/// that the telescope followed, so that stars left trails, or out of focus.
+fn known_nircam(image: Image) -> Option<Known> {
+    if image.subarray != "FULL" || image.targtype != "FIXED" {
+        return None;
+    }
+    let is_filter = |name: &str| {
+        let mut letters = name.chars();
+        letters.next() == Some('F') && letters.next().is_some_and(|c| c.is_ascii_digit())
+    };
+    // Some filters sit in the wheel of the pupils, behind a wide one.
+    let band = if image.pupil == "CLEAR" {
+        image.filter
+    } else {
+        image.pupil
+    };
+    if !is_filter(&band) {
+        return None;
+    }
+    Some(Known {
+        name: image.filename.strip_suffix("_cal.fits")?.into(),
+        program: image.program,
+        detector: nircam(&image.detector)?,
+        band,
+        start: image.date_obs_mjd,
+        filed: image.public,
+        exposure_time: image.effexptm,
+        corners: corners(&image.s_region?).ok()?,
+    })
+}
+
 /// Without the address, as those of files hold keys.
 fn plain(why: ureq::Error) -> Error {
     Error::Archive(match why {
@@ -179,4 +318,44 @@ fn retry<T>(mut attempt: impl FnMut() -> Result<T, Error>) -> Result<T, Error> {
         wait *= 2;
     }
     attempt()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_image_of_nircam_is_known_by_its_filter() {
+        let image = |filter: &str, pupil: &str, subarray: &str, target: &str| {
+            let row = json!({
+                "filename": "jw01727053001_02101_00001_nrcb4_cal.fits",
+                "program": 1727,
+                "detector": "NRCB4",
+                "filter": filter,
+                "pupil": pupil,
+                "subarray": subarray,
+                "targtype": target,
+                "date_obs_mjd": 60307.46,
+                "publicReleaseDate_mjd": 60820.0,
+                "effexptm": 257.682,
+                "s_region": "POLYGON ICRS  150.11 2.35 150.09 2.36 150.08 2.34 150.10 2.33",
+            });
+            known_nircam(serde_json::from_value(row).unwrap())
+        };
+        let known = image("F115W", "CLEAR", "FULL", "FIXED").unwrap();
+        assert_eq!(known.name, "jw01727053001_02101_00001_nrcb4");
+        assert_eq!((known.detector, &*known.band), (9, "F115W"));
+        assert_eq!((known.filed, known.corners.len()), (60820.0, 4));
+        let narrow = image("F150W2", "F162M", "FULL", "FIXED").unwrap();
+        assert_eq!(narrow.band, "F162M");
+        for (filter, pupil, subarray, target) in [
+            ("WLP4", "CLEAR", "FULL", "FIXED"),
+            ("F115W", "WLP8", "FULL", "FIXED"),
+            ("F115W", "FLAT", "FULL", "FIXED"),
+            ("F115W", "CLEAR", "SUB160", "FIXED"),
+            ("F115W", "CLEAR", "FULL", "MOVING"),
+        ] {
+            assert!(image(filter, pupil, subarray, target).is_none());
+        }
+    }
 }

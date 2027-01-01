@@ -29,9 +29,9 @@ SFFT takes the PSFs and the noise to be the same over the whole image; ZOGY can 
 
 [`phot`](phot) holds `forced-phot`, a program that measures light curves of transients in the public images of the Roman and James Webb Space Telescopes, the Zwicky Transient Facility, the Dark Energy Camera and ATLAS. It does everything that takes around the subtraction: reading the files, sky coordinates, PSFs from the stars, and checks of the pointing and the zero points.
 
-## Alerts from Roman's images
+## Alerts from Roman's and JWST's images
 
-[`alerts`](alerts) holds `skydiff-alerts`, which watches Roman's public archive, subtracts earlier images from each new one, tells real changes from false ones with a model trained on Roman's images, and writes alerts.
+[`alerts`](alerts) holds `skydiff-alerts`, which watches the public archive of Roman or JWST, subtracts earlier images from each new one, tells real changes from false ones with a model trained on Roman's images, and writes alerts.
 
 ## Use
 
