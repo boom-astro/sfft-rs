@@ -50,51 +50,68 @@ pub struct Spikes {
     pub halo: bool,
 }
 
-/// Where there are spikes in an image without its sky.
-pub fn find(image: ArrayView2<f32>, noise: f64, spikes: &Spikes) -> Array2<bool> {
-    let mut out = Array2::from_elem(image.dim(), false);
-    let stars = bright(image, noise);
-    let marks: Vec<Vec<(usize, usize)>> = stars
-        .into_par_iter()
-        .filter_map(|star| {
+impl Spikes {
+    /// The stars that have spikes, in an image without its sky.
+    pub fn stars(&self, image: ArrayView2<f32>, noise: f64) -> Vec<[f64; 2]> {
+        let stars = bright(image, noise).into_par_iter();
+        let stars = stars.filter_map(|star| {
             let near = (-TRIES..=TRIES).flat_map(|y| (-TRIES..=TRIES).map(move |x| [y, x]));
             let near = near.map(|d| [star[0] + 2.0 * d[0] as f64, star[1] + 2.0 * d[1] as f64]);
             let most = |loose: f64| {
                 let seen = near
                     .clone()
-                    .map(|at| (contrast(image, noise, at, spikes, loose), at));
+                    .map(|at| (contrast(image, noise, at, self, loose), at));
                 let best = seen.max_by(|a, b| a.0.total_cmp(&b.0));
                 best.filter(|(light, _)| *light > 0.0)
             };
             // Turned spikes tell less well where the star is.
-            most(0.0).or_else(|| most(spikes.loose)).map(|(_, at)| {
-                let directions = spikes.directions.iter();
-                let angles = directions.map(|d| brightest(image, at, *d, spikes.loose));
-                let marks = angles.map(|angle| spike(image, noise, at, angle, spikes.fades));
-                let mut marks = marks.collect::<Vec<_>>().concat();
-                if spikes.halo {
-                    marks.extend(halo(image, noise, at));
-                }
-                marks
-            })
-        })
-        .collect();
-    for p in marks.into_iter().flatten() {
-        out[p] = true;
+            let best = most(0.0).or_else(|| most(self.loose));
+            best.map(|(_, at)| at)
+        });
+        stars.collect()
     }
-    out
+
+    /// Where stars have them in an image without its sky.
+    pub fn mark(&self, image: ArrayView2<f32>, noise: f64, stars: &[[f64; 2]]) -> Array2<bool> {
+        let marks = stars.par_iter().map(|at| {
+            let directions = self.directions.iter();
+            let angles = directions.map(|d| brightest(image, *at, *d, self.loose));
+            let marks = angles.map(|angle| spike(image, noise, *at, angle, self.fades));
+            let mut marks = marks.collect::<Vec<_>>().concat();
+            if self.halo {
+                marks.extend(halo(image, noise, *at));
+            }
+            marks
+        });
+        let marks: Vec<Vec<(usize, usize)>> = marks.collect();
+        let mut out = Array2::from_elem(image.dim(), false);
+        for p in marks.into_iter().flatten() {
+            out[p] = true;
+        }
+        out
+    }
+}
+
+/// Where there are spikes in an image without its sky.
+pub fn find(image: ArrayView2<f32>, noise: f64, spikes: &Spikes) -> Array2<bool> {
+    spikes.mark(image, noise, &spikes.stars(image, noise))
 }
 
 /// The light along a line from a position, in the middle of twice as far as its start.
 fn level(image: ArrayView2<f32>, from: [f64; 2], angle: f64, start: usize) -> f64 {
     let (sin, cos) = angle.to_radians().sin_cos();
-    let line = (start..2 * start).flat_map(|r| [-1.0, 0.0, 1.0].map(|a| (r as f64, a)));
-    let line = line.filter_map(|(r, a)| {
-        let p = [from[0] + r * sin + a * cos, from[1] + r * cos - a * sin];
-        let v = f64::from(*image.get(p.map(|v| v.round() as usize))?);
-        (p[0] >= 0.0 && p[1] >= 0.0 && !v.is_nan()).then_some(v)
-    });
-    median(&mut line.collect::<Vec<_>>())
+    let mut line = Vec::with_capacity(3 * start);
+    for r in start..2 * start {
+        for a in [-1.0, 0.0, 1.0] {
+            let r = r as f64;
+            let p = [from[0] + r * sin + a * cos, from[1] + r * cos - a * sin];
+            if p[0] >= 0.0 && p[1] >= 0.0 {
+                let v = image.get(p.map(|v| (v + 0.5) as usize));
+                line.extend(v.filter(|v| !v.is_nan()).map(|v| f64::from(*v)));
+            }
+        }
+    }
+    median(&mut line)
 }
 
 /// The angles that a spike with a direction may have, the direction itself first.
@@ -128,16 +145,20 @@ fn contrast(
 ) -> f64 {
     let at = |start: usize| {
         let level = |angle: f64| level(image, from, angle, start);
-        let more = spikes.directions.iter().filter_map(|d| {
+        let (mut more, mut dark) = (0.0, 0);
+        for d in spikes.directions {
             let light = angles(*d, loose).map(level).fold(f64::NAN, f64::max);
             let between = level(d - spikes.between).max(level(d + spikes.between));
-            (light > FAINT * noise + MORE * between.max(0.0)).then_some(light - between)
-        });
-        let more: Vec<f64> = more.collect();
-        if more.len() < spikes.least {
-            return 0.0;
+            if light > FAINT * noise + MORE * between.max(0.0) {
+                more += light - between;
+                continue;
+            }
+            dark += 1;
+            if dark + spikes.least > spikes.directions.len() {
+                return 0.0;
+            }
         }
-        more.iter().sum()
+        more
     };
     [START, 2 * START, 4 * START]
         .map(at)

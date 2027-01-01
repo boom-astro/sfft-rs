@@ -15,6 +15,8 @@ use crate::{Error, Neighbor, Shape, Span};
 const SAME: f64 = 1.0;
 /// A change this many pixels from a known source or closer is its own.
 const CENTERED: f64 = 0.5;
+/// What is found where spikes of bright stars are left must be this many times clearer.
+const ON_SPIKES: f64 = 3.0;
 /// What a [`Candidate`]'s `features` are, in their order.
 pub const FEATURES: [&str; 34] = [
     "snr",
@@ -169,7 +171,13 @@ pub fn find(
     let fitted: Vec<(Detection, Candidate)> = detections
         .par_iter()
         .filter_map(|d| Some((*d, scene.measure(d, stack)?)))
-        .filter(|(_, c)| (c.flux / c.error).abs() > threshold)
+        .filter(|(_, c)| {
+            let at = c.at.map(|v| v.round() as usize);
+            let spikes = subtracted.spikes.as_ref();
+            let on_spikes = spikes.and_then(|spikes| spikes.get(at)) == Some(&true);
+            let clear = if on_spikes { ON_SPIKES } else { 1.0 };
+            (c.flux / c.error).abs() > clear * threshold
+        })
         .collect();
     Ok(distinct(fitted.into_iter().map(|(_, c)| c).collect()))
 }
