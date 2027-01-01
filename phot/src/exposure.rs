@@ -31,6 +31,8 @@ pub struct Exposure {
     pub suspect: Option<Array2<bool>>,
     /// Whether the file tells which pixels cosmic rays hit.
     pub rays_marked: bool,
+    /// The pixels where their light was taken out, if what remains can be far off.
+    pub rays: Option<Array2<bool>>,
     /// How far the stars that gave it its sky coordinates are from them, in arcseconds,
     /// if the file tells.
     pub scatter: Option<f64>,
@@ -160,13 +162,14 @@ impl Exposure {
             let found = found.slice(s![origin[0] - from[0].., origin[1] - from[1]..]);
             found.slice(s![..size.0, ..size.1]).to_owned()
         });
-        let (mut cut, mut cut_error, suspect) = if size == shape {
-            (data, error, image.suspect)
+        let (mut cut, mut cut_error, suspect, rays) = if size == shape {
+            (data, error, image.suspect, image.rays)
         } else {
             (
                 data.slice(part).to_owned(),
                 error.slice(part).to_owned(),
                 image.suspect.map(|suspect| suspect.slice(part).to_owned()),
+                image.rays.map(|rays| rays.slice(part).to_owned()),
             )
         };
         if let Some(hidden) = hidden {
@@ -202,6 +205,7 @@ impl Exposure {
             image: cut,
             error: cut_error,
             rays_marked: image.rays_marked,
+            rays,
             scatter: image.scatter,
             suspect,
             fit,

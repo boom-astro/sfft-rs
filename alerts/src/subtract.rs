@@ -29,6 +29,14 @@ const PLACED: f64 = 0.05;
 /// A reference gives an image its coordinates if its stars tell them this well, in pixels, in
 /// all corners.
 const SURE: f64 = 0.2;
+/// Cosmic rays leave light in the pixels beside those that are marked: about this many times
+/// the noise.
+const SPILLED: f32 = 3.0;
+/// The light of a pixel of a bright star, over the noise.
+const BRIGHT: f32 = 10.0;
+/// Cosmic rays hit about one pixel in a hundred. Where more than this share is marked, as in
+/// the bulge, the marks tell nothing.
+const MARKED: f64 = 0.05;
 
 /// How well a reference matched the new image.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -198,9 +206,23 @@ impl<'a> Subtraction<'a> {
         let there = Mapping::new(reference.image.dim(), |q| {
             science.wcs.locate(reference.wcs.direction(shift.back(q)))
         });
+        let mut variance: Array2<f32> =
+            Zip::from(&reference.error).par_map_collect(|e| (e * scale as f32).powi(2));
+        let noise = reference.noise as f32;
+        let rays = reference.rays.as_ref();
+        let struck = rays.and_then(|rays| struck(rays.view(), reference.image.view(), noise));
+        if let Some(struck) = &struck {
+            let spilled = (SPILLED * noise * scale as f32).powi(2);
+            Zip::from(&mut variance).and(struck).for_each(|v, struck| {
+                if *struck {
+                    *v += spilled;
+                }
+            });
+        }
         self.references.push(Earlier {
             image: Zip::from(&reference.image).par_map_collect(|v| v * scale as f32),
-            variance: Zip::from(&reference.error).par_map_collect(|e| (e * scale as f32).powi(2)),
+            variance,
+            struck,
             there,
             back,
         });
@@ -402,6 +424,27 @@ fn frame<'a>(of: &'a Earlier, shape: &'a Shape) -> Frame<'a> {
         shape,
         back: Some(&of.back),
     }
+}
+
+/// The pixels that a cosmic ray hit and those beside them. In bright stars, which light the
+/// pixels around too, most of the marks are false.
+fn struck(rays: ArrayView2<bool>, image: ArrayView2<f32>, noise: f32) -> Option<Array2<bool>> {
+    let marked = rays.iter().filter(|ray| **ray).count();
+    if marked as f64 > MARKED * rays.len() as f64 {
+        return None;
+    }
+    let mut struck = Array2::from_elem(rays.dim(), false);
+    for ((y, x), _) in rays.indexed_iter().filter(|(_, ray)| **ray) {
+        let rows = y.saturating_sub(1)..(y + 2).min(rays.nrows());
+        let columns = x.saturating_sub(1)..(x + 2).min(rays.ncols());
+        let around = s![rows, columns];
+        let lit = |v: &&f32| **v >= BRIGHT * noise;
+        let image = image.slice(around);
+        if 2 * image.iter().filter(lit).count() < image.len() {
+            struck.slice_mut(around).fill(true);
+        }
+    }
+    Some(struck)
 }
 
 /// The median of some of the values.
@@ -695,6 +738,24 @@ mod tests {
             let ratio = found.variance(change).sqrt() / left(change);
             assert!((ratio - 1.0).abs() < 0.1, "{change}: {ratio}");
         }
+    }
+
+    #[test]
+    fn marks_of_cosmic_rays_count_outside_bright_stars() {
+        let mut image = Array2::zeros((20, 20));
+        image.slice_mut(s![12..17, 12..17]).fill(500.0);
+        image[[5, 6]] = 500.0;
+        let mut rays = Array2::from_elem((20, 20), false);
+        for at in [[0, 0], [5, 6], [14, 14]] {
+            rays[at] = true;
+        }
+        let found = struck(rays.view(), image.view(), 1.0);
+        let mut expected = Array2::from_elem((20, 20), false);
+        expected.slice_mut(s![..2, ..2]).fill(true);
+        expected.slice_mut(s![4..7, 5..8]).fill(true);
+        assert_eq!(found, Some(expected));
+        rays.slice_mut(s![.., ..2]).fill(true);
+        assert_eq!(struck(rays.view(), image.view(), 1.0), None);
     }
 
     #[test]

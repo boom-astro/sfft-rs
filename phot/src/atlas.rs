@@ -40,6 +40,7 @@ pub fn open(mut fits: Fits) -> Result<Image, Error> {
         data: data.mapv(|v| if v > 0.0 { v } else { f32::NAN }),
         suspect: None,
         rays_marked: false,
+        rays: None,
         scatter: None,
         noise: Noise::Gain(header.number("GAIN")?),
         wcs: Wcs::Fits(Box::new(skydiff::Wcs::from_header(&header)?)),

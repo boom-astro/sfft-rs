@@ -75,6 +75,7 @@ fn exposure(sources: &[Source], shift: [f64; 2], mjd: f64, seed: u64) -> Exposur
         }),
         suspect: None,
         rays_marked: true,
+        rays: None,
         scatter: None,
         noise: Noise::Error(variance.mapv(|v| v.sqrt() as f32)),
         wcs: Wcs::Fits(Box::new(

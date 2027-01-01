@@ -30,6 +30,9 @@ pub struct Earlier {
     /// NaN where it has no value.
     pub image: Array2<f32>,
     pub variance: Array2<f32>,
+    /// The pixels that count by their own variance; the others all count the same, as their
+    /// errors follow their light.
+    pub struck: Option<Array2<bool>>,
     /// Where its pixels are on the new image, and the other way.
     pub there: Mapping,
     pub back: Mapping,
@@ -598,8 +601,10 @@ struct Sample {
     part: [f32; 2],
     value: f32,
     variance: f32,
-    /// One over the variance of a pixel of blank sky.
+    /// One over the variance of a pixel of blank sky, times `share`.
     weight: f32,
+    /// How much it counts next to such a pixel.
+    share: f32,
 }
 
 /// The nodes along a tile, with one before and two after for the splines at its edge.
@@ -758,6 +763,7 @@ fn collect(
     for y in rows {
         let img_row = &img_slice[y * nx..(y + 1) * nx];
         let var_row = &var_slice[y * nx..(y + 1) * nx];
+        let struck = from.struck.as_ref().map(|struck| struck.row(y));
         positions_map(&from.there, y, columns.clone(), |x, at| {
             let v = img_row[x];
             if !v.is_finite() {
@@ -768,13 +774,18 @@ fn collect(
                 if gy >= 0.0 && gy <= last && gx >= 0.0 && gx <= last {
                     let yi = gy as usize;
                     let xi = gx as usize;
+                    let share = match &struck {
+                        Some(struck) if struck[x] => (1.0 / (weight * var_row[x])).min(1.0),
+                        _ => 1.0,
+                    };
                     samples.push(Sample {
                         y: yi as u16,
                         x: xi as u16,
                         part: [gy - yi as f32, gx - xi as f32],
                         value: v,
                         variance: var_row[x],
-                        weight,
+                        weight: weight * share,
+                        share,
                     });
                 }
             }
@@ -858,7 +869,7 @@ impl Squares {
         let tv = tw * s.value;
 
         for (j, &wyj) in wy.iter().enumerate() {
-            let c_row = times * wyj;
+            let c_row = times * s.share * wyj;
             let t_row = tv * wyj;
             let base = node0 + j * STRIDE;
             let cnt = &mut self.count[base..base + 4];
@@ -1321,6 +1332,7 @@ mod tests {
                 value: 12.5,
                 variance: 4.0,
                 weight: 0.25,
+                share: 1.0,
             },
             Sample {
                 y: 11,
@@ -1329,6 +1341,7 @@ mod tests {
                 value: -3.0,
                 variance: 2.0,
                 weight: 0.5,
+                share: 1.0,
             },
         ];
         for s in &samples {
@@ -1441,6 +1454,7 @@ mod tests {
             .map(|&s| Earlier {
                 image: sky(shape, s, &stars) - level,
                 variance: Array2::from_elem(shape, 1.0),
+                struck: None,
                 there: Mapping::new(shape, |at| Some([at[0] - s[0], at[1] - s[1]])),
                 back: Mapping::new(shape, |at| Some([at[0] + s[0], at[1] + s[1]])),
             })
@@ -1458,6 +1472,7 @@ mod tests {
             .map(|stars| Earlier {
                 image: sky(SHAPE, [0.0; 2], stars),
                 variance: Array2::from_elem(SHAPE, 1.0),
+                struck: None,
                 there: still(),
                 back: still(),
             })
@@ -1466,6 +1481,40 @@ mod tests {
         let judge = is_judged.then_some(new.view());
         let scene = Scene::new(SHAPE, &mut images, &likeness(), judge);
         scene.light[[90, 90]] / new[[45, 45]]
+    }
+
+    #[test]
+    fn a_pixel_that_a_cosmic_ray_spoiled_counts_by_its_own_error() {
+        let (at, value, error) = ([45, 45], -35.0, 8.0);
+        let left = |is_marked: bool| {
+            let still = || Mapping::new(SHAPE, Some);
+            let mut images: Vec<Earlier> = (0..8)
+                .map(|i| {
+                    let mut image = Array2::zeros(SHAPE);
+                    let mut variance = Array2::from_elem(SHAPE, 1.0);
+                    let mut struck = Array2::from_elem(SHAPE, false);
+                    if i == 3 {
+                        (image[at], variance[at]) = (value, error * error);
+                        struck[at] = is_marked;
+                    }
+                    Earlier {
+                        image,
+                        variance,
+                        struck: Some(struck),
+                        there: still(),
+                        back: still(),
+                    }
+                })
+                .collect();
+            let scene = Scene::new(SHAPE, &mut images, &likeness(), None);
+            (scene.light[[90, 90]], scene.depth[at])
+        };
+        let (light, depth) = left(true);
+        assert!(
+            light.abs() < 0.1 && (6.5..7.9).contains(&depth),
+            "{light} {depth}"
+        );
+        assert!(left(false).0 < -2.0);
     }
 
     #[test]
@@ -1507,6 +1556,7 @@ mod tests {
         let image = Earlier {
             image: Array2::zeros((TILE, TILE)),
             variance: Array2::zeros((TILE, TILE)),
+            struck: None,
             there: turned(-1.0),
             back: turned(1.0),
         };

@@ -58,6 +58,7 @@ fn image(sources: &[([f64; 2], f64)], fwhm: f64, shift: [f64; 2], seed: u64) -> 
         data: light.mapv(|v| (v + (v / GAIN).sqrt() * random.normal()) as f32),
         suspect: None,
         rays_marked: true,
+        rays: None,
         scatter: None,
         noise: Noise::Gain(GAIN),
         wcs: Wcs::Fits(Box::new(
