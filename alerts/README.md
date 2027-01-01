@@ -109,7 +109,7 @@ It makes one stack for each filter and 0.1° of the sky with at least three imag
 - **The same references.** A flaw of the references is in all images of a stack. In the differences of the references themselves it has the other sign: `refDiffFlux`.
 - **Scores** are not from a model yet but from a rule with these numbers: 0.9 on blank sky, 0.5 on a star or galaxy, and 0.05 for what fails, such as what is more than 1.25 times as wide as a source. What alerts of single images already show gets 0.
 
-Alerts of stacks have a record `stack` in addition, with the names that the alerts of Argus have for the length of the stack (`alertCadence`), its start, end and mean time, and its exposure time. Their schema has the number 1000010 in Kafka, and they need a topic of their own. They only have a cutout of the difference.
+Alerts of stacks have a record `stack` in addition, with the names that the alerts of Argus have for the length of the stack (`alertCadence`), its start, end and mean time, and its exposure time. Objects, detections and fluxes have the mean time of the images that are on the place, as a stack does not have the same ones everywhere. Their schema has the number 1000010 in Kafka, and they need a topic of their own. They only have a cutout of the difference.
 
 ## Difference images
 

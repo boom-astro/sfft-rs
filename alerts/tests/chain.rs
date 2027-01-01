@@ -6,8 +6,8 @@ mod common;
 use std::sync::{Arc, Mutex};
 
 use alerts::{
-    Area, Cell, Error, FEATURES, Job, Model, Pack, Packed, Packets, Quality, Store, Subtraction,
-    examine, measure, stack,
+    Area, Cell, Error, FEATURES, Job, Model, Pack, Packed, Packets, Quality, Store, Stored,
+    Subtraction, examine, measure, stack,
 };
 use apache_avro::types::Value;
 use common::Random;
@@ -419,6 +419,81 @@ fn no_more_references_are_opened_than_are_needed() {
     let mut opened = opened.into_inner().unwrap();
     opened.sort();
     assert_eq!(opened, ["a", "b", "c", "new"]);
+}
+
+#[test]
+fn a_stack_has_the_date_of_the_images_that_a_place_is_on() {
+    let earlier = field();
+    // Later images do not reach this far.
+    let at = [615.25, 7.0 * 48.0 + 5.0];
+    let now = [earlier.as_slice(), &[(at, 400.0, WIDTH)]].concat();
+    let folder = std::env::temp_dir().join(format!("skydiff-dates-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let sky = exposure(&earlier, [0.0; 2], 61_375.0, 1).wcs.sky(at);
+    let far = |a: [f64; 2]| (a[0] - sky[0]).hypot(a[1] - sky[1]) / PIXEL;
+    let model = model();
+    let packs = (0..6).map(|i| {
+        let name = format!("r0104903003001002001_000{}_wfi07_f158", i + 1);
+        let shift = [if i < 3 { 0.0 } else { 40.0 }, 5.37 * f64::from(i)];
+        let science = exposure(&now, shift, 61_375.0 + f64::from(i), 70 + i as u64);
+        let path = folder.join(format!("{name}.pack"));
+        let pack = pack(&science, &earlier, &name, &model);
+        pack.write(&path).unwrap();
+        path
+    });
+    let packs: Vec<_> = packs.collect();
+    let mut store = Store::open(&folder.join("store.sqlite")).unwrap();
+    store.add(&packs, 0.5).unwrap();
+    let images = store.taken("F158", [0.0, 1e6]).unwrap();
+    let stacked = |images: &[Stored], threshold: f64| {
+        let stack = stack(
+            [images, &[]],
+            Cell::of(sky),
+            [61_374.0, 8.0],
+            (3, threshold),
+        );
+        let stack = stack.unwrap().unwrap();
+        let path = folder.join(format!("{}.pack", stack.header.name));
+        stack.write(&path).unwrap();
+        path
+    };
+    // Nothing is found in the first.
+    let some = [&images[..2], &images[4..5]].concat();
+    let stacks = [stacked(&some, 1e9), stacked(&images, 5.0)];
+
+    let mut both = [1, 2].map(|i| Store::open(&folder.join(format!("{i}.sqlite"))).unwrap());
+    both[0].add(&stacks, 0.05).unwrap();
+    both[1].register(&stacks).unwrap();
+    let area = Area {
+        ra: [149.9, 150.1],
+        dec: [1.9, 2.1],
+    };
+    both[1].link(&area, 0.05, 0.05).unwrap();
+    for stacks in both {
+        let sources = stacks.unsent(0.05).unwrap();
+        let source = sources.iter().find(|s| far(s.sky) < 0.5).unwrap();
+        assert!((source.image.mjd - 61_377.5).abs() < 1e-6);
+        assert!((source.mjd - 61_376.0).abs() < 0.1, "{}", source.mjd);
+        let history = stacks.history(source.object).unwrap();
+        let [first, second] = &history.points[..] else {
+            panic!("{:?}", history.points)
+        };
+        assert!((first.mjd - 61_375.5).abs() < 0.1, "{}", first.mjd);
+        assert_eq!(second.mjd, source.mjd);
+        let shown = Pack::shown(&source.image.pack, &[source.candidate]).unwrap();
+        let packets = Packets::stacked(0.05, "test").unwrap();
+        let alert = packets.alert(source, &history, &shown, 61_384.0).unwrap();
+        let date = &Value::Double(source.mjd);
+        assert_eq!(field_of(field_of(&alert, "diaSource"), "midpointMjd"), date);
+        let object = field_of(&alert, "diaObject");
+        assert_eq!(field_of(object, "firstDiaSourceMjd"), date);
+        assert_eq!(field_of(object, "lastDiaSourceMjd"), date);
+        let Value::Array(points) = field_of(&alert, "prvDiaForcedSources") else {
+            panic!("no fluxes")
+        };
+        assert_eq!(field_of(&points[1], "midpointMjd"), date);
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
 }
 
 #[test]

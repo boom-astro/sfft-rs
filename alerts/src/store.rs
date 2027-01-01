@@ -85,13 +85,14 @@ CREATE TABLE IF NOT EXISTS sources (
     image INTEGER NOT NULL REFERENCES images, candidate INTEGER NOT NULL,
     ra REAL NOT NULL, dec REAL NOT NULL, flux REAL NOT NULL, error REAL NOT NULL,
     score REAL NOT NULL, trust REAL NOT NULL, total REAL, north REAL, east REAL, sent REAL,
+    mjd REAL,
     UNIQUE (image, candidate)
 );
 CREATE INDEX IF NOT EXISTS sources_object ON sources (object);
 CREATE INDEX IF NOT EXISTS sources_unsent ON sources (total) WHERE sent IS NULL;
 CREATE TABLE IF NOT EXISTS forced (
     object INTEGER NOT NULL REFERENCES objects, image INTEGER NOT NULL REFERENCES images,
-    flux REAL NOT NULL, error REAL NOT NULL, held REAL, whole REAL, base REAL,
+    flux REAL NOT NULL, error REAL NOT NULL, held REAL, whole REAL, base REAL, mjd REAL,
     PRIMARY KEY (object, image)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS forced_image ON forced (image);
@@ -140,12 +141,21 @@ pub struct Stored {
     pub pack: PathBuf,
 }
 
+impl Stored {
+    /// Whether it is a stack, which is of no one detector.
+    fn is_stack(&self) -> bool {
+        self.detector == 0
+    }
+}
+
 /// A detection of an object.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Source {
     pub id: i64,
     pub object: i64,
     pub image: Stored,
+    /// When it was taken; of a stack, the mean time of the images that have this place.
+    pub mjd: f64,
     /// Its place among the candidates of the image.
     pub candidate: usize,
     pub sky: [f64; 2],
@@ -177,6 +187,8 @@ pub struct Object {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Point {
     pub image: Stored,
+    /// When it was taken; of a stack, the mean time of the images that have this place.
+    pub mjd: f64,
     /// In the difference.
     pub flux: f64,
     pub error: f64,
@@ -208,10 +220,16 @@ impl Store {
         db.pragma_update(None, "synchronous", "NORMAL")?;
         db.execute_batch(TABLES)?;
         // Stores of before do not have these.
-        for name in ["held", "whole", "base"] {
-            let sql = "SELECT count(*) FROM pragma_table_info('forced') WHERE name = ?1";
-            if db.query_row(sql, [name], |row| row.get::<_, i64>(0))? == 0 {
-                db.execute(&format!("ALTER TABLE forced ADD COLUMN {name} REAL"), [])?;
+        for (table, name) in [
+            ("forced", "held"),
+            ("forced", "whole"),
+            ("forced", "base"),
+            ("forced", "mjd"),
+            ("sources", "mjd"),
+        ] {
+            let sql = "SELECT count(*) FROM pragma_table_info(?1) WHERE name = ?2";
+            if db.query_row(sql, [table, name], |row| row.get::<_, i64>(0))? == 0 {
+                db.execute(&format!("ALTER TABLE {table} ADD COLUMN {name} REAL"), [])?;
             }
         }
         Ok(Store { db })
@@ -481,17 +499,20 @@ impl Store {
         }
         // Pass 2: compute `pack.shares()` / `Past` ONLY for `kept` objects on images where
         // `spot.first <= image.mjd`, avoiding both OOM (~50x less RAM) and unnecessary disk I/O.
+        // Stacks also tell the date of each flux there.
         if !kept_objects.is_empty() {
             let mut per_image_queries: Vec<Vec<(u32, Spot)>> = vec![Vec::new(); images.len()];
             for &(_, o, first, number) in &kept_objects {
                 let spot = objects[o as usize];
                 for &(_, k, _) in &fluxes[first..first + number] {
-                    if spot.first <= images[k as usize].mjd {
+                    let image = &images[k as usize];
+                    if image.is_stack() || spot.first <= image.mjd {
                         per_image_queries[k as usize].push((o, spot));
                     }
                 }
             }
-            let past_per_image: Vec<Vec<((u32, u32), Past)>> = per_image_queries
+            type Known = (Option<Past>, Option<f64>);
+            let past_per_image: Vec<Vec<((u32, u32), Known)>> = per_image_queries
                 .into_par_iter()
                 .enumerate()
                 .map(|(k, queries)| {
@@ -505,16 +526,17 @@ impl Store {
                     let pack = Packed::open(&image.pack)?;
                     let shares = pack.shares(&places)?;
                     let mut out = Vec::with_capacity(queries.len());
-                    for ((o, spot), share) in queries.into_iter().zip(shares) {
-                        if let Some(share) = share {
-                            let past = Past::new(pack.references(), &share, spot.first, &names);
-                            out.push(((o, k as u32), past));
-                        }
+                    let known = shares.into_iter().zip(pack.dates(&places)?);
+                    for ((o, spot), (share, date)) in queries.into_iter().zip(known) {
+                        let past = |share: Vec<f64>| {
+                            Past::new(pack.references(), &share, spot.first, &names)
+                        };
+                        out.push(((o, k as u32), (share.map(past), date)));
                     }
                     Ok(out)
                 })
                 .collect::<Result<Vec<_>, Error>>()?;
-            let past_map: HashMap<(u32, u32), Past> =
+            let mut past_map: HashMap<(u32, u32), Known> =
                 past_per_image.into_iter().flatten().collect();
             let mut put = work.prepare_cached(FLUX)?;
             for (id, o, first, number) in kept_objects {
@@ -522,14 +544,15 @@ impl Store {
                 for &(_, k, flux) in &fluxes[first..first + number] {
                     let image = &images[k as usize];
                     let [flux, error] = flux.map(f64::from);
-                    let held = match past_map.get(&(o, k)) {
+                    let (past, date) = past_map.remove(&(o, k)).unwrap_or_default();
+                    let held = match past {
                         Some(past) => past.held(error, |img_id| Ok(known.get(&img_id).copied()))?,
                         None => None,
                     };
                     if let Some(held) = &held {
                         known.insert(image.id, [flux + held.flux, held.base]);
                     }
-                    put.execute(row(id, image.id, [flux, error], held))?;
+                    put.execute(row([id, image.id], [flux, error], held, date))?;
                 }
             }
         }
@@ -597,7 +620,7 @@ impl Store {
     pub fn sources(&self, object: i64) -> Result<Vec<Source>, Error> {
         let sql = format!(
             "SELECT {SOURCE}, {IMAGE} FROM {SOURCES}
-             WHERE s.object = ?1 ORDER BY i.mjd, s.id"
+             WHERE s.object = ?1 ORDER BY coalesce(s.mjd, i.mjd), s.id"
         );
         let mut ask = self.db.prepare_cached(&sql)?;
         let rows = ask.query_map([object], as_source)?;
@@ -654,8 +677,11 @@ impl Store {
 
 const IMAGE: &str =
     "i.id, i.name, i.band, i.detector, i.mjd, i.ra, i.dec, i.north, i.east, i.depth, i.pack";
-const FLUX: &str = "INSERT OR REPLACE INTO forced VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
-const SOURCE: &str = "s.id, s.object, s.candidate, s.ra, s.dec, s.flux, s.error, s.score, coalesce(s.total, s.score), s.trust, s.north, s.east, f.held, f.whole, coalesce(s.sent, 0) > 0";
+const FLUX: &str = "INSERT OR REPLACE INTO forced VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
+/// When a flux was taken. That of a detection in a stack is of its exact place.
+const DATE: &str = "CASE WHEN i.detector > 0 THEN i.mjd ELSE coalesce((SELECT s.mjd
+    FROM sources s WHERE s.object = f.object AND s.image = f.image), f.mjd, i.mjd) END";
+const SOURCE: &str = "s.id, s.object, s.candidate, s.ra, s.dec, s.flux, s.error, s.score, coalesce(s.total, s.score), s.trust, s.north, s.east, f.held, f.whole, coalesce(s.sent, 0) > 0, coalesce(s.mjd, i.mjd)";
 const SOURCES: &str = "sources s JOIN images i ON i.id = s.image
     LEFT JOIN forced f ON f.object = s.object AND f.image = s.image";
 
@@ -702,7 +728,8 @@ fn as_source(row: &Row) -> rusqlite::Result<Source> {
             .zip(row.get::<_, Option<f64>>(11)?)
             .map(<[f64; 2]>::from),
         sent: row.get(14)?,
-        image: stored(row, 15)?,
+        mjd: row.get(15)?,
+        image: stored(row, 16)?,
     })
 }
 
@@ -713,8 +740,8 @@ fn source(db: &Connection, id: i64) -> Result<Source, Error> {
 
 fn points(db: &Connection, object: i64) -> Result<Vec<Point>, Error> {
     let sql = format!(
-        "SELECT f.flux, f.error, f.held, f.whole, {IMAGE} FROM forced f JOIN images i ON i.id = f.image
-         WHERE f.object = ?1 ORDER BY i.mjd"
+        "SELECT f.flux, f.error, f.held, f.whole, {DATE} AS date, {IMAGE}
+         FROM forced f JOIN images i ON i.id = f.image WHERE f.object = ?1 ORDER BY date"
     );
     let mut ask = db.prepare_cached(&sql)?;
     let rows = ask.query_map([object], |row| {
@@ -722,7 +749,8 @@ fn points(db: &Connection, object: i64) -> Result<Vec<Point>, Error> {
             flux: row.get(0)?,
             error: row.get(1)?,
             whole: whole(row, 2, [row.get(0)?, row.get(1)?])?,
-            image: stored(row, 4)?,
+            mjd: row.get(4)?,
+            image: stored(row, 5)?,
         })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
@@ -891,7 +919,7 @@ fn link(
     let id = next(work, "sources")?;
     work.execute(
         "INSERT INTO sources VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
-             NULL, NULL, NULL, NULL)",
+             NULL, NULL, NULL, NULL, ?11)",
         params![
             id,
             object,
@@ -903,6 +931,7 @@ fn link(
             candidate.error,
             candidate.score,
             trust(candidate),
+            candidate.span.as_ref().map(|span| span.middle),
         ],
     )?;
     Ok((id, object))
@@ -978,6 +1007,8 @@ fn places(work: &Transaction, sources: &[(i64, i64)]) -> Result<Vec<Spot>, Error
 /// if it was detected by then.
 struct Measured {
     forced: Forced,
+    /// In a stack (MJD).
+    date: Option<f64>,
     past: Option<Past>,
 }
 
@@ -1018,7 +1049,14 @@ fn measure(
     let fluxes = pack.fluxes(&places)?;
     let mut measured: Vec<Option<Measured>> = fluxes
         .into_iter()
-        .map(|forced| forced.map(|forced| Measured { forced, past: None }))
+        .zip(pack.dates(&places)?)
+        .map(|(forced, date)| {
+            forced.map(|forced| Measured {
+                forced,
+                date,
+                past: None,
+            })
+        })
         .collect();
     let seen = |i: &usize| measured[*i].is_some() && spots[*i].first <= image.mjd;
     let seen: Vec<usize> = (0..spots.len()).filter(seen).collect();
@@ -1100,7 +1138,12 @@ impl Past {
 }
 
 /// A row of the fluxes. The error stays as it is where the references have nothing.
-fn row(object: i64, image: i64, [flux, error]: [f64; 2], held: Option<Held>) -> [SqlValue; 7] {
+fn row(
+    [object, image]: [i64; 2],
+    [flux, error]: [f64; 2],
+    held: Option<Held>,
+    date: Option<f64>,
+) -> [SqlValue; 8] {
     let real = |v: Option<f64>| v.map_or(SqlValue::Null, SqlValue::Real);
     let of = |f: fn(&Held) -> f64| real(held.as_ref().map(f));
     let whole = held.as_ref().filter(|held| held.flux != 0.0);
@@ -1112,6 +1155,7 @@ fn row(object: i64, image: i64, [flux, error]: [f64; 2], held: Option<Held>) -> 
         of(|held| held.flux),
         real(whole.map(|held| held.error)),
         of(|held| held.base),
+        real(date),
     ]
 }
 
@@ -1167,7 +1211,7 @@ fn measure_all(work: &Transaction, new: &[Stored], sources: &[(i64, i64)]) -> Re
     let mut ask = work.prepare_cached(sql)?;
     for ((image, here), measured) in wanted.iter().zip(measured) {
         for (spot, measured) in here.iter().zip(measured) {
-            let Some(Measured { forced, past }) = measured else {
+            let Some(Measured { forced, date, past }) = measured else {
                 continue;
             };
             let known = |reference: i64| {
@@ -1179,7 +1223,8 @@ fn measure_all(work: &Transaction, new: &[Stored], sources: &[(i64, i64)]) -> Re
                 Some(past) => past.held(forced.error, known)?,
                 None => None,
             };
-            put.execute(row(spot.id, image.id, [forced.flux, forced.error], held))?;
+            let flux = [forced.flux, forced.error];
+            put.execute(row([spot.id, image.id], flux, held, date))?;
         }
     }
     Ok(())
@@ -1406,6 +1451,7 @@ mod tests {
             id,
             object: id,
             image: image(id, mjd),
+            mjd,
             candidate: 0,
             sky: moved([150.0, 2.0], step.map(|v| v / 3600.0)),
             flux: 500.0,
@@ -1422,6 +1468,7 @@ mod tests {
     fn evidence_with(flux: f64, trust: f64) -> f64 {
         let point = |id, mjd, flux| Point {
             image: image(id, mjd),
+            mjd,
             flux,
             error: 50.0,
             whole: None,
@@ -1590,10 +1637,10 @@ mod tests {
             let at = 150.0 + east / 3600.0;
             store.db.execute(sql, params![id, at]).unwrap();
             let sql = "INSERT INTO sources VALUES
-                       (?1, ?2, 1, ?3, ?4, 0, ?4, 1, 1, 1, NULL, NULL, NULL, NULL)";
+                       (?1, ?2, 1, ?3, ?4, 0, ?4, 1, 1, 1, NULL, NULL, NULL, NULL, NULL)";
             let row = params![seen, id, i as i64, at];
             store.db.execute(sql, row).unwrap();
-            let sql = "INSERT INTO forced VALUES (?1, 1, ?2, 1, NULL, NULL, NULL)";
+            let sql = "INSERT INTO forced VALUES (?1, 1, ?2, 1, NULL, NULL, NULL, NULL)";
             store.db.execute(sql, params![id, at]).unwrap();
         }
         store
