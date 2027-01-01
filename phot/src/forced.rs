@@ -18,8 +18,6 @@ const NOISY: f64 = 30.0;
 /// distances from the source.
 const FIT: f64 = 2.0;
 const SKY: std::ops::Range<f64> = 15.0..25.0;
-/// Without a missing pixel this close to it, a source can be placed.
-const CLEAN: f64 = 3.0;
 /// A source can be measured if missing pixels hide no more than this part of what tells
 /// its flux.
 const HIDDEN: f64 = 0.1;
@@ -640,33 +638,6 @@ fn take_stars(
         let around = Around::of(exposure, image, at);
         if let Some((at, flux)) = around.star(exposure, at) {
             add_star(image, exposure, at, -flux);
-            // The bad pixels that are left are not under it, so they hide little but its light.
-            let radius = 2.0 * CLEAN * exposure.psf.scale();
-            let radius2 = radius * radius;
-            let (ny, nx) = image.dim();
-            let y0 = (at[0] - radius - exposure.origin[0] as f64)
-                .floor()
-                .max(0.0) as usize;
-            let y1 = ((at[0] + radius - exposure.origin[0] as f64).ceil() as isize + 1)
-                .clamp(0, ny as isize) as usize;
-            let x0 = (at[1] - radius - exposure.origin[1] as f64)
-                .floor()
-                .max(0.0) as usize;
-            let x1 = ((at[1] + radius - exposure.origin[1] as f64).ceil() as isize + 1)
-                .clamp(0, nx as isize) as usize;
-            for y in y0..y1 {
-                let dy = (y + exposure.origin[0]) as f64 - at[0];
-                let dy2 = dy * dy;
-                for x in x0..x1 {
-                    let v = &mut image[[y, x]];
-                    if v.is_nan() {
-                        let dx = (x + exposure.origin[1]) as f64 - at[1];
-                        if dy2 + dx * dx <= radius2 {
-                            *v = 0.0;
-                        }
-                    }
-                }
-            }
             stars.push((at, flux));
         }
     }
@@ -770,9 +741,6 @@ impl Around {
     fn star(&self, exposure: &Exposure, near: [f64; 2]) -> Option<([f64; 2], f64)> {
         let psf = &exposure.psf;
         let at = self.center(psf, near, CLOSE * self.wide)?;
-        if !self.is_clean(at) {
-            return None;
-        }
         let (mut flux, error) = self.flux(psf, at)?;
         let sky = self.sky(at)?;
         let reach = (3.0 * HOST * self.wide).ceil() as i32;
@@ -784,6 +752,9 @@ impl Around {
         let (mut a, mut b) = ([0.0; 3], [0.0; 2]);
         for ((p, star), (_, host)) in self.model(psf, at, &self.spread).into_iter().zip(host) {
             let v = self.image[p] - sky;
+            if v.is_nan() {
+                continue;
+            }
             a = [a[0] + star * star, a[1] + star * host, a[2] + host * host];
             b = [b[0] + star * v, b[1] + host * v];
         }
@@ -805,12 +776,6 @@ impl Around {
     fn distance(&self, p: (usize, usize), at: [f64; 2]) -> f64 {
         let place = self.place(p);
         (place[0] - at[0]).hypot(place[1] - at[1])
-    }
-
-    /// Whether there are no bad pixels under a source.
-    fn is_clean(&self, at: [f64; 2]) -> bool {
-        let mut bad = self.image.indexed_iter().filter(|(_, v)| v.is_nan());
-        bad.all(|(p, _)| self.distance(p, at) > CLEAN * self.wide)
     }
 
     /// The pixels that a flux is fitted in and the PSF there of a source at a
