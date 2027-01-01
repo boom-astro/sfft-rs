@@ -16,6 +16,8 @@ Its core subtraction methods are the Saccadic Fast Fourier Transform (SFFT) algo
 
 ## Documentation
 
+Full rendered documentation is published to **[boom-astro.github.io/skydiff](https://boom-astro.github.io/skydiff/)** (built automatically from `docs/` via GitHub Pages):
+
 - **[Algorithms & Architecture](docs/algorithms.md)** — SFFT, ZOGY, and the undersampled fine-grid `Scene` + crowded PSF + ML scoring + stacking pipeline.
 - **[Supported Surveys & Cameras](docs/surveys.md)** — Roman WFI, JWST NIRCam, ZTF, DECam, and ATLAS file formats, masks, zero points, PSF handling, and adding new cameras.
 - **[`skydiff-alerts` Operations & CLI](docs/alerts-operations.md)** — Complete CLI reference, multi-node/HTCondor scaling (`alerts/osg/`), `store.sqlite` schema, and model training.

@@ -1,6 +1,6 @@
 # Alert Schema, Kafka Wire Format & BOOM Integration
 
-`skydiff-alerts` writes alerts in **RAPID v00.10 Avro format** ([`alerts/schema/`](../alerts/schema/)) so any broker or downstream consumer that parses RAPID alerts (including [BOOM](https://github.com/boom-astro/boom)) can ingest them directly.
+`skydiff-alerts` writes alerts in **RAPID v00.10 Avro format** ([`alerts/schema/`](https://github.com/boom-astro/skydiff/tree/main/alerts/schema)) so any broker or downstream consumer that parses RAPID alerts (including [BOOM](https://github.com/boom-astro/boom)) can ingest them directly.
 
 ---
 

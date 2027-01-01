@@ -79,7 +79,7 @@ skydiff-alerts watch PROGRAM FOLDER \
 
 ## Scaling Out on HTCondor / OSG (`alerts/osg/`)
 
-Because `measure` jobs are completely independent, large backlogs can be fanned out across HTCondor or OSG using the templates in [`alerts/osg/`](../alerts/osg/):
+Because `measure` jobs are completely independent, large backlogs can be fanned out across HTCondor or OSG using the templates in [`alerts/osg/`](https://github.com/boom-astro/skydiff/tree/main/alerts/osg):
 
 1. Generate jobs locally:
    ```bash
@@ -88,7 +88,7 @@ Because `measure` jobs are completely independent, large backlogs can be fanned 
    ls jobs/*.json | xargs -n1 basename -s .json > jobs.txt
    mkdir -p packs logs
    ```
-2. Submit with [`alerts/osg/measure.sub`](../alerts/osg/measure.sub) and [`alerts/osg/measure.sh`](../alerts/osg/measure.sh):
+2. Submit with [`alerts/osg/measure.sub`](https://github.com/boom-astro/skydiff/blob/main/alerts/osg/measure.sub) and [`alerts/osg/measure.sh`](https://github.com/boom-astro/skydiff/blob/main/alerts/osg/measure.sh):
    - Uses `/cvmfs/singularity.opensciencegrid.org/boom-astro/skydiff:latest` (synced from `ghcr.io/boom-astro/skydiff`).
    - Requests `4` CPUs (`RAYON_NUM_THREADS=4`), `4 GB` RAM, `8 GB` scratch disk, downloads images from MAST inside the job, writes `packs/$(name).pack`, and removes scratch images on exit.
    - Retries up to 3 times on transient archive/network failures (`max_retries = 3`).
@@ -98,7 +98,7 @@ Because `measure` jobs are completely independent, large backlogs can be fanned 
 
 ## Querying `store.sqlite` Directly
 
-`store.sqlite` uses WAL mode (`synchronous = NORMAL`) and five tables defined in [`alerts/src/store.rs`](../alerts/src/store.rs):
+`store.sqlite` uses WAL mode (`synchronous = NORMAL`) and five tables defined in [`alerts/src/store.rs`](https://github.com/boom-astro/skydiff/blob/main/alerts/src/store.rs):
 
 | Table | Primary Key | Key Columns |
 |---|---|---|
@@ -124,7 +124,7 @@ LIMIT 20;
 
 ## Training a Custom Real/Bogus Model
 
-The bundled model (`roman-4`) lives in [`alerts/model/`](../alerts/model/) alongside [`train.py`](../alerts/model/train.py):
+The bundled model (`roman-4`) lives in [`alerts/model/`](https://github.com/boom-astro/skydiff/tree/main/alerts/model) alongside [`train.py`](https://github.com/boom-astro/skydiff/blob/main/alerts/model/train.py):
 
 ```bash
 # 1. Generate synthetic transient & variable-star injection jobs
