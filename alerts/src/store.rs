@@ -42,6 +42,8 @@ const HOUR: f64 = 0.05;
 const AROUND: f64 = 12.0 / 3600.0;
 /// The least trust in those.
 const MOVING: f64 = 0.25;
+/// What an exposure takes from the evidence if it does not show what moves where it must be.
+const MISSED: f64 = 3.0;
 /// The glare of bright stars that halves the trust in other exposures.
 const GLARE: f64 = -0.2;
 /// What is on a line of light: its least significance, and its least brightness over
@@ -1236,9 +1238,15 @@ fn conclude<'a>(
     source: &Source,
     points: impl Iterator<Item = (&'a Stored, [f64; 2])>,
 ) -> Result<f64, Error> {
-    let stays = evidence(source, points);
+    let points: Vec<_> = points.collect();
+    let stays = evidence(source, points.iter().copied());
     let (moves, motion) = if can_move(source) {
-        motion(source, &around(work, source)?)
+        let here = &source.image;
+        let seen = points.iter().map(|(image, _)| *image);
+        let seen = seen.filter(|image| image.band == here.band);
+        let seen = seen.map(|image| (image.id, image.mjd));
+        let seen = seen.filter(|(_, mjd)| (mjd - here.mjd).abs() < HOUR);
+        motion(source, &around(work, source)?, seen.collect())
     } else {
         (0.0, [0.0; 2])
     };
@@ -1373,8 +1381,9 @@ fn around(db: &Connection, source: &Source) -> Result<Vec<Source>, Error> {
 }
 
 /// How much the detections around one support that it moves along a line, as a
-/// logarithm, and its motion in degrees per day north and east.
-fn motion(source: &Source, around: &[Source]) -> (f64, [f64; 2]) {
+/// logarithm, and its motion in degrees per day north and east. Exposures that saw the
+/// place, by their times, are against it if they do not show it on that line.
+fn motion(source: &Source, around: &[Source], seen: BTreeMap<i64, f64>) -> (f64, [f64; 2]) {
     let step = |other: &Source| {
         let east = (other.sky[0] - source.sky[0] + 540.0).rem_euclid(360.0) - 180.0;
         let east = east * source.sky[1].to_radians().cos();
@@ -1384,14 +1393,27 @@ fn motion(source: &Source, around: &[Source]) -> (f64, [f64; 2]) {
         let ratio = other.flux / source.flux;
         can_move(source) && (0.4..2.5).contains(&ratio) && other.trust > MOVING
     };
-    // Another detection counts more if it is likely real and few others are around.
-    let support = |other: &Source, radius: f64| {
-        let same = around.iter().filter(|o| o.image.id == other.image.id);
-        // On average every other such place has a detection.
-        let others = (same.count() as f64 - 1.0).max(0.5);
-        let chance = others * (radius / AROUND).powi(2);
-        (logit(other.score) - chance.ln()).min(EVIDENCE)
+    // What is like it in each other exposure.
+    let empty = seen.into_iter().map(|(id, mjd)| (id, (mjd, Vec::new())));
+    let mut shown: BTreeMap<i64, (f64, Vec<&Source>)> = empty.collect();
+    for other in around {
+        let image = shown.entry(other.image.id);
+        let (_, others) = image.or_insert((other.image.mjd, Vec::new()));
+        others.extend(Some(other).filter(like));
+    }
+    shown.remove(&source.image.id);
+    // How many others an image has within a radius by chance. On average every other such
+    // place has a detection.
+    let chance = |others: &[&Source], radius: f64| {
+        (others.len() as f64 - 1.0).max(0.5) * (radius / AROUND).powi(2)
     };
+    // Another detection counts more if it is likely real and few others are around.
+    let support = |other: &Source, chance: f64| (logit(other.score) - chance.ln()).min(EVIDENCE);
+    let reach = |mjd: f64| FASTEST * (mjd - source.image.mjd).abs();
+    let images = shown.values();
+    let any: f64 = images
+        .map(|(mjd, others)| chance(others, reach(*mjd)))
+        .sum();
     let same = |a: &Source, b: &Source| separation(a.sky, b.sky) < SAME;
     // What is steady is in both exposures at the place that it has in one.
     let steady = |other: &Source| {
@@ -1410,15 +1432,17 @@ fn motion(source: &Source, around: &[Source]) -> (f64, [f64; 2]) {
             continue;
         }
         let rate = [north / days, east / days];
-        let mut sum = support(first, FASTEST * days.abs());
-        let mut seen = vec![first.image.id];
-        for other in around.iter().filter(like) {
+        let on_line = |other: &&&Source| {
             let days = other.image.mjd - source.image.mjd;
             let there = step(other);
-            let off = (there[0] - rate[0] * days).hypot(there[1] - rate[1] * days);
-            if off < SAME && !seen.contains(&other.image.id) {
-                seen.push(other.image.id);
-                sum += support(other, SAME).max(0.0);
+            (there[0] - rate[0] * days).hypot(there[1] - rate[1] * days) < SAME
+        };
+        let mut sum = support(first, any);
+        for (id, (_, others)) in &shown {
+            if *id != first.image.id {
+                let there = others.iter().filter(on_line);
+                let there = there.map(|o| support(o, chance(others, SAME)));
+                sum += there.reduce(f64::max).map_or(-MISSED, |v| v.max(0.0));
             }
         }
         if sum > best.0 {
@@ -1585,20 +1609,30 @@ mod tests {
             near(2, 6.0, [0.05, -0.13], 0.8),
             near(3, 12.0, [0.1, -0.26], 0.8),
         ];
-        let (support, [north, east]) = motion(&new, &line);
+        let saw = |minutes: &[f64]| {
+            let times = minutes.iter().map(|m| 100.0 + m / 1440.0);
+            (2..).zip(times).collect::<BTreeMap<_, _>>()
+        };
+        let (support, [north, east]) = motion(&new, &line, saw(&[6.0, 12.0]));
         assert!(support > 8.0, "{support}");
         assert!((north * 150.0 - 0.5).abs() < 0.05, "{north}");
         assert!((east * 150.0 + 1.3).abs() < 0.05, "{east}");
         // Something unlikely next to it says little, and something far away nothing.
-        assert!(motion(&new, &[near(2, 6.0, [0.05, -0.13], 0.02)]).0 < 3.0);
-        assert_eq!(motion(&new, &[near(2, 6.0, [2.0, 0.0], 0.9)]).0, 0.0);
+        let next = |step, score| [near(2, 6.0, step, score)];
+        let pair = next([0.05, -0.13], 0.8);
+        assert!(motion(&new, &next([0.05, -0.13], 0.02), saw(&[6.0])).0 < 2.0);
+        assert_eq!(motion(&new, &next([2.0, 0.0], 0.9), saw(&[6.0])).0, 0.0);
+        // A pair says less if other exposures do not go on with it.
+        let alone = motion(&new, &pair, saw(&[6.0])).0;
+        assert!(alone > 2.0, "{alone}");
+        assert_eq!(motion(&new, &pair, saw(&[6.0, 12.0, 18.0, 24.0])).0, 0.0);
         // Two steady sources next to each other are no moving one.
         let mut pair = vec![
             near(2, 6.0, [0.05, -0.3], 0.9),
             near(2, 6.0, [0.01, 0.0], 0.9),
         ];
         pair[1].id = 3;
-        assert_eq!(motion(&new, &pair).0, 0.0);
+        assert_eq!(motion(&new, &pair, saw(&[6.0])).0, 0.0);
     }
 
     #[test]
