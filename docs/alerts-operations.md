@@ -1,6 +1,6 @@
 # `skydiff-alerts` Operations & CLI Reference
 
-`skydiff-alerts` is a standalone Rust binary that polls MAST for calibrated Roman WFI or JWST NIRCam exposures, runs undersampled image subtraction and real/bogus scoring, maintains a SQLite object/light-curve store, stacks multi-epoch differences, and publishes RAPID-compatible Avro alerts to disk or Kafka.
+`skydiff-alerts` is a standalone Rust binary that polls MAST for calibrated Roman WFI or JWST NIRCam exposures, or a folder for those of ZTF, runs image subtraction and real/bogus scoring, maintains a SQLite object/light-curve store, stacks multi-epoch differences, and publishes RAPID-compatible Avro alerts to disk or Kafka.
 
 ---
 
@@ -10,7 +10,7 @@
 
 ```bash
 skydiff-alerts watch PROGRAM FOLDER \
-  [--telescope roman|jwst] \
+  [--telescope roman|jwst|ztf] \
   [--since YYYY-MM-DDTHH:MM:SS] \
   [--kafka FILE] [--topic NAME] \
   [--detectors 1,2,...] \
@@ -24,11 +24,11 @@ skydiff-alerts watch PROGRAM FOLDER \
 |---|---|---|
 | `PROGRAM` | required | Integer program number, or `all` for every public program. For JWST, references are always searched across all programs; `PROGRAM` filters only which new images generate alerts. |
 | `FOLDER` | required | Working directory holding `catalog.jsonl`, `images/`, `packs/`, `alerts/`, and `store.sqlite`. Resumes cleanly on restart. |
-| `--telescope NAME` | `roman` | `roman` (`*_cal.asdf`, polls every 60 s, default topic `roman_alerts`) or `jwst` (`*_cal.fits`, polls every 600 s, default topic `jwst_alerts`). |
+| `--telescope NAME` | `roman` | `roman` (`*_cal.asdf`, polls every 60 s, default topic `roman_alerts`) or `jwst` (`*_cal.fits`, polls every 600 s, default topic `jwst_alerts`) or `ztf` (`*_sciimg.fits` with `*_mskimg.fits` and `*_refimg.fits` in `FOLDER/images`, which is read every 60 s and never emptied, default topic `ztf_alerts`). |
 | `--since DATE` | archive start | UTC ISO timestamp (`YYYY-MM-DDTHH:MM:SS`). Only images filed/released on or after this time are measured. |
 | `--kafka FILE` | none | librdkafka client properties file (at minimum `bootstrap.servers=HOST:PORT`). Alerts remain unsent and retry every 60 s if brokers are unreachable. |
-| `--topic NAME` | `roman_alerts` / `jwst_alerts` | Override Kafka topic (requires `--kafka`). |
-| `--detectors LIST` | all | Comma-separated detector numbers (`1..=18` for Roman WFI, `1..=10` for JWST NIRCam). Useful for partitioning a survey across hosts. |
+| `--topic NAME` | `roman_alerts` / `jwst_alerts` / `ztf_alerts` | Override Kafka topic (requires `--kafka`). |
+| `--detectors LIST` | all | Comma-separated detector numbers (`1..=18` for Roman WFI, `1..=10` for JWST NIRCam, `1..=64` for ZTF). Useful for partitioning a survey across hosts. |
 | `--near RA,DEC,R` | whole sky | Restrict to images whose centers fall within `R` degrees of `(RA, DEC)`. |
 | `--together N` | `1` | Number of images measured concurrently inside one process (split `RAYON_NUM_THREADS` accordingly). |
 | `--keep GB` | `500` | Disk cache cap for `images/` (oldest unused files are evicted after every visit). |
@@ -38,7 +38,7 @@ skydiff-alerts watch PROGRAM FOLDER \
 
 | Command | Purpose |
 |---|---|
-| `search PROGRAM SINCE CATALOG [--telescope NAME]` | Query MAST for images released since `SINCE` (UTC) and append new entries to `CATALOG` (JSONL). |
+| `search PROGRAM SINCE CATALOG [--telescope NAME] [--images DIR]` | Query MAST for images released since `SINCE` (UTC), or for ZTF read `DIR` (default `images`), and append new entries to `CATALOG` (JSONL). |
 | `plan CATALOG SINCE JOBS [--apart HOURS]` | Write one job JSON per image filed since `SINCE` (MJD) into `JOBS/`. `--apart HOURS` enables using both earlier and later references separated by at least `HOURS` (useful for TNO/slow-mover searches and first-visit differences). |
 | `measure JOB PACK [--images DIR] [--model FILE]` | Subtract references from one science image and write a compressed `.pack`. Use `--model none` to skip scoring (e.g. when generating training data). |
 | `batch FOLDER JOBS [--images DIR] [--together N] [--keep GB] [--model FILE]` | Run all unfinished jobs listed in `JOBS` (one job name per line), resuming where a prior run stopped. |
@@ -102,7 +102,7 @@ Because `measure` jobs are completely independent, large backlogs can be fanned 
 
 | Table | Primary Key | Key Columns |
 |---|---|---|
-| `images` | `id` | `name` (unique), `band`, `detector` (`0` for stacks, `1..=18` Roman, `1..=10` JWST), `mjd`, `ra`, `dec`, `north`, `east`, `depth`, `pack` |
+| `images` | `id` | `name` (unique), `band`, `detector` (`0` for stacks, `1..=18` Roman, `1..=10` JWST, `1..=64` ZTF), `mjd`, `ra`, `dec`, `north`, `east`, `depth`, `pack` |
 | `objects` | `id` | `zone` (1″ Dec strip), `ra`, `dec`, `ra0`, `dec0`, `weight` |
 | `sources` | `id` | `object`, `image`, `candidate`, `ra`, `dec`, `flux`, `error`, `score` (single-image), `trust`, `total` (multi-exposure score), `north`, `east` (proper motion if moving), `sent` (MJD when emitted), `mjd` (exact per-place date for stacks) |
 | `forced` | `(object, image)` | `flux`, `error`, `held` (flux held in references), `whole` (total flux error), `base` (baseline error), `mjd` (per-pixel stack MJD) |

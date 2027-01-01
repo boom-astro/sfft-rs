@@ -19,6 +19,7 @@ Bytes 5..     : Raw Avro datum (no embedded schema header)
 |---|---|---|---|
 | **Single-image Roman alerts** | `10` | `roman_alerts` | Identical wire framing to RAPID v00.10 |
 | **Single-image JWST alerts** | `10` | `jwst_alerts` | Same schema; Roman-only fields are `null` |
+| **Single-image ZTF alerts** | `10` | `ztf_alerts` | As JWST's: `program` is the field, `detector` is `4 × (CCD − 1) + quadrant`, `observation` is the night, `visit` the fraction of the day in the file name, and `band` is `ZTF_g`, `ZTF_r` or `ZTF_i` |
 | **Stacked alerts (`--stacks`)** | `1000010` | *(use a dedicated `--topic`)* | Adds top-level `stack` record (`skydiff.v01.stack`) |
 
 - **Kafka partition key**: `objectId` (decimal ASCII string), guaranteeing all alerts for a given astronomical object arrive in order within a partition.
@@ -103,4 +104,4 @@ Attached to every alert emitted with `--stacks` (field names aligned with Argus 
 | `misfit`, `major`, `minor` | `float` | PSF fit residual and major/minor axis widths relative to a point source |
 | `sourceNoiseShare` | `float` | Fraction of variance coming from underlying bright sources |
 | `skyScatter` | `float` | Empirical blank-sky scatter divided by nominal image errors |
-| `refDiffFlux`, `refDiffFluxErr` | `float?` | Flux and error at the same sky position in the differences of the references themselves (a flaw in a reference appears with the opposite sign) |
+| `refDiffFlux`, `refDiffFluxErr` | `float?` | Flux and error at the same sky position in the differences of the references themselves (a flaw in a reference appears with the opposite sign); for ZTF, from images taken long before |

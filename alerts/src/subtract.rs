@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use skydiff::Mapping;
 
 use crate::blend::Blend;
+use crate::ground::{Ground, is_from_ground};
 use crate::leftover::Spiky;
 use crate::points::{self, Change, Frame};
 use crate::polish::Missed;
@@ -86,6 +87,8 @@ pub enum Unused {
     Scale(f64),
     #[error("{0} stars are in both but none has the same shape")]
     Blurred(usize),
+    #[error("{0}")]
+    Unmatched(String),
 }
 
 /// A new image and the references that match it.
@@ -100,6 +103,8 @@ pub struct Subtraction<'a> {
     placed: Option<Placed>,
     /// The spikes of its stars, unless it is crowded.
     spikes: Option<Spiky>,
+    /// The difference with the only reference of an image from the ground.
+    ground: Option<Ground>,
 }
 
 /// A new image less its references.
@@ -130,6 +135,10 @@ pub struct Subtracted {
     pub placed: Option<Placed>,
     /// Where spikes of bright stars are left.
     pub spikes: Option<Array2<bool>>,
+    /// What a source looks like in the difference, if not as in the new image.
+    pub shape: Option<Shape>,
+    /// The reference without the filter of the difference, if there is one.
+    pub plain: Option<Array2<f32>>,
 }
 
 impl<'a> Subtraction<'a> {
@@ -154,6 +163,7 @@ impl<'a> Subtraction<'a> {
             shapes: Vec::new(),
             placed: None,
             spikes: Spiky::find(science),
+            ground: None,
         }
     }
 
@@ -209,6 +219,20 @@ impl<'a> Subtraction<'a> {
             let q = reference.wcs.locate(science.wcs.direction(at))?;
             Some(shift.there(q))
         });
+        let quality = Quality {
+            expected,
+            found,
+            shift: shift.at([ny, nx].map(|n| (n as f64 - 1.0) / 2.0)),
+            offset,
+            scale,
+            scatter: reference.scatter,
+        };
+        if is_from_ground(science) {
+            let there = |q| science.wcs.locate(reference.wcs.direction(shift.back(q)));
+            let ground = Ground::new(science, reference, &back, there);
+            self.ground = Some(ground.map_err(|why| Unused::Unmatched(why.to_string()))?);
+            return Ok(quality);
+        }
         let there = Mapping::new(reference.image.dim(), |q| {
             science.wcs.locate(reference.wcs.direction(shift.back(q)))
         });
@@ -236,14 +260,7 @@ impl<'a> Subtraction<'a> {
         if let (Some(spikes), Some(added)) = (&mut self.spikes, self.references.last()) {
             spikes.add(reference, added);
         }
-        Ok(Quality {
-            expected,
-            found,
-            shift: shift.at([ny, nx].map(|n| (n as f64 - 1.0) / 2.0)),
-            offset,
-            scale,
-            scatter: reference.scatter,
-        })
+        Ok(quality)
     }
 
     /// The flux of the new image's stars on a reference over that on the image itself,
@@ -281,6 +298,9 @@ impl<'a> Subtraction<'a> {
     }
 
     pub fn finish(mut self) -> Result<Subtracted, Error> {
+        if let Some(ground) = self.ground.take() {
+            return ground.finish(self.science);
+        }
         if self.references.is_empty() {
             return Err(Error::Input("no reference matches the image".into()));
         }
@@ -303,28 +323,9 @@ impl<'a> Subtraction<'a> {
             .and(&scene.weight)
             .par_for_each(|v, weight| *v += shared / weight);
         let spikes = self.spikes.map(|spikes| spikes.left(&image, &variance));
-        let inexact = inexact(&image, &variance, &change, science.fit.view());
-        // Where stars crowd, what they leave also comes from those that nobody can tell apart.
-        let left = science
-            .crowded
-            .then(|| Left::measure(&image, &variance, &change))
-            .flatten();
-        let mut doubt = change.mapv_into(|change| match &left {
-            Some(left) => left.variance(change),
-            None => (inexact * change).powi(2),
-        });
-        let more = Alike::measure(science, shape, &image, &variance, &doubt);
-        Zip::from(&mut variance)
-            .and(&mut doubt)
-            .par_for_each(|v, doubt| {
-                if *doubt > 0.0 {
-                    let own = more.factor(*doubt) * *doubt;
-                    *v += own;
-                    *doubt = own / *v;
-                }
-            });
+        let (mut variance, mut doubt, inexact) =
+            with_doubt(science, shape, &image, variance, &reference);
         let spikes = spikes.map(|left| left.add_to(&mut variance, &mut doubt));
-        let inexact = inexact * (more.0[more.0.len() / 2].1 / 2.0).exp();
         Ok(Subtracted {
             image,
             variance,
@@ -332,14 +333,50 @@ impl<'a> Subtraction<'a> {
             depth: scene.depth,
             doubt,
             disagreement: scene.misfit,
-            inexact: f64::from(inexact),
+            inexact,
             sources,
             holes: scene.holes,
             weights,
             placed: self.placed,
             spikes,
+            shape: None,
+            plain: None,
         })
     }
+}
+
+/// Adds what bright sources leave in a difference to its variance. Gives that, the part of it
+/// from them, and how much of their light is left.
+pub(crate) fn with_doubt(
+    science: &Exposure,
+    shape: &Shape,
+    image: &Array2<f32>,
+    mut variance: Array2<f32>,
+    reference: &Array2<f32>,
+) -> (Array2<f32>, Array2<f32>, f64) {
+    let change = change(reference.view());
+    let inexact = inexact(image, &variance, &change, science.fit.view());
+    // Where stars crowd, what they leave also comes from those that nobody can tell apart.
+    let left = science
+        .crowded
+        .then(|| Left::measure(image, &variance, &change))
+        .flatten();
+    let mut doubt = change.mapv_into(|change| match &left {
+        Some(left) => left.variance(change),
+        None => (inexact * change).powi(2),
+    });
+    let more = Alike::measure(science, shape, image, &variance, &doubt);
+    Zip::from(&mut variance)
+        .and(&mut doubt)
+        .par_for_each(|v, doubt| {
+            if *doubt > 0.0 {
+                let own = more.factor(*doubt) * *doubt;
+                *v += own;
+                *doubt = own / *v;
+            }
+        });
+    let inexact = inexact * (more.0[more.0.len() / 2].1 / 2.0).exp();
+    (variance, doubt, f64::from(inexact))
 }
 
 /// The sky of the references.
@@ -460,7 +497,7 @@ fn struck(rays: ArrayView2<bool>, image: ArrayView2<f32>, noise: f32) -> Option<
 }
 
 /// The median of some of the values.
-fn usual(values: &Array2<f32>) -> f32 {
+pub(crate) fn usual(values: &Array2<f32>) -> f32 {
     let some = values.iter().step_by(101).copied();
     let mut some: Vec<f32> = some.filter(|v| v.is_finite()).collect();
     if some.is_empty() {

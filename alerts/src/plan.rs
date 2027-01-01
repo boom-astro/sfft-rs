@@ -1,8 +1,8 @@
 use phot::unit_vector;
 use serde::{Deserialize, Serialize};
 
-use crate::Error;
 use crate::measure::Job;
+use crate::{Error, ztf};
 
 /// Positions along each axis of a detector where its references are counted.
 const POINTS: usize = 12;
@@ -118,8 +118,19 @@ impl Known {
 
 /// The references that make each place of the new image deepest with the fewest files,
 /// best first. Those of long ago count more, as what changes slowly is still in recent
-/// ones. `None` if they cover too little.
+/// ones. `None` if they cover too little. ZTF has one deep reference for each place.
 pub fn plan(new: &Known, known: &[Known], rules: &Rules) -> Option<Job> {
+    if let Some(reference) = ztf::reference(&new.name) {
+        return Some(Job {
+            science: new.name.clone(),
+            references: vec![reference],
+            beside: Vec::new(),
+            exposure_time: new.exposure_time,
+            most: 1,
+            threshold: 5.0,
+            fakes: Vec::new(),
+        });
+    }
     let middle = new.middle();
     let plane = Plane::at(middle);
     let here = plane.outline(new);

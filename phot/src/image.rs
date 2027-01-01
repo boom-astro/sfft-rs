@@ -24,7 +24,7 @@ pub struct Image {
     pub camera: Camera,
     /// The filter, such as `F158` or `ZTF_r`.
     pub band: String,
-    /// The middle of the exposure, UTC; NaN for a stack.
+    /// The middle of the exposure, UTC; the last of its exposures for a stack.
     pub mjd: f64,
     /// Nanojanskys per unit of the image.
     pub njy: f64,

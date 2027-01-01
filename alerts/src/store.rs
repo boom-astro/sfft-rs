@@ -9,9 +9,11 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use crate::stacks::Place;
 use crate::subtract::is_placed;
 use crate::{
-    Candidate, Error, Forced, Grid, Header, Name, Pack, Packed, Quality, Reference, Telescope,
+    Candidate, Cell, Error, Forced, Grid, Header, Name, Pack, Packed, Quality, Reference, Telescope,
 };
 
+/// Distances are those in images of Roman; [`Telescope::coarse`] tells those of others.
+///
 /// Detections at most this far apart, in degrees, are of one object: 0.09 arcseconds
 /// or, if larger, this many times the error of the position.
 const SAME: f64 = 0.09 / 3600.0;
@@ -55,8 +57,6 @@ const STREAK: f64 = 5.0;
 const STREAK_SHARE: f64 = 0.1;
 /// The most that one other exposure adds to the evidence.
 const EVIDENCE: f64 = 6.0;
-/// A detector reaches this far from its middle, in degrees.
-const REACH: f64 = 0.1;
 /// The least significance of what is still there.
 const THERE: f64 = 3.0;
 /// Detections with this score are likely real, unless an image has more of them than
@@ -161,6 +161,15 @@ impl Stored {
     /// Whether it is a stack, which is of no one detector.
     fn is_stack(&self) -> bool {
         self.detector == 0
+    }
+
+    fn coarse(&self) -> f64 {
+        Telescope::of(&self.name).coarse()
+    }
+
+    /// Whether it can reach a place.
+    fn reaches(&self, sky: [f64; 2]) -> bool {
+        separation(sky, self.middle) < Telescope::of(&self.name).reach()
     }
 }
 
@@ -383,11 +392,12 @@ impl Store {
         // One transaction, as each search would lock the file on its own.
         let earlier = earlier.db.unchecked_transaction()?;
         let mine = objects(&work)?;
+        let coarse = coarse(&work)?;
         let mut pairs = Vec::new();
         for (id, at, weight) in &mine {
             let error2 = |weight: f64| 1.0 / (weight * 3600.0 * 3600.0);
-            for (far, (old, _, other)) in near(&earlier, *at, 2.0 * SAME)? {
-                if far <= same((error2(*weight) + error2(other)).sqrt()) {
+            for (far, (old, _, other)) in near(&earlier, *at, 2.0 * coarse * SAME)? {
+                if far <= same((error2(*weight) + error2(other)).sqrt(), coarse) {
                     pairs.push((far, *id, old));
                 }
             }
@@ -482,14 +492,15 @@ impl Store {
     pub fn link(&mut self, area: &Area, least: f64, keep: f64) -> Result<usize, Error> {
         let work = self.db.transaction()?;
         let mut images = images(&work)?;
-        images.retain(|image| area.holds(image.middle, REACH));
+        images.retain(|image| area.holds(image.middle, Telescope::of(&image.name).reach()));
         images.sort_by(|a, b| a.mjd.total_cmp(&b.mjd));
         // What moves can come from outside, and has its alert there.
         let read = |image: &Stored| {
             let header = Pack::header(&image.pack)?;
             let scale = header.plate.scale();
             let mut here = shown(header.candidates, least);
-            here.retain(|(_, one)| area.holds(moved(one.sky, image.offset), AROUND));
+            let around = image.coarse() * AROUND;
+            here.retain(|(_, one)| area.holds(moved(one.sky, image.offset), around));
             Ok((scale, here))
         };
         let shown = images.par_iter().map(read);
@@ -507,7 +518,7 @@ impl Store {
         // heap-allocated `Past` vectors) for all objects. `Past` is only needed for the small
         // fraction of `kept` objects after `conclude`.
         let fluxes = |(k, image): (usize, &Stored)| {
-            let here = |spot: &Spot| separation(spot.at, image.middle) < REACH;
+            let here = |spot: &Spot| image.reaches(spot.at);
             let own = objects.iter().enumerate().filter(|(_, spot)| here(spot));
             let (own, spots): (Vec<usize>, Vec<Spot>) = own.map(|(o, spot)| (o, *spot)).unzip();
             if own.is_empty() {
@@ -625,6 +636,11 @@ impl Store {
         Ok(image.optional()?)
     }
 
+    /// The telescope that took its images.
+    pub fn telescope(&self) -> Result<Telescope, Error> {
+        telescope(&self.db)
+    }
+
     /// The bands that it has images of.
     pub fn bands(&self) -> Result<Vec<String>, Error> {
         let mut ask = self
@@ -653,6 +669,30 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// The first images of a band that can reach into a cell, up to a time (MJD).
+    pub fn first(
+        &self,
+        cell: Cell,
+        band: &str,
+        end: f64,
+        most: usize,
+    ) -> Result<Vec<Stored>, Error> {
+        let [_, dec] = cell.middle();
+        let far = cell.reach();
+        let sql = format!(
+            "SELECT {IMAGE} FROM images i WHERE i.dec BETWEEN ?1 AND ?2
+             AND i.band = ?3 AND i.mjd <= ?4 ORDER BY i.mjd, i.id"
+        );
+        let mut ask = self.db.prepare_cached(&sql)?;
+        let rows = ask.query_map(params![dec - far, dec + far, band, end], |row| {
+            stored(row, 0)
+        })?;
+        let is_near = |image: &rusqlite::Result<Stored>| {
+            image.as_ref().map_or(true, |i| cell.is_near(i.middle))
+        };
+        Ok(rows.filter(is_near).take(most).collect::<Result<_, _>>()?)
+    }
+
     /// The best total score of what is detected at a place in images of a band after one
     /// time and up to another (MJD); 0 if nothing is.
     pub fn known(&self, sky: [f64; 2], band: &str, [after, end]: [f64; 2]) -> Result<f64, Error> {
@@ -661,7 +701,7 @@ impl Store {
                    WHERE s.object = ?1 AND i.band = ?2 AND i.mjd > ?3 AND i.mjd <= ?4";
         let mut ask = self.db.prepare_cached(sql)?;
         let mut best = 0.0;
-        for (_, (object, ..)) in near(&self.db, sky, LEFT)? {
+        for (_, (object, ..)) in near(&self.db, sky, coarse(&self.db)? * LEFT)? {
             let found = ask.query_row(params![object, band, after, end], |row| row.get(0));
             best = f64::max(best, found.optional()?.flatten().unwrap_or(0.0));
         }
@@ -908,8 +948,19 @@ pub(crate) fn moved([ra, dec]: [f64; 2], [north, east]: [f64; 2]) -> [f64; 2] {
 }
 
 /// How far apart what is the same can be, by the error of the distance, in degrees.
-fn same(error: f64) -> f64 {
-    (SAME_SIGMA * error).clamp(SAME, 2.0 * SAME)
+fn same(error: f64, coarse: f64) -> f64 {
+    (SAME_SIGMA * error).clamp(coarse * SAME, 2.0 * coarse * SAME)
+}
+
+/// The telescope of the images of a store, which are all of one.
+fn telescope(db: &Connection) -> Result<Telescope, Error> {
+    let mut ask = db.prepare_cached("SELECT name FROM images LIMIT 1")?;
+    let name: Option<String> = ask.query_row([], |row| row.get(0)).optional()?;
+    Ok(Telescope::of(&name.unwrap_or_default()))
+}
+
+fn coarse(db: &Connection) -> Result<f64, Error> {
+    Ok(telescope(db)?.coarse())
 }
 
 /// Degrees between positions close to each other.
@@ -933,9 +984,10 @@ fn link(
         .hypot(0.05)
         * scale;
     let zone = (sky[1] / ZONE).floor() as i64;
-    let close = same(error).max(LINK);
+    let coarse = image.coarse();
+    let close = same(error, coarse).max(coarse * LINK);
     let most = if candidate.score.is_some_and(|score| score < LIKELY) {
-        close.max(LEFT)
+        close.max(coarse * LEFT)
     } else {
         close
     };
@@ -1038,11 +1090,11 @@ type Placed = (i64, [f64; 2], f64);
 
 /// The objects at most this far from a place, in degrees, and how far they are.
 fn near(db: &Connection, sky: [f64; 2], most: f64) -> Result<Vec<(f64, Placed)>, Error> {
-    let zone = (sky[1] / ZONE).floor() as i64;
+    let zones = [sky[1] - most, sky[1] + most].map(|dec| (dec / ZONE).floor() as i64);
     let width = most / sky[1].to_radians().cos().max(1e-6);
     let sql = "SELECT id, ra, dec, weight FROM objects
                WHERE zone BETWEEN ?1 AND ?2 AND ra BETWEEN ?3 AND ?4";
-    let range = params![zone - 1, zone + 1, sky[0] - width, sky[0] + width];
+    let range = params![zones[0], zones[1], sky[0] - width, sky[0] + width];
     let mut ask = db.prepare_cached(sql)?;
     let found = ask.query_map(range, |row| {
         Ok((row.get(0)?, [row.get(1)?, row.get(2)?], row.get(3)?))
@@ -1258,9 +1310,11 @@ fn measure_all(work: &Transaction, new: &[Stored], sources: &[(i64, i64)]) -> Re
     );
     let mut ask = work.prepare(&sql)?;
     let mut images: BTreeMap<i64, Stored> = BTreeMap::new();
-    for [ra, dec] in new.iter().map(|image| image.middle) {
-        let width = 2.0 * REACH / dec.to_radians().cos().max(1e-6);
-        let range = params![dec - 2.0 * REACH, dec + 2.0 * REACH, ra, width];
+    let reach = |image: &Stored| Telescope::of(&image.name).reach();
+    for image in new {
+        let ([ra, dec], far) = (image.middle, 2.0 * reach(image));
+        let width = far / dec.to_radians().cos().max(1e-6);
+        let range = params![dec - far, dec + far, ra, width];
         for image in ask.query_map(range, |row| stored(row, 0))? {
             let image = image?;
             images.insert(image.id, image);
@@ -1269,12 +1323,12 @@ fn measure_all(work: &Transaction, new: &[Stored], sources: &[(i64, i64)]) -> Re
     let names: HashMap<&str, i64> = images.values().map(|i| (&*i.name, i.id)).collect();
     let mut wanted = Vec::new();
     for image in images.values() {
-        let near = |spot: &Spot| separation(spot.at, image.middle) < REACH;
+        let near = |spot: &Spot| image.reaches(spot.at);
         let mut here: Vec<Spot> = fresh.iter().copied().filter(near).collect();
         if new.iter().any(|new| new.id == image.id) {
-            let [ra, dec] = image.middle;
-            let width = REACH / dec.to_radians().cos().max(1e-6);
-            let zones = [dec - REACH, dec + REACH].map(|d| (d / ZONE).floor() as i64);
+            let ([ra, dec], far) = (image.middle, reach(image));
+            let width = far / dec.to_radians().cos().max(1e-6);
+            let zones = [dec - far, dec + far].map(|d| (d / ZONE).floor() as i64);
             let sql = format!(
                 "SELECT {SPOT} FROM objects o WHERE o.zone BETWEEN ?1 AND ?2
                  AND (abs(o.ra - ?3) < ?4 OR abs(o.ra - ?3) > 360 - ?4)"
@@ -1441,8 +1495,9 @@ fn can_move(source: &Source) -> bool {
 /// Detections around one in exposures of the same band and hour, its own included.
 fn around(db: &Connection, source: &Source) -> Result<Vec<Source>, Error> {
     let [ra, dec] = source.sky;
-    let width = AROUND / dec.to_radians().cos().max(1e-6);
-    let zones = [dec - AROUND, dec + AROUND].map(|d| (d / ZONE).floor() as i64);
+    let most = source.image.coarse() * AROUND;
+    let width = most / dec.to_radians().cos().max(1e-6);
+    let zones = [dec - most, dec + most].map(|d| (d / ZONE).floor() as i64);
     let sql = format!(
         "SELECT {SOURCE}, {IMAGE} FROM objects o JOIN sources s ON s.object = o.id
          JOIN images i ON i.id = s.image
@@ -1464,7 +1519,7 @@ fn around(db: &Connection, source: &Source) -> Result<Vec<Source>, Error> {
     let mut ask = db.prepare_cached(&sql)?;
     let rows = ask.query_map(range, as_source)?;
     let mut found: Vec<Source> = rows.collect::<Result<_, _>>()?;
-    found.retain(|other| separation(other.sky, source.sky) < AROUND);
+    found.retain(|other| separation(other.sky, source.sky) < most);
     Ok(found)
 }
 
@@ -1472,6 +1527,8 @@ fn around(db: &Connection, source: &Source) -> Result<Vec<Source>, Error> {
 /// logarithm, and its motion in degrees per day north and east. Exposures that saw the
 /// place, by their times, are against it if they do not show it on that line.
 fn motion(source: &Source, around: &[Source], seen: BTreeMap<i64, f64>) -> (f64, [f64; 2]) {
+    let coarse = source.image.coarse();
+    let [alike, moved, fastest, far] = [SAME, MOVED, FASTEST, AROUND].map(|v| coarse * v);
     let step = |other: &Source| {
         let east = (other.sky[0] - source.sky[0] + 540.0).rem_euclid(360.0) - 180.0;
         let east = east * source.sky[1].to_radians().cos();
@@ -1493,16 +1550,16 @@ fn motion(source: &Source, around: &[Source], seen: BTreeMap<i64, f64>) -> (f64,
     // How many others an image has within a radius by chance. On average every other such
     // place has a detection.
     let chance = |others: &[&Source], radius: f64| {
-        (others.len() as f64 - 1.0).max(0.5) * (radius / AROUND).powi(2)
+        (others.len() as f64 - 1.0).max(0.5) * (radius / far).powi(2)
     };
     // Another detection counts more if it is likely real and few others are around.
     let support = |other: &Source, chance: f64| (logit(other.score) - chance.ln()).min(EVIDENCE);
-    let reach = |mjd: f64| FASTEST * (mjd - source.image.mjd).abs();
+    let reach = |mjd: f64| fastest * (mjd - source.image.mjd).abs();
     let images = shown.values();
     let any: f64 = images
         .map(|(mjd, others)| chance(others, reach(*mjd)))
         .sum();
-    let same = |a: &Source, b: &Source| separation(a.sky, b.sky) < SAME;
+    let same = |a: &Source, b: &Source| separation(a.sky, b.sky) < alike;
     // What is steady is in both exposures at the place that it has in one.
     let steady = |other: &Source| {
         around.iter().any(|o| {
@@ -1516,20 +1573,20 @@ fn motion(source: &Source, around: &[Source], seen: BTreeMap<i64, f64>) -> (f64,
         let days = first.image.mjd - source.image.mjd;
         let [north, east] = step(first);
         let distance = north.hypot(east);
-        if distance < MOVED || distance > FASTEST * days.abs() || steady(first) {
+        if distance < moved || distance > fastest * days.abs() || steady(first) {
             continue;
         }
         let rate = [north / days, east / days];
         let on_line = |other: &&&Source| {
             let days = other.image.mjd - source.image.mjd;
             let there = step(other);
-            (there[0] - rate[0] * days).hypot(there[1] - rate[1] * days) < SAME
+            (there[0] - rate[0] * days).hypot(there[1] - rate[1] * days) < alike
         };
         let mut sum = support(first, any);
         for (id, (_, others)) in &shown {
             if *id != first.image.id {
                 let there = others.iter().filter(on_line);
-                let there = there.map(|o| support(o, chance(others, SAME)));
+                let there = there.map(|o| support(o, chance(others, alike)));
                 sum += there.reduce(f64::max).map_or(-MISSED, |v| v.max(0.0));
             }
         }

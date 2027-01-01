@@ -32,6 +32,8 @@ const GAIN: f64 = 6.2;
 const READ: f64 = 10.0;
 /// The share of the saturation level up to which pixels respond linearly.
 const LINEAR: f64 = 0.8;
+/// From Julian dates to modified ones.
+const MJD: f64 = 2_400_000.5;
 
 pub fn holds(fits: &Fits) -> bool {
     fits.headers().iter().any(|header| header.has("DBRCID"))
@@ -54,13 +56,17 @@ pub fn open(path: &Path, mut fits: Fits) -> Result<Image, Error> {
                 "its header does not tell its electrons".into(),
             ));
         }
-        (f64::NAN, gain, READ * frames.sqrt(), Light::All)
+        let last = header.number("JDEND").map_or(f64::NAN, |day| day - MJD);
+        (last, gain, READ * frames.sqrt(), Light::All)
     } else {
         let middle = header.number("OBSMJD")? + header.number("EXPTIME")? / 86_400.0 / 2.0;
         (middle, GAIN, READ, light(&header)?)
     };
     let mut data = fits.image(part)?;
-    if !is_stack {
+    if is_stack {
+        // Where no exposure reaches.
+        data.mapv_inplace(|v| if v == 0.0 { f32::NAN } else { v });
+    } else {
         let mut mask = Fits::open(&beside(path, "sciimg", "mskimg")?)?;
         let part = image(&mask)?.0;
         let mask = mask.image(part)?;

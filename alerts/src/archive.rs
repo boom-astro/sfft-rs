@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Write, copy};
 use std::path::{Path, PathBuf};
@@ -11,7 +11,7 @@ use serde_json::json;
 
 use crate::name::{NIRCAM, nircam};
 use crate::plan::corners;
-use crate::{Error, Known, Telescope, now};
+use crate::{Error, Known, Telescope, now, ztf};
 
 const ROMAN: &str = "https://mast.stsci.edu/search/roman/api/v0.1";
 const JWST: &str = "https://mast.stsci.edu/search/jwst/api/v0.1";
@@ -25,13 +25,15 @@ const MANY: usize = 50_000;
 const RECENT: f64 = 30.0;
 const TRIES: u32 = 5;
 
-/// The public images of a telescope at MAST.
+/// The public images of a telescope at MAST, or those of ZTF in a folder.
 pub struct Archive {
     agent: ureq::Agent,
     /// Where images are kept.
     pub images: PathBuf,
     /// The images that are being copied, each by one thread.
     copying: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// The images of the folder that a search gave.
+    seen: Mutex<HashSet<String>>,
 }
 
 #[derive(Deserialize)]
@@ -87,6 +89,7 @@ impl Archive {
             agent: config.into(),
             images: images.into(),
             copying: Mutex::default(),
+            seen: Mutex::default(),
         }
     }
 
@@ -101,16 +104,18 @@ impl Archive {
         match telescope {
             Telescope::Roman => self.roman(program, since),
             Telescope::Jwst => self.jwst(program, since),
+            Telescope::Ztf => {
+                let since = parse_mjd(since).ok_or_else(|| no_date(since))?;
+                let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut found = ztf::search(&self.images, since, &mut seen)?;
+                found.retain(|image| program.is_none_or(|program| image.program == program));
+                Ok(found)
+            }
         }
     }
 
     fn jwst(&self, program: Option<i32>, since: &str) -> Result<Vec<Known>, Error> {
-        let bad = || {
-            Error::Input(format!(
-                "{since:?} is not a date such as 2026-12-28T03:00:00"
-            ))
-        };
-        let (since, now) = (parse_mjd(since).ok_or_else(bad)?, now());
+        let (since, now) = (parse_mjd(since).ok_or_else(|| no_date(since))?, now());
         let together = if now - since < RECENT {
             NIRCAM.len()
         } else {
@@ -202,7 +207,14 @@ impl Archive {
 
     /// The file of an image, copied from the archive unless it is here.
     pub fn get(&self, name: &str) -> Result<PathBuf, Error> {
-        let ending = Telescope::of(name).ending();
+        let telescope = Telescope::of(name);
+        let ending = telescope.ending();
+        if telescope == Telescope::Ztf {
+            let file = |name: String| Some(self.images.join(name)).filter(|path| path.exists());
+            return file(name.into())
+                .or_else(|| file(format!("{name}{ending}")))
+                .ok_or_else(|| Error::Input(format!("no {name} in {}", self.images.display())));
+        }
         let name = name.trim_end_matches(ending);
         let path = self.images.join(format!("{name}{ending}"));
         let own = {
@@ -227,6 +239,7 @@ impl Archive {
         let archive = match telescope {
             Telescope::Roman => ROMAN,
             Telescope::Jwst => JWST,
+            Telescope::Ztf => return Err(Error::Input("ZTF's images are not copied".into())),
         };
         let ask = self.agent.get(format!("{archive}/retrieve_product"));
         let ask = ask.query("product_name", format!("{name}{}", telescope.ending()));
@@ -249,6 +262,12 @@ impl Archive {
         }
         done
     }
+}
+
+fn no_date(text: &str) -> Error {
+    Error::Input(format!(
+        "{text:?} is not a date such as 2026-12-28T03:00:00"
+    ))
 }
 
 fn known(row: Row) -> Option<Known> {

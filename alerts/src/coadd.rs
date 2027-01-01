@@ -45,7 +45,8 @@ const DARK: f64 = 0.3;
 /// The scores of likely candidates on blank sky and on known sources, and of others.
 const SCORES: [f64; 2] = [0.9, 0.5];
 const UNLIKELY: f64 = 0.05;
-/// Degrees north and east from a candidate to a place that tells how much fluxes scatter.
+/// Degrees north and east from a candidate to a place that tells how much fluxes scatter, in
+/// images of Roman.
 const BESIDE: [f64; 2] = [2.0 / 3600.0, 3.0 / 3600.0];
 /// Pixels keep their mean time in this many steps, of at least this many days: more take
 /// much more space, and a stack does not tell a time that well.
@@ -61,6 +62,7 @@ pub enum Grid {
     /// The detectors of NIRCam for short waves, and those for long ones.
     Short,
     Long,
+    Ztf,
 }
 
 impl Grid {
@@ -69,21 +71,23 @@ impl Grid {
             Telescope::Roman => Grid::Roman,
             Telescope::Jwst if is_long(detector) => Grid::Long,
             Telescope::Jwst => Grid::Short,
+            Telescope::Ztf => Grid::Ztf,
         }
     }
 
-    /// The cells in a degree.
-    fn fine(self) -> i32 {
+    /// The cells from pole to pole.
+    fn rows(self) -> i32 {
         match self {
-            Grid::Roman => 10,
-            Grid::Short => 40,
-            Grid::Long => 20,
+            Grid::Roman => 1800,
+            Grid::Short => 7200,
+            Grid::Long => 3600,
+            Grid::Ztf => 200,
         }
     }
 
     /// The side of a cell in degrees.
     fn side(self) -> f64 {
-        1.0 / f64::from(self.fine())
+        180.0 / f64::from(self.rows())
     }
 
     /// A pixel of a stack in degrees, half of a detector's, as each image lies on the sky
@@ -93,6 +97,7 @@ impl Grid {
             Grid::Roman => 0.055,
             Grid::Short => 0.0155,
             Grid::Long => 0.0315,
+            Grid::Ztf => 0.5,
         };
         seconds / 3600.0
     }
@@ -100,9 +105,10 @@ impl Grid {
     /// A detector reaches at most this far from its middle, in degrees.
     fn reach(self) -> f64 {
         match self {
-            Grid::Roman => 0.1,
+            Grid::Roman => Telescope::Roman.reach(),
             Grid::Short => 0.015,
             Grid::Long => 0.03,
+            Grid::Ztf => Telescope::Ztf.reach(),
         }
     }
 
@@ -123,7 +129,7 @@ impl Grid {
         let [ra, dec] = place;
         let [low, high] = [dec - far, dec + far].map(|dec| self.cell([ra, dec]).row);
         let widest = far / (dec.abs() + far).min(90.0).to_radians().cos().max(1e-6);
-        let cells = (low.max(0)..=high.min(180 * self.fine() - 1)).flat_map(|row| {
+        let cells = (low.max(0)..=high.min(self.rows() - 1)).flat_map(|row| {
             let all = (360.0 / self.width(row)).round() as i32;
             let own = (ra.rem_euclid(360.0) / self.width(row)).floor() as i32;
             let most = (widest / self.width(row)).ceil().min(f64::from(all)) as i32;
@@ -164,8 +170,12 @@ pub struct Cell {
 impl Cell {
     /// Whether a detector with its middle at a place can reach into it.
     pub fn is_near(self, place: [f64; 2]) -> bool {
-        let far = self.grid.reach() + self.grid.side() / 2_f64.sqrt();
-        separation(self.middle(), place) < far
+        separation(self.middle(), place) < self.reach()
+    }
+
+    /// How far the middles of detectors that can reach into it are from its own, in degrees.
+    pub(crate) fn reach(self) -> f64 {
+        self.grid.reach() + self.grid.side() / 2_f64.sqrt()
     }
 
     pub fn middle(self) -> [f64; 2] {
@@ -218,7 +228,8 @@ pub struct Span {
     /// The scatter of blank sky around it over the errors of the images.
     pub scatter: f64,
     /// The flux there in the differences of the references themselves, and its error. A
-    /// flaw of theirs is in it with the other sign. `None` if few of them have one.
+    /// flaw of theirs is in it with the other sign. `None` if few of them have one. For
+    /// ZTF, whose references have none, it is from images taken long before.
     #[serde(default)]
     pub theirs: Option<[f64; 2]>,
     /// The best total score of a detection there in one of the images.
@@ -498,10 +509,12 @@ struct Sum {
 ///
 /// Fluxes are those of a source that appeared before the images, but after any reference
 /// from before `start`. `earlier` gives the references by their names, to look for their
-/// flaws, if they were measured themselves.
+/// flaws, if they were measured themselves. Images from long `before` show those of
+/// references that were not.
 pub fn stack(
     images: &[Stored],
     earlier: &dyn Fn(&str) -> Result<Option<Stored>, Error>,
+    before: &[Stored],
     cell: Cell,
     [start, days]: [f64; 2],
     (least, threshold): (usize, f64),
@@ -531,7 +544,7 @@ pub fn stack(
         .filter(|one| cell.grid.cell(one.sky) == cell && (one.flux / one.error).abs() > threshold)
         .collect();
     candidates.sort_by(|a, b| a.at[0].total_cmp(&b.at[0]));
-    sum.compare(&mut candidates, earlier)?;
+    sum.compare(&mut candidates, earlier, before)?;
     for one in &mut candidates {
         one.score = one
             .span
@@ -651,6 +664,7 @@ impl Sum {
         &self,
         candidates: &mut [Candidate],
         earlier: &dyn Fn(&str) -> Result<Option<Stored>, Error>,
+        before: &[Stored],
     ) -> Result<(), Error> {
         if candidates.is_empty() {
             return Ok(());
@@ -660,10 +674,13 @@ impl Sum {
         let used = used
             .into_iter()
             .filter_map(|name| earlier(name).transpose());
-        let used: Vec<Stored> = used.collect::<Result<_, _>>()?;
+        let mut used: Vec<Stored> = used.collect::<Result<_, _>>()?;
+        used.extend_from_slice(before);
         let skies: Vec<[f64; 2]> = candidates.iter().map(|one| one.sky).collect();
         let count = skies.len();
-        let beside = skies.iter().map(|sky| moved(*sky, BESIDE));
+        let coarse = Telescope::of(&self.layers[0].name).coarse();
+        let beside = BESIDE.map(|v| coarse * v);
+        let beside = skies.iter().map(|sky| moved(*sky, beside));
         let places: Vec<[f64; 2]> = skies.iter().copied().chain(beside).collect();
         let fluxes = used.par_iter().map(|image| {
             let back = image.offset.map(|v| -v);
@@ -673,6 +690,10 @@ impl Sum {
         });
         let fluxes: HashMap<&str, _> = fluxes.collect::<Result<_, Error>>()?;
         let theirs = (0..2 * count).into_par_iter().map(|i| {
+            if !before.is_empty() {
+                let there = before.iter().filter_map(|one| fluxes[one.name.as_str()][i]);
+                return steady(there.map(|one| [one.flux, one.error]));
+            }
             let mut weights: BTreeMap<&str, f64> = BTreeMap::new();
             for layer in &self.layers {
                 if let Some((_, [_, error, _])) = layer.on_sky(places[i]) {
@@ -875,6 +896,17 @@ struct Place {
     values: Vec<[f64; 3]>,
 }
 
+/// The mean of what images from before show, and its error, with the sign that a flaw of
+/// their reference has in itself. `None` if they are too few.
+fn steady(there: impl Iterator<Item = [f64; 2]>) -> Option<[f64; 2]> {
+    let (mut count, mut sum, mut all) = (0, 0.0, 0.0);
+    for [flux, error] in there {
+        let weight = error.powi(-2);
+        (count, sum, all) = (count + 1, sum + weight * flux, all + weight);
+    }
+    (count >= FEW).then(|| [-sum / all, all.powf(-0.5)])
+}
+
 /// Of the mean of fluxes with their errors and those on blank sky. What known sources add to
 /// the errors does not get smaller together.
 fn significance<'a>(values: impl Iterator<Item = &'a [f64; 3]>, scatter: f64) -> f64 {
@@ -955,7 +987,7 @@ mod tests {
 
     #[test]
     fn a_place_is_in_the_cell_that_it_is_nearest_to() {
-        for grid in [Grid::Roman, Grid::Short, Grid::Long] {
+        for grid in [Grid::Roman, Grid::Short, Grid::Long, Grid::Ztf] {
             for sky in [
                 [0.0, -89.99],
                 [359.999, 0.0],

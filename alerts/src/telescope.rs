@@ -11,13 +11,18 @@ pub enum Telescope {
     Roman,
     /// NIRCam on the James Webb Space Telescope.
     Jwst,
+    /// The Zwicky Transient Facility on the Samuel Oschin Telescope.
+    Ztf,
 }
 
 impl Telescope {
-    /// The one that took an image, by its name.
+    /// The one that took an image, or those of a stack, by its name.
     pub fn of(image: &str) -> Telescope {
+        let image = image.strip_prefix("stack_").unwrap_or(image);
         if image.starts_with("jw") {
             Telescope::Jwst
+        } else if image.starts_with("ztf_") {
+            Telescope::Ztf
         } else {
             Telescope::Roman
         }
@@ -28,6 +33,7 @@ impl Telescope {
         match self {
             Telescope::Roman => "_cal.asdf",
             Telescope::Jwst => "_cal.fits",
+            Telescope::Ztf => "_sciimg.fits",
         }
     }
 
@@ -36,6 +42,7 @@ impl Telescope {
         match self {
             Telescope::Roman => "roman_alerts",
             Telescope::Jwst => "jwst_alerts",
+            Telescope::Ztf => "ztf_alerts",
         }
     }
 
@@ -44,13 +51,31 @@ impl Telescope {
         match self {
             Telescope::Roman => 61_041.0,
             Telescope::Jwst => 59_700.0,
+            Telescope::Ztf => 58_100.0,
+        }
+    }
+
+    /// How many times further apart than in images of Roman the detections of a source can
+    /// be, as its pixels are wider.
+    pub(crate) fn coarse(self) -> f64 {
+        match self {
+            Telescope::Roman | Telescope::Jwst => 1.0,
+            Telescope::Ztf => 10.0,
+        }
+    }
+
+    /// An image, or a stack, reaches at most this far from its middle, in degrees.
+    pub(crate) fn reach(self) -> f64 {
+        match self {
+            Telescope::Roman | Telescope::Jwst => 0.1,
+            Telescope::Ztf => 0.66,
         }
     }
 
     /// Between two looks at its archive, which takes a minute to answer for JWST.
     pub(crate) fn pause(self) -> Duration {
         Duration::from_secs(match self {
-            Telescope::Roman => 60,
+            Telescope::Roman | Telescope::Ztf => 60,
             Telescope::Jwst => 600,
         })
     }
@@ -63,7 +88,8 @@ impl FromStr for Telescope {
         match name.to_lowercase().as_str() {
             "roman" => Ok(Telescope::Roman),
             "jwst" => Ok(Telescope::Jwst),
-            _ => Err(Error::Input(format!("{name:?} is not roman or jwst"))),
+            "ztf" => Ok(Telescope::Ztf),
+            _ => Err(Error::Input(format!("{name:?} is not roman, jwst or ztf"))),
         }
     }
 }
