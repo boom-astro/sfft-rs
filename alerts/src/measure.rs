@@ -11,7 +11,7 @@ use crate::neighbors::Neighbors;
 use crate::pack::{Cutouts, Header, Pack};
 use crate::scene::MOST_IMAGES;
 use crate::subtract::{Subtracted, Subtraction};
-use crate::{Beside, Candidate, Error, Model, Name, Plate, Shape, find};
+use crate::{Beside, Candidate, Error, Model, Name, Plate, Shape, find, noirlab};
 
 /// References that are read at the same time.
 const AT_ONCE: usize = 8;
@@ -32,6 +32,8 @@ pub struct Job {
     /// Seconds.
     #[serde(default)]
     pub exposure_time: Option<f64>,
+    #[serde(default)]
+    pub program: Option<i32>,
     /// Stop after this many references that match.
     #[serde(default = "most_references")]
     pub most: usize,
@@ -54,8 +56,11 @@ fn threshold() -> f64 {
 /// Opens an image of a whole detector. It tells by itself whether it is crowded if this
 /// is not given.
 pub fn open(path: &Path, crowded: Option<bool>) -> Result<Exposure, Error> {
-    // Only the files of cameras with several detectors need a position.
-    let mut image = Image::open(path, [0.0; 2])?;
+    let mut image = match noirlab::split(path) {
+        Some((file, detector)) => Image::of_decam(&file, detector, None)?,
+        // Only the files of cameras with several detectors need a position.
+        None => Image::open(path, [0.0; 2])?,
+    };
     image.camera.crowded = crowded;
     // Not hidden, as many are gone in the difference.
     let spikes = image.camera.spikes.take();
@@ -99,6 +104,7 @@ pub fn measure(
     let base = |file: &str| {
         let name = Path::new(file).file_name().unwrap_or_default();
         let name = name.to_string_lossy();
+        let name = name.trim_end_matches(".fz");
         let name = name.trim_end_matches(".asdf").trim_end_matches(".fits");
         let name = name.trim_end_matches("_cal");
         name.trim_end_matches("_sciimg").to_string()
@@ -154,6 +160,7 @@ pub fn measure(
     }
     let mut pack = examine(&name, &science, &subtracted, &beside, job.threshold, model)?;
     pack.header.exposure_time = job.exposure_time;
+    pack.header.program = job.program;
     pack.header.references = used;
     Ok(pack)
 }
@@ -224,6 +231,7 @@ pub fn examine(
         detector: Name::parse(name).map_or(0, |name| name.detector),
         mjd: science.mjd,
         exposure_time: None,
+        program: None,
         plate,
         depth: 0.0,
         noise: science.noise,

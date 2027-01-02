@@ -118,6 +118,14 @@ impl Image {
     }
 }
 
+impl Image {
+    /// A detector of DECam by its number (`CCDNUM`), from a file with all of them. Its own
+    /// zero point is used if none is given.
+    pub fn of_decam(path: &Path, number: i32, zero_point: Option<f64>) -> Result<Image, Error> {
+        decam::numbered(path, number, zero_point)
+    }
+}
+
 /// The path of the file beside an image whose name differs by one word, compressed
 /// or not.
 pub fn beside(path: &Path, word: &str, other: &str) -> Result<std::path::PathBuf, Error> {

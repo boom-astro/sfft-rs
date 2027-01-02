@@ -43,7 +43,7 @@ A zero point holds for a certain part of a star's light, and the PSF is scaled t
 - **Roman**: all of it. The share within 10 pixels is that of the [STPSF](https://stpsf.readthedocs.io) model in the image's filter. The same stars in 99 images of all 18 detectors agree to 0.025 mag.
 - **JWST**: all of it, as the STPSF models have it.
 - **ZTF**: the flux of IPAC's PSF fits, which the header compares with the light within 7 pixels.
-- **DECam**: all of it. NOIRLab does not say so, and it is not quite right: in one r-band image, 464 stars on ten detectors came out 0.059 mag brighter than in DES DR2, by the same amount at every brightness and colour and with a scatter of 0.013 mag between detectors. Compare fluxes with a catalogue before you rely on them to better than this. The versions for the Legacy Surveys (`_ls9`, `_ls10`) have no zero point and are refused; take `_v1`, `_v2` or `_vx`.
+- **DECam**: all of it. NOIRLab does not say so, and it is not quite right: in one r-band image, 464 stars on ten detectors came out 0.059 mag brighter than in DES DR2, by the same amount at every brightness and colour and with a scatter of 0.013 mag between detectors. Compare fluxes with a catalogue before you rely on them to better than this. The versions for the Legacy Surveys (`_ls9`, `_ls10`) have no zero point and are refused; take `_v1`, `_v2` or `_vx`. A file `NAME.zero` beside `NAME.fits.fz`, with a number, replaces the zero point of the header.
 
 - **ATLAS**: all of it. The files have no masks, so a cosmic ray on the source is not noticed.
 

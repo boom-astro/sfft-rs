@@ -1158,6 +1158,7 @@ mod tests {
                 detector: 1,
                 mjd,
                 exposure_time: Some(3600.0 * length),
+                program: None,
                 plate,
                 scatter: None,
                 depth: 1.0,

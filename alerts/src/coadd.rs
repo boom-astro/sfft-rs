@@ -63,10 +63,12 @@ pub enum Grid {
     Short,
     Long,
     Ztf,
+    Decam,
 }
 
 impl Grid {
-    pub(crate) const ALL: [Grid; 4] = [Grid::Roman, Grid::Short, Grid::Long, Grid::Ztf];
+    pub(crate) const ALL: [Grid; 5] =
+        [Grid::Roman, Grid::Short, Grid::Long, Grid::Ztf, Grid::Decam];
 
     pub fn of(telescope: Telescope, detector: i32) -> Grid {
         match telescope {
@@ -74,6 +76,7 @@ impl Grid {
             Telescope::Jwst if is_long(detector) => Grid::Long,
             Telescope::Jwst => Grid::Short,
             Telescope::Ztf => Grid::Ztf,
+            Telescope::Decam => Grid::Decam,
         }
     }
 
@@ -84,6 +87,7 @@ impl Grid {
             Grid::Short => 7200,
             Grid::Long => 3600,
             Grid::Ztf => 200,
+            Grid::Decam => 750,
         }
     }
 
@@ -100,6 +104,7 @@ impl Grid {
             Grid::Short => 0.0155,
             Grid::Long => 0.0315,
             Grid::Ztf => 0.5,
+            Grid::Decam => 0.1315,
         };
         seconds / 3600.0
     }
@@ -111,6 +116,7 @@ impl Grid {
             Grid::Short => 0.015,
             Grid::Long => 0.03,
             Grid::Ztf => Telescope::Ztf.reach(),
+            Grid::Decam => Telescope::Decam.reach(),
         }
     }
 
@@ -565,9 +571,13 @@ pub fn stack(
     let cutouts = candidates.iter().map(|one| sum.cutouts(one.at)).collect();
     let thousandth = |mjd: f64| (1000.0 * mjd).round() as i64;
     let (band, Cell { row, column, .. }) = (&images[0].band, cell);
+    let telescope = match cell.grid {
+        Grid::Decam => "c4d_",
+        _ => "",
+    };
     let header = Header {
         name: format!(
-            "stack_{}_{row}_{column}_{days}d_{}_{}",
+            "stack_{telescope}{}_{row}_{column}_{days}d_{}_{}",
             band.to_lowercase(),
             thousandth(first),
             thousandth(last)
@@ -576,6 +586,7 @@ pub fn stack(
         detector: 0,
         mjd: times.iter().sum::<f64>() / times.len() as f64,
         exposure_time: None,
+        program: None,
         plate: sum.plate.clone(),
         scatter: None,
         depth: 0.0,
