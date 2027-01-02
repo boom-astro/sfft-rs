@@ -41,21 +41,22 @@ makes alerts for each image that the archive gets from that date on, until it is
 
 ## How well it works
 
-400 sources were added to each of 644 real images, and up to 300 stars were made brighter or fainter in a copy of each. The model was trained on 442 of them, and these are results for the others, of detectors that it was not trained on. The depth is the error of a flux on blank sky. "False" is the number per image of detections that were not added, that the other exposure of the visit does not have, and that are not at a known variable star. The last columns are the shares found with a score above 0.3, of sources with a flux of 20–50 times the depth on blank sky, and of more than 50 times on the centres of galaxies and stars.
+400 sources were added to each of 696 real images, and up to 300 stars were made brighter or fainter in a copy of each. The model was trained on 485 of them, and these are results for the others, of detectors that it was not trained on. The depth is the error of a flux on blank sky. "False" is the number per image of detections that were not added, that the other exposure of the visit does not have, and that are not at a known variable star. The last columns are the shares found with a score above 0.3, of sources with a flux of 20–50 times the depth on blank sky, and of more than 50 times on the centres of galaxies and stars.
 
 | Field | Program | Filter | Depth (nJy) | False | On blank sky | On centres |
 |---|---|---|---|---|---|---|
-| Large Magellanic Cloud | 1008 | F062 | 79 | 20 | 0.71 | 0.73 |
-| Large Magellanic Cloud | 1028 | F146 | 73 | 28 | 0.80 | 0.89 |
-| M13 | 1055 | F158 | 95 | 9 | 1.00 | 0.89 |
-| Kepler field | 1007 | F087 | 42 | 5 | 0.95 | 0.80 |
-| Kepler field | 1043 | F158 | 57 | 8 | 0.97 | 0.99 |
-| COSMOS | 1049 | F062 | 154 | 4 | 0.96 | 0.64 |
-| COSMOS | 1049 | F158 | 90 | 0.5 | 0.94 | 0.84 |
-| High-latitude survey | 1400 | F129 | 18 | 6 | 0.81 | 0.81 |
-| High-latitude survey | 1400 | F213 | 74 | 5 | 0.95 | 0.70 |
+| Large Magellanic Cloud | 1008 | F062 | 80 | 15 | 0.66 | 0.67 |
+| Large Magellanic Cloud | 1018 | F146 | 47 | 43 | 0.91 | 0.99 |
+| Large Magellanic Cloud | 1028 | F146 | 68 | 8 | 0.78 | 0.86 |
+| Galactic center | 1054 | F184 | 578 | 141 | 0.55 | 0.90 |
+| Kepler field | 1007 | F146 | 171 | 0.5 | 0.54 | 0.44 |
+| COSMOS | 1049 | F062 | 152 | 3 | 0.96 | 0.31 |
+| COSMOS | 1049 | F158 | 90 | 1 | 0.97 | 0.72 |
+| COSMOS | 1095 | F158 | 43 | 0.5 | 1.00 | 0.81 |
+| High-latitude survey | 1400 | F129 | 18 | 4 | 0.92 | 0.78 |
+| High-latitude survey | 1400 | F213 | 75 | 5 | 0.95 | 0.62 |
 
-- Over all 96 combinations of 31 programs and their filters, the median is 5 false detections per image, and the most is 119, in crowded fields.
+- Over all 78 combinations of 29 programs and their filters, the median is 2 false detections per image, and the most is 141, toward the Galactic center.
 - Shares count places that no reference covers as not found.
 - What is left of the light of a bright star or galaxy is about 2–4% of it, and its error says so. A new source on a bright nucleus has to be brighter than that.
 - On an AMD EPYC 7763 with 8 threads per image, a full `4088 × 4088` Roman SCA takes **11–20 s** in sparse fields, **35 s** in the Galactic Bulge, and **49 s** in the LMC, using about 3–4 GB of memory (see [Benchmarks](../docs/benchmarks.md)).
@@ -89,7 +90,7 @@ does the same for images of NIRCam, with a folder of their own. `search` and `al
 - Only images of whole detectors, in focus and of a fixed place on the sky are taken. MIRI is not read.
 - References are mostly from other programs, so that the number of a program in place of `all` only tells which images are new.
 - Alerts have the schema of Roman's, for the topic `jwst_alerts` if `--topic` does not name another. `detector` is 1–5 for NRCA1–4 and NRCALONG, and 6–10 for those of module B. `observationId` has the whole name of the exposure. The statistics for each filter in `diaObject` are for Roman's filters, and stay empty.
-- The scores are from the model for Roman. In 60 images of COSMOS-Web, with references from half a year earlier, 11 of 16 published supernovae get alerts, and there is about one other alert per image. Of sources added at 10 to 20 times the error, 92% get one on blank sky and 80% on other light.
+- The scores are from an earlier model for Roman, which finds more of the faint sources here than the present one. In 60 images of COSMOS-Web, with references from half a year earlier, 11 of 16 published supernovae get alerts, and there is about one other alert per image. Of sources added at 10 to 20 times the error, 92% get one on blank sky and 80% on other light.
 - Where only two older images cover a place and disagree, the new one decides, as bad pixels can be dark there. A source that is already in one of the two is then missed.
 - Stacks are made on 0.025° of the sky for the short wavelengths and 0.05° for the long ones. Of sources added to all exposures of a visit in nine fields, 73% of those at 5 to 7 times the error of a stack of one day get an alert from it or from one of its images, where the images alone show 54%. Fluxes are 1% too low, and up to 5% in F090W. There is one other likely alert in five stacks.
 
@@ -216,10 +217,10 @@ The model is in [`model`](model), with the script that trains it. It needs jobs 
 skydiff-alerts fakes images/NAME_cal.asdf 400 250 100000       # the "fakes" of a job
 skydiff-alerts fakes images/NAME_cal.asdf 300 --stars           # changes of stars, for other jobs of the same images
 skydiff-alerts measure jobs/NAME.json packs/NAME.pack --model none
-python model/train.py jobs packs model/roman.json --stars star-jobs star-packs --variables variables.txt --test 7,9
+python model/train.py jobs packs model/roman.json --stars star-jobs star-packs --variables variables.txt --false false.txt --test 7,9
 ```
 
-All exposures of a visit should get the same sources. Those with a flux that is far from what was added, as on a cosmic ray, are left out. Everything else that is found counts as false, but little if it is in more than one of them, and not at all if it is at a place of `variables.txt`: known variable stars, and what was found at three visits or more, as most of that varies too. The trees go to `roman.json` and the network to `roman.net`. ZTF's model is trained with `--pixel 1.01 --threshold 0.3`, and its `variables.txt` also has the asteroids that [SkyBoT](https://ssp.imcce.fr/webservices/skybot/) gives for each image. DECam's is trained with `--pixel 0.263 --threshold 0.7`.
+All exposures of a visit should get the same sources. Those with a flux that is far from what was added, as on a cosmic ray, are left out. Everything else that is found counts as false, but little if it is in more than one of them, and not at all if it is at a place of `variables.txt`: known variable stars, and what was found at three visits or more, as most of that varies too. What is known to be false counts more than the rest, if `--false` has its image and place. For Roman these are bright spots on the spikes of stars, which turn with the telescope from one visit to the next. The trees go to `roman.json` and the network to `roman.net`. ZTF's model is trained with `--pixel 1.01 --threshold 0.3`, and its `variables.txt` also has the asteroids that [SkyBoT](https://ssp.imcce.fr/webservices/skybot/) gives for each image. DECam's is trained with `--pixel 0.263 --threshold 0.7`.
 
 ## The alerts
 

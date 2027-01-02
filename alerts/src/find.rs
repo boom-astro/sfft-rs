@@ -323,10 +323,15 @@ impl Scene<'_> {
             })
             .filter(|v| v.is_finite())
             .fold(0.0, f64::max);
+        // Once images are convolved, the difference has nothing far around each gap.
+        let convolved = self.subtracted.shape.is_some();
+        let gaps = if convolved {
+            &self.science.image
+        } else {
+            &difference.image
+        };
         let missing = |half: isize| {
-            let bad = |step: &[isize; 2]| {
-                pixel(&self.science.image, near, *step).is_none_or(|v| !v.is_finite())
-            };
+            let bad = |step: &[isize; 2]| pixel(gaps, near, *step).is_none_or(|v| !v.is_finite());
             around(half).filter(bad).count() as f64
         };
         let suspect = self.science.suspect.as_ref().map_or(f64::NAN, |suspect| {
