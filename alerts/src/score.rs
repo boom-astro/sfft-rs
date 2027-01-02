@@ -172,11 +172,11 @@ fn is_like_a_comet(candidate: &Candidate) -> bool {
     };
     candidate.flux > 0.0
         && within("snr", [10.0, f64::INFINITY])
-        && within("misfit", [0.25, 0.9])
+        && within("misfit", [0.25, 1.1])
         && within("size", [1.5, 4.2])
         && within("elongation", [1.0, 1.3])
         && within("naive_ratio", [0.9, 1.1])
-        && within("naive_alone", [0.0, 0.22])
+        && within("naive_alone", [0.0, 0.28])
         && within("reference_share", [-0.1, 0.1])
         && within("reference_peak", [-0.05, 0.05])
         && within("opposite", [0.0, 0.12])
