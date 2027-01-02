@@ -96,6 +96,7 @@ fn image(sources: &[Source], shift: [f64; 2], mjd: f64, seed: u64) -> Image {
             interpolation: Interpolation::Bilinear,
             sharp: true,
             dark_defects: false,
+            at_edges: None,
             spikes: None,
             farthest: 5.5,
         },
@@ -394,6 +395,25 @@ fn an_image_from_the_ground_is_matched_to_its_reference() {
     }
     let others = pack.header.candidates.len() - new.len();
     assert!(others <= 3, "{others} others");
+}
+
+#[test]
+fn a_source_near_the_edge_of_an_image_from_the_ground_is_found() {
+    let earlier = field();
+    let new = [([300.0, 16.0], 6000.0), ([622.0, 430.0], 6000.0)];
+    let more: Vec<Source> = new.iter().map(|(at, flux)| (*at, *flux, WIDTH)).collect();
+    let science = from_the_ground(&[earlier.clone(), more].concat(), 1.3, [0.0; 2], 95);
+    let mut subtraction = Subtraction::new(&science);
+    let reference = from_the_ground(&earlier, 1.0, [-2.62, 1.4], 96);
+    subtraction.add(&reference).unwrap();
+    let subtracted = subtraction.finish().unwrap();
+    let name = "ztf_20180609275660_000679_zr_c04_o_q3";
+    let pack = examine(name, &science, &subtracted, &[], 5.0, None).unwrap();
+    for (at, flux) in new {
+        let near = |one: &&Candidate| (one.at[0] - at[0]).hypot(one.at[1] - at[1]) < 0.3;
+        let found = pack.header.candidates.iter().find(near).unwrap();
+        assert!((found.flux / flux - 1.0).abs() < 4.0 * found.error / flux + 0.02);
+    }
 }
 
 #[test]
