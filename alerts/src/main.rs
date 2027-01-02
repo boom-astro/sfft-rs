@@ -204,8 +204,8 @@ fn run(arguments: &[&str]) -> Result<(), Error> {
             let new = match options.get("--within") {
                 Some(area) => {
                     store.register(&packs)?;
-                    let model = Model::of(store.telescope()?)?;
-                    store.link(&within(area)?, LEAST, model.threshold)?
+                    let threshold = store.threshold()?;
+                    store.link(&within(area)?, LEAST, threshold)?
                 }
                 None => store.add(&packs, LEAST)?.len(),
             };
@@ -248,13 +248,13 @@ fn run(arguments: &[&str]) -> Result<(), Error> {
                 Options::read(options, &["--kafka", "--topic", "--telescope"], &switches)?;
             let topic = topic(&options)?;
             let mut store = Store::open(Path::new(store))?;
-            let model = Model::of(store.telescope()?)?;
+            let (model, threshold) = (Model::of(store.telescope()?)?, store.threshold()?);
             let packets = match options.get("--stacks") {
-                Some(_) => Packets::stacked(model.threshold, RULE)?,
-                None => Packets::new(model.threshold, &model.name)?,
+                Some(_) => Packets::stacked(threshold, RULE)?,
+                None => Packets::new(threshold, &model.name)?,
             };
             std::fs::create_dir_all(folder)?;
-            let (folder, threshold) = (Path::new(folder), model.threshold);
+            let folder = Path::new(folder);
             let sent = match options.get("--each") {
                 Some(_) => send_each(&mut store, &packets, folder, threshold)?,
                 None => send(&mut store, &packets, folder, topic.as_ref(), threshold)?,
@@ -291,7 +291,7 @@ fn run(arguments: &[&str]) -> Result<(), Error> {
         ["moving", store] => {
             let store = Store::open(Path::new(store))?;
             println!("mjd,ra,dec,band,flux,error,score,arcsec_per_hour,angle,image");
-            for s in store.moving(Model::of(store.telescope()?)?.threshold)? {
+            for s in store.moving(store.threshold()?)? {
                 // From degrees per day; the angle is from north through east.
                 let [north, east] = s.motion.unwrap_or_default().map(|v| v * 150.0);
                 let angle = east.atan2(north).to_degrees().rem_euclid(360.0);
@@ -376,7 +376,7 @@ fn stack_all(
         return Err(Error::Input(format!("no store {}", store.display())));
     }
     let store = Store::open(store)?;
-    let threshold = Model::of(store.telescope()?)?.threshold;
+    let threshold = store.threshold()?;
     std::fs::create_dir_all(folder)?;
     let least = options.get("--least").map(number).transpose()?;
     let least = least.map_or(FEW, |least| least as usize);

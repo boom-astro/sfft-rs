@@ -330,7 +330,7 @@ impl Survey {
         let mut stacks: Vec<&Stacks> = self.stacks.iter().collect();
         stacks.sort_by(|a, b| a.days.total_cmp(&b.days));
         let stacks = stacks.into_iter();
-        let stacks = stacks.map(|about| Running::open(&self.folder, about, likely));
+        let stacks = stacks.map(|about| Running::open(&self.folder, about, self.telescope, likely));
         stacks.collect()
     }
 
