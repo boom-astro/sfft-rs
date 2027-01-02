@@ -137,6 +137,7 @@ fn camera(width: f64, pixel: f64) -> Camera {
         interpolation: Interpolation::Bilinear,
         sharp: true,
         dark_defects: true,
+        at_edges: None,
         // They are hidden already.
         spikes: None,
         farthest: FARTHEST / pixel,

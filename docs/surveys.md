@@ -73,6 +73,7 @@ pub struct Camera {
     pub interpolation: Interpolation, // Lanczos3 (ground) or Bilinear (sharp/undersampled)
     pub sharp: bool,                // Undersampled PSF flag (enables template star removal)
     pub dark_defects: bool,         // Let science break 2-reference ties in Scene::clean
+    pub at_edges: Option<[f64; 2]>, // How much more of stars is left near the edges, and over how many px
     pub spikes: Option<Spikes>,     // Diffraction-spike geometry, if any
     pub farthest: f64,              // How far from the position asked for a source may be (px)
 }

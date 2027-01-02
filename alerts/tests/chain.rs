@@ -96,6 +96,7 @@ fn image(sources: &[Source], shift: [f64; 2], mjd: f64, seed: u64) -> Image {
             interpolation: Interpolation::Bilinear,
             sharp: true,
             dark_defects: false,
+            at_edges: None,
             spikes: None,
             farthest: 5.5,
         },

@@ -43,9 +43,13 @@ impl Frame {
         s![self.beyond..self.beyond + ny, self.beyond..self.beyond + nx]
     }
 
-    fn is_far_in(&self, (y, x): (usize, usize)) -> bool {
+    fn edge_distance(&self, (y, x): (usize, usize)) -> usize {
         let (ny, nx) = self.shape;
-        y.min(x).min(ny - 1 - y).min(nx - 1 - x) >= self.far_in
+        y.min(x).min(ny - 1 - y).min(nx - 1 - x)
+    }
+
+    fn is_far_in(&self, at: (usize, usize)) -> bool {
+        self.edge_distance(at) >= self.far_in
     }
 
     fn widen<T: Copy>(&self, image: &Array2<T>, around: T) -> Array2<T> {
@@ -196,7 +200,22 @@ impl Ground {
             true => image[at],
             false => f32::NAN,
         });
-        let (variance, doubt, inexact) = with_doubt(science, &shape, &far_in, variance, &reference);
+        let (mut variance, mut doubt, inexact) =
+            with_doubt(science, &shape, &far_in, variance, &reference);
+        if let Some([more, over]) = science.camera.at_edges {
+            Zip::indexed(&mut variance)
+                .and(&mut doubt)
+                .par_for_each(|at, v, doubt| {
+                    if *doubt > 0.0 {
+                        let far = frame.edge_distance(at) as f64;
+                        let times = 1.0 + more * (-far / over).exp();
+                        let usual = *doubt * *v;
+                        let own = (times * times) as f32 * usual;
+                        *v += own - usual;
+                        *doubt = own / *v;
+                    }
+                });
+        }
         Ok(Subtracted {
             disagreement: Array2::zeros(image.dim()),
             image,

@@ -88,6 +88,9 @@ pub struct Camera {
     pub sharp: bool,
     /// Whether pixels that are bad without a flag can also be too dark.
     pub dark_defects: bool,
+    /// How many times more of a star is left in a difference at the edges of a detector, and
+    /// the pixels over which that falls by a factor of e.
+    pub at_edges: Option<[f64; 2]>,
     /// The spikes of its stars, to be hidden unless the image is crowded.
     pub spikes: Option<Spikes>,
     /// How far a source may be from the position asked for.
