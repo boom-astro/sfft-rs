@@ -118,7 +118,7 @@ makes alerts for the images of a proposal as [NOIRLab's archive](https://astroar
 
 - Each of the 61 detectors that work is an image of its own, `…_ccd28` for the 28th, and is compared with up to eight earlier images of the proposal. They are added up on the pixels of the new image, weighted by how well each shows a faint source, and the sum is matched to it as for [ZTF](#ztf). On four detectors, eight references reached 0.6 mag deeper than one.
 - The zero points in *g*, *r*, *i* and *z* are measured with the stars of Gaia on six detectors of an exposure, as quick reductions have none and others can be wrong. Other filters need one in the header. `--boom`, or `SKYDIFF_BOOM` in the environment, is the address of the API of a [BOOM](https://github.com/boom-astro/boom) that has `Gaia_DR3` or `Gaia_DR4`, and `SKYDIFF_BOOM_USER` and `SKYDIFF_BOOM_PASSWORD` are the login. Public servers are asked if there is none or it does not answer. The colors of Gaia were matched to the magnitudes of DES for 2900 stars, which scatter by 0.01 to 0.02 mag.
-- The archive only has whole exposures, of 320 MB. They are fetched ahead of their turn, six at a time, and are removed as `--keep` says.
+- The archive only has whole exposures, of 320 MB. They are fetched ahead of their turn, six at a time, and are removed as `--keep` says. An exposure is measured once: if it is calibrated again later, that version is left out.
 - The score is from a [model](#training) of its own with the same design as Roman's, and alerts are sent from 0.7 on. In 228 images of a field that it was not trained on, 99.7% of the added sources that are found at five times their error or more get an alert, as do as many of the changes of stars. Without added sources there are three alerts per image on four nights of that field, and a little over one of them is at a place where no other exposure has one. All six transients that had been reported in the field and were still bright enough get alerts.
 - Stacks are made on 0.24° of the sky. Over those four nights the error of blank sky in g is 205 nJy, where the middle one of the images has 469, and there is one likely source in five stacks that no image shows alone.
 - Alerts have the schema of Roman's, for the topic `decam_alerts` if `--topic` does not name another. `program` is the number of the proposal, `detector` is 1–62, `observation` is the date and `visit` the time. The statistics for each filter in `diaObject` stay empty.
@@ -182,6 +182,29 @@ skydiff-alerts maps survey/packs/NAME.pack NAME.fits           # write the maps
 The fluxes are those of the PSF fitted at the middle of the pixel, so they need no other filter. `--apart` keeps slow objects: what moves 1″ per hour, as beyond Neptune, would take most of its own light away in exposures minutes apart. With later images as references too, the first visit of a place has a difference as well.
 
 `repack` writes packs of the old format in the new one, with the same values. They do not tell how much each reference counts, so the fluxes of their light curves stay those of the differences. `show` prints what a pack holds as JSON, `flux` gives the flux at any place in it, and `moving` lists what moves slowly.
+
+## Objects beyond Neptune
+
+```
+skydiff-alerts drift store.sqlite --within 150.0,150.2,2.1,2.3 > found.jsonl
+```
+
+finds slow objects that are too faint for one exposure. It adds up the maps of at least three exposures (`--least`) that were taken within 12 hours (`--hours`), in all bands at once, along each path that an object 28 to 150 au away can have. Bands count by the sunlight that reddish ice sends back. Each line has the mean time of the exposures that the object is in, its place then, the speed in arcseconds per hour east and north, the significance, and the flux in each band. The `link_tracks` task of [BOOM](https://github.com/boom-astro/boom) links them to orbits: with `stacks`, it reads the file as it is.
+
+- The references must be from another time, so that they do not have the object at the same place: an hour or more for `--apart`.
+- Significances are over the scatter of the sky along the same path, in the squares of the search and right beside each detection. An object has to be there in both halves of the time and without its best exposure, and gain from being followed. Fainter detections with a path that crosses that of a brighter one are left out.
+- Long exposures blur what moves. Images are added up along the trail, and fluxes are those of the whole trail for the width of the sources in each image.
+- `--backward` takes all speeds the other way around, where nothing moves. What it finds is false, and tells how many of the others are. About 90 degrees from the Sun, where distant objects turn around, some speeds are possible both ways, and it finds real objects too.
+- Each exposure takes about 0.2 GB of memory, and the time grows with the square of the hours: with 16 cores, 3 minutes for a NIRCam visit of two hours and 15 for a Roman detector over 14 hours. Runs at the same time on a shared disk each need a copy of the store.
+
+Objects at 30 to 70 au that were hidden in real images, with their trails:
+
+| | brighter than | found | flux over the true one |
+|---|---|---|---|
+| NIRCam, a visit of two hours | AB 28.0 | 80 of 89 | 1.02 |
+| Roman, two detectors with 120 exposures in 14 hours | AB 28.5 | 65 of 67 | 0.97 |
+
+The other way around, it finds two or three false ones in each of these sets, all below a significance of 7.5.
 
 ## Training
 

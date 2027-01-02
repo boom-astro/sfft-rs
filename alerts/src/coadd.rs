@@ -92,13 +92,13 @@ impl Grid {
     }
 
     /// The side of a cell in degrees.
-    fn side(self) -> f64 {
+    pub(crate) fn side(self) -> f64 {
         180.0 / f64::from(self.rows())
     }
 
     /// A pixel of a stack in degrees, half of a detector's, as each image lies on the sky
     /// in its own way.
-    fn pixel(self) -> f64 {
+    pub(crate) fn pixel(self) -> f64 {
         let seconds = match self {
             Grid::Roman => 0.055,
             Grid::Short => 0.0155,
@@ -110,7 +110,7 @@ impl Grid {
     }
 
     /// A detector reaches at most this far from its middle, in degrees.
-    fn reach(self) -> f64 {
+    pub(crate) fn reach(self) -> f64 {
         match self {
             Grid::Roman => Telescope::Roman.reach(),
             Grid::Short => 0.015,
@@ -179,6 +179,12 @@ impl Cell {
     /// Whether a detector with its middle at a place can reach into it.
     pub fn is_near(self, place: [f64; 2]) -> bool {
         separation(self.middle(), place) < self.reach()
+    }
+
+    /// Whether an image can reach into it, which may have other pixels than its own.
+    pub fn meets(self, image: &Stored) -> bool {
+        let far = image.grid().reach() + self.grid.side() / 2_f64.sqrt();
+        separation(self.middle(), image.middle) < far
     }
 
     /// How far the middles of detectors that can reach into it are from its own, in degrees.
@@ -276,16 +282,16 @@ struct Square {
 }
 
 /// An image to stack.
-struct Layer {
-    packed: Packed,
+pub(crate) struct Layer {
+    pub(crate) packed: Packed,
     offset: [f64; 2],
     /// From the pixels of the stack to its own.
-    places: Mapping,
+    pub(crate) places: Mapping,
     /// Those that lie in the cell.
     squares: Vec<Option<Square>>,
     errors: Vec<f32>,
     /// The width of a source on its map in degrees, as that of a Gaussian.
-    width: f64,
+    pub(crate) width: f64,
     /// What three pixels next to each other count for a source this far from the middle
     /// one, in steps, and the error of their sum.
     parts: Vec<([f32; 3], f32)>,
@@ -296,8 +302,8 @@ struct Layer {
     references: Vec<(String, f64)>,
     name: String,
     detector: i32,
-    mjd: f64,
-    exposure_time: f64,
+    pub(crate) mjd: f64,
+    pub(crate) exposure_time: f64,
 }
 
 /// The ratios of fluxes to their errors from their stored steps.
@@ -306,7 +312,7 @@ static RATIOS: LazyLock<Vec<f32>> = LazyLock::new(|| (0..=1 << 15).map(Packed::r
 impl Layer {
     /// `None` if the image has nothing in the cell, or little of a source that is there
     /// since `start`.
-    fn open(image: &Stored, plate: &Plate, start: f64) -> Result<Option<Layer>, Error> {
+    pub(crate) fn open(image: &Stored, plate: &Plate, start: f64) -> Result<Option<Layer>, Error> {
         let packed = Packed::open(&image.pack)?;
         let header = packed.header()?;
         let references = packed.older(&header, start);
@@ -321,7 +327,8 @@ impl Layer {
         let back = image.offset.map(|v| -v);
         let [ny, nx] = own.shape;
         let across = nx.div_ceil(TILE);
-        let reach = (SIDE as f64 * plate.scale() + TILE as f64 * own.scale()) / 2_f64.sqrt();
+        let side = plate.shape[0].max(plate.shape[1]) as f64;
+        let reach = (side * plate.scale() + TILE as f64 * own.scale()) / 2_f64.sqrt();
         let square = |i: usize| {
             let middle = |i: usize| ((i * TILE) as f64) + (TILE - 1) as f64 / 2.0;
             let sky = moved(
@@ -352,7 +359,9 @@ impl Layer {
         let width = 0.5 / (-2.0 * light.clamp(0.01, 0.99).ln()).sqrt();
         let phase = |i: usize| i as f64 / PHASES as f64 - 0.5;
         Ok(Some(Layer {
-            places: Mapping::new((SIDE, SIDE), |at| own.around(moved(plate.sky(at), back))),
+            places: Mapping::new(plate.shape.into(), |at| {
+                own.around(moved(plate.sky(at), back))
+            }),
             width: width * own.scale(),
             parts: (0..=PHASES).map(|i| parts(phase(i), width)).collect(),
             offset: image.offset,
@@ -369,7 +378,7 @@ impl Layer {
     }
 
     /// The flux of a source at a place of the image, its error, and that on blank sky.
-    fn at(&self, at: [f64; 2]) -> Option<[f32; 3]> {
+    pub(crate) fn at(&self, at: [f64; 2]) -> Option<[f32; 3]> {
         // Far from the image it has no place there.
         if at.iter().any(|v| v.is_nan()) {
             return None;
@@ -413,7 +422,7 @@ impl Layer {
     }
 
     /// Where a place on the sky is, and what the image has there.
-    fn on_sky(&self, sky: [f64; 2]) -> Option<([f64; 2], [f64; 3])> {
+    pub(crate) fn on_sky(&self, sky: [f64; 2]) -> Option<([f64; 2], [f64; 3])> {
         let back = self.offset.map(|v| -v);
         let at = self.packed.plate().around(moved(sky, back))?;
         Some((at, self.at(at)?.map(f64::from)))
@@ -562,9 +571,13 @@ pub fn stack(
     let cutouts = candidates.iter().map(|one| sum.cutouts(one.at)).collect();
     let thousandth = |mjd: f64| (1000.0 * mjd).round() as i64;
     let (band, Cell { row, column, .. }) = (&images[0].band, cell);
+    let telescope = match cell.grid {
+        Grid::Decam => "c4d_",
+        _ => "",
+    };
     let header = Header {
         name: format!(
-            "stack_{}_{row}_{column}_{days}d_{}_{}",
+            "stack_{telescope}{}_{row}_{column}_{days}d_{}_{}",
             band.to_lowercase(),
             thousandth(first),
             thousandth(last)
@@ -573,6 +586,7 @@ pub fn stack(
         detector: 0,
         mjd: times.iter().sum::<f64>() / times.len() as f64,
         exposure_time: None,
+        program: None,
         plate: sum.plate.clone(),
         scatter: None,
         depth: 0.0,
@@ -983,7 +997,7 @@ fn block(layers: &[Layer], corner: [usize; 2], when: [f64; 2]) -> Block {
 }
 
 /// The median of those that are numbers.
-fn middle(values: impl Iterator<Item = f32>) -> Option<f32> {
+pub(crate) fn middle(values: impl Iterator<Item = f32>) -> Option<f32> {
     let mut values: Vec<f32> = values.filter(|v| v.is_finite()).collect();
     let k = values.len() / 2;
     (!values.is_empty()).then(|| *values.select_nth_unstable_by(k, f32::total_cmp).1)

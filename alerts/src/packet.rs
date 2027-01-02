@@ -266,7 +266,7 @@ impl Packets {
             "hp9": cell(9, s.sky),
             "diffImageId": s.image.id,
             "observationId": s.image.name,
-            "program": part(|n| n.program),
+            "program": part(|n| n.program).or(header.program),
             "plan": part(|n| n.plan),
             "pass": part(|n| n.pass),
             "segment": part(|n| n.segment),

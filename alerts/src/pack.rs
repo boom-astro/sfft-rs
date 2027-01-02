@@ -51,6 +51,8 @@ pub struct Header {
     pub mjd: f64,
     /// Seconds.
     pub exposure_time: Option<f64>,
+    #[serde(default)]
+    pub program: Option<i32>,
     pub plate: Plate,
     /// The median error of a flux, and the noise of a pixel of blank sky, in
     /// nanojanskys.

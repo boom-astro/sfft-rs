@@ -98,7 +98,7 @@ impl Work {
     }
 
     fn add(&mut self, image: Known, wanted: bool) {
-        if !self.names.insert(image.name.clone()) {
+        if !self.names.insert(noirlab::unversioned(&image.name)) {
             return;
         }
         self.known.push(image);
@@ -117,10 +117,18 @@ impl Work {
         self.waiting.insert((hour, visit, second, i));
     }
 
-    /// The next image whose file also has others and was not asked for yet.
+    /// The next image whose file also has others and was not asked for yet, if its turn is
+    /// near: [`Survey::tidy`] could remove it before.
     fn ask(&mut self) -> Option<String> {
         let waiting = self.waiting.iter().map(|(.., i)| &self.known[*i].name);
-        let mut files = waiting.filter_map(|name| Some((name, noirlab::detector(name)?.0)));
+        let files = waiting.filter_map(|name| Some((name, noirlab::detector(name)?.0)));
+        let mut first = Vec::new();
+        let mut files = files.take_while(|(_, file)| {
+            if !first.contains(file) {
+                first.push(*file);
+            }
+            first.len() <= AHEAD
+        });
         let (name, file) = files.find(|(_, file)| !self.asked.contains(*file))?;
         let name = name.clone();
         self.asked.insert(file.to_string());
@@ -433,7 +441,7 @@ impl Survey {
             let mut next = None;
             let nothing = |work: &mut Work| {
                 next = work.ask();
-                next.is_none() && !work.last
+                next.is_none() && (!work.last || !work.waiting.is_empty())
             };
             drop(more.wait_while(lock(work), nothing));
             let Some(name) = next else {
@@ -452,6 +460,7 @@ impl Survey {
                 let Some((.., i)) = work.waiting.pop_first() else {
                     return;
                 };
+                more.notify_all();
                 let image = work.known[i].clone();
                 let job = plan(&image, &work.known, &self.rules);
                 (i, image, job)
@@ -682,11 +691,13 @@ pub fn read(path: &Path) -> Result<Vec<Known>, Error> {
 
 /// Adds images to a catalog and gives how many it did not have.
 pub fn append(path: &Path, found: &[Known]) -> Result<usize, Error> {
-    let mut names: HashSet<String> = read(path)?.into_iter().map(|image| image.name).collect();
+    let known = read(path)?;
+    let known = known.iter().map(|image| noirlab::unversioned(&image.name));
+    let mut names: HashSet<String> = known.collect();
     let mut file = File::options().create(true).append(true).open(path)?;
     let mut new = 0;
     for image in found {
-        if names.insert(image.name.clone()) {
+        if names.insert(noirlab::unversioned(&image.name)) {
             file.write_all(format!("{}\n", serde_json::to_string(image)?).as_bytes())?;
             new += 1;
         }
@@ -765,6 +776,12 @@ mod tests {
                 work.add(image, true);
             }
         }
+        let again = Known {
+            name: "c4d_261230_043118_ooi_r_v1_ccd01".into(),
+            ..work.known[0].clone()
+        };
+        work.add(again, true);
+        assert_eq!(work.known.len(), 4);
         assert_eq!(work.ask().unwrap(), "c4d_261230_043118_ooi_r_dsl_ccd01");
         assert_eq!(work.ask().unwrap(), "c4d_261230_070529_ooi_g_dsl_ccd01");
         assert_eq!(work.ask(), None);
