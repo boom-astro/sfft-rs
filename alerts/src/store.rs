@@ -1524,7 +1524,7 @@ impl Line {
     fn through(from: [f64; 2], to: [f64; 2]) -> Option<Line> {
         let [x, y] = [to[0] - from[0], to[1] - from[1]];
         let length = x.hypot(y);
-        (length > BESIDE).then(|| Line {
+        (length > BESIDE).then_some(Line {
             from,
             step: [x / length, y / length],
         })
