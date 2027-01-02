@@ -6,6 +6,8 @@ use crate::{Candidate, Cutouts, Error, FEATURES, Network, Telescope};
 
 /// How much lower the logarithm of the odds is for what can be a cosmic ray.
 const RAY: f64 = 8.0;
+/// The least score of what looks like a comet, as the models were trained on stars only.
+const COMET: f64 = 0.9;
 
 /// Decision trees that tell real detections from others by their features, and a network
 /// that looks at the cutouts of those that the trees find likely.
@@ -21,9 +23,6 @@ pub struct Model {
     /// The part of the network in the logarithm of the odds.
     #[serde(default)]
     share: f64,
-    /// The least score of what looks like a comet, as the model was trained on stars only.
-    #[serde(default)]
-    comets: f64,
     #[serde(skip)]
     network: Option<Network>,
 }
@@ -126,8 +125,8 @@ impl Model {
         } else {
             chance(odds - RAY)
         };
-        if self.comets > score && is_like_a_comet(candidate) {
-            self.comets
+        if score < COMET && is_like_a_comet(candidate) {
+            COMET
         } else {
             score
         }
@@ -173,16 +172,16 @@ fn is_like_a_comet(candidate: &Candidate) -> bool {
     };
     candidate.flux > 0.0
         && within("snr", [10.0, f64::INFINITY])
-        && within("misfit", [0.25, 0.9])
-        && within("size", [1.5, 3.5])
+        && within("misfit", [0.25, 1.1])
+        && within("size", [1.5, 4.2])
         && within("elongation", [1.0, 1.3])
         && within("naive_ratio", [0.9, 1.1])
-        && within("naive_alone", [0.0, 0.22])
+        && within("naive_alone", [0.0, 0.28])
         && within("reference_share", [-0.1, 0.1])
         && within("reference_peak", [-0.05, 0.05])
         && within("opposite", [0.0, 0.12])
-        && within("streak_share", [-1.0, 0.15])
-        && candidate.feature("missing7") == Some(0.0)
+        && within("streak_share", [-1.0, 0.25])
+        && within("missing7", [0.0, 4.0])
 }
 
 #[cfg(test)]
@@ -204,7 +203,6 @@ mod tests {
                 missing_left: vec![true, false, false],
             }],
             share: 0.0,
-            comets: 0.0,
             network: None,
         };
         assert!(chance(model.odds(&[0.0, 2.9])) < 0.01);
@@ -222,7 +220,6 @@ mod tests {
                 base: odds,
                 trees: Vec::new(),
                 share: 0.0,
-                comets: 0.0,
                 network: None,
             };
             let candidate = Candidate {
@@ -255,7 +252,7 @@ mod tests {
 
     #[test]
     fn what_looks_like_a_comet_gets_its_own_least_score() {
-        let score = |comets: f64, change: Option<(&str, f32)>| {
+        let score = |change: Option<(&str, f32)>| {
             let model = Model {
                 name: "test".into(),
                 threshold: 0.3,
@@ -263,7 +260,6 @@ mod tests {
                 base: -5.0,
                 trees: Vec::new(),
                 share: 0.0,
-                comets,
                 network: None,
             };
             let comet = [
@@ -298,17 +294,16 @@ mod tests {
             };
             model.score(&candidate, &Cutouts::default(), 1.0, true)
         };
-        assert_eq!(score(0.9, None), 0.9);
-        assert!(score(0.0, None) < 0.1);
+        assert_eq!(score(None), COMET);
         for change in [
             ("elongation", 2.0),
             ("misfit", 0.0),
             ("reference_share", 1.0),
-            ("missing7", 3.0),
+            ("missing7", 4.0),
             ("opposite", 0.5),
             ("naive_alone", f32::NAN),
         ] {
-            assert!(score(0.9, Some(change)) < 0.1, "{change:?}");
+            assert!(score(Some(change)) < 0.1, "{change:?}");
         }
     }
 

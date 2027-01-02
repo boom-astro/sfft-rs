@@ -1,7 +1,7 @@
 """Trains the model that tells real changes from false ones.
 
     python train.py JOBS PACKS MODEL.json [--stars JOBS PACKS] [--variables FILE] [--test 7,9]
-                    [--false FILE] [--pixel 0.11] [--threshold 0.3] [--comets 0]
+                    [--false FILE] [--pixel 0.11] [--threshold 0.3]
 
 JOBS holds the jobs of images with sources added to them, and PACKS what `skydiff-alerts
 measure --model none` made of them. Sources that were added are real, and all else is
@@ -13,8 +13,7 @@ of an image, a right ascension and a declination on each line, of what is known 
 false, such as the spikes of a star that turn with the telescope. With --test,
 detectors are left out of the training and the shares found in them are printed.
 --pixel is the width of a pixel in arcseconds, 1.01 for ZTF and 0.263 for DECam, and
---threshold the score from which on a detection is taken to be real. --comets is the least
-score of what looks like a comet, 0.9 for ZTF.
+--threshold the score from which on a detection is taken to be real.
 
 Decision trees learn from the features. A small network learns from the cutouts and the
 features, and is written beside the trees as MODEL.net. Needs numpy, scipy, xgboost and
@@ -343,7 +342,7 @@ def test(trees, network, images, names, threshold):
             print(f"  {label}: {', '.join(shares)}")
 
 
-def save(model, names, path, threshold, comets):
+def save(model, names, path, threshold):
     learner = json.loads(model.save_raw("json"))["learner"]
     base = float(learner["learner_model_param"]["base_score"].strip("[]"))
     trees = []
@@ -365,7 +364,6 @@ def save(model, names, path, threshold, comets):
         "features": names,
         "base": math.log(base / (1 - base)),
         "share": SHARE,
-        "comets": comets,
         "trees": trees,
     }
     path.write_text(json.dumps(model, separators=(",", ":")))
@@ -423,7 +421,6 @@ def main():
     parser.add_argument("--false", type=Path, help="images and places of false detections")
     parser.add_argument("--pixel", type=float, default=0.11, help="arcseconds")
     parser.add_argument("--threshold", type=float, default=0.3)
-    parser.add_argument("--comets", type=float, default=0.0, help="least score of a comet")
     parser.add_argument("--test", default="", help="detectors, such as 7,9")
     options = parser.parse_args()
 
@@ -459,7 +456,7 @@ def main():
     train = [i for i in images + stars if i.detector not in held]
     trees = fit(train, names)
     network = learn(train, trees, names)
-    save(trees, names, options.model, options.threshold, options.comets)
+    save(trees, names, options.model, options.threshold)
     save_network(network, options.model.with_suffix(".net"))
     if held:
         test(trees, network, [i for i in images if i.detector in held], names, options.threshold)
