@@ -10,7 +10,7 @@ Its core subtraction methods are the Saccadic Fast Fourier Transform (SFFT) algo
 |---|---|---|---|
 | **[`skydiff`](src)** (root crate) | SFFT & ZOGY image subtraction, astrometric alignment, mosaicking, noise decorrelation, stacking, transient extraction | Any 2D FITS/WCS image | Below, [Algorithms](docs/algorithms.md) |
 | **[`python`](python)** | Python (`skydiff`) bindings for SFFT, ZOGY, mosaicking, stacking, GPU execution, and resumable batch runs | Any NumPy/FITS image | [`python/README.md`](python/README.md), [Python API](docs/python-api.md) |
-| **[`cuda`](cuda)** | Runtime-loaded NVIDIA CUDA library (`libsfft_cuda.so`) for multi-stream GPU SFFT | Any 2D image | [Benchmarks](docs/benchmarks.md) |
+| **[`cuda`](cuda)** | Runtime-loaded NVIDIA CUDA library (`libsfft_cuda.so`) for GPU SFFT, ZOGY, and undersampled `Scene` | Any 2D image | [Benchmarks](docs/benchmarks.md) |
 | **[`phot`](phot)** (`forced-phot` / `roman-phot`) | Cutout-based forced-photometry light curves over line-delimited JSON | Roman WFI, JWST NIRCam, ZTF, DECam, ATLAS | [`phot/README.md`](phot/README.md), [Protocol](docs/forced-phot-protocol.md), [Surveys](docs/surveys.md) |
 | **[`alerts`](alerts)** (`skydiff-alerts`) | Full-frame MAST watcher, undersampled subtraction (SFFT for ZTF and DECam), SQLite object linking, difference stacking, RAPID/BOOM Avro + Kafka alerts | Roman WFI, JWST NIRCam, ZTF, DECam | [`alerts/README.md`](alerts/README.md), [Operations](docs/alerts-operations.md), [Alert Schema](docs/alert-schema.md) |
 
@@ -176,7 +176,7 @@ let covered = d.covered.view();
 
 ### On a GPU & Performance
 
-`cuda::Gpu::subtract_pair` does the same on an NVIDIA GPU, with the feature `cuda`. The CUDA code is in [`cuda`](cuda), a library that is looked for when the program runs, so that one build serves machines with and without a GPU. `make -C cuda` builds it with the CUDA toolkit; give its path in `SFFT_CUDA_LIBRARY`. To use it, a machine needs only the NVIDIA driver.
+`cuda::Gpu::subtract_pair`, `cuda::Gpu::subtract_zogy`, and `skydiff-alerts`'s undersampled `Scene::new` run on an NVIDIA GPU when the feature `cuda` is enabled and `libsfft_cuda.so` is available (set `SKYDIFF_DEVICE=cpu` to force CPU in `skydiff-alerts`). The CUDA code is in [`cuda`](cuda), a library that is looked for when the program runs, so that one build serves machines with and without a GPU. `make -C cuda` builds it with the CUDA toolkit; give its path in `SFFT_CUDA_LIBRARY`. To use it, a machine needs only the NVIDIA driver.
 
 A DECam CCD (`4094 × 2046`, Lanczos-3 alignment + SFFT fit + change-rejected refit + decorrelation) takes **~0.03 s** on an NVIDIA A100 (4 workers), **0.11 s** on an A40 (4 workers), **0.43 s** on 16 AMD EPYC 7763 cores, or **1.93 s** on 1 EPYC core (~2 s per full 60-CCD exposure on 1 A100 or a 64-core CPU node). Full Roman `4088 × 4088` undersampled alert reduction takes **11–20 s** (sparse), **35 s** (Bulge), or **49 s** (LMC) per SCA on 8 EPYC threads. See [Benchmarks & Testing](docs/benchmarks.md) for all surveys.
 

@@ -7,8 +7,8 @@
 | Pipeline | Best for | PSF matching | Space-varying PSF | Noise model | Compute |
 |---|---|---|---|---|---|
 | **SFFT** (`skydiff::subtract_pair`, `skydiff.subtract`) | Ground-based well-sampled images (ZTF, DECam, ATLAS) or PSF-uncertain pairs | Spatially varying delta-basis kernel fitted by linear least squares | Implicit via kernel variation | Decorrelated in Fourier space (`f32`/`f64`) | CPU or NVIDIA GPU (`cuda`) |
-| **ZOGY** (`skydiff::subtract_zogy`, `skydiff.subtract_zogy`) | Sparse fields or images with well-known PSFs | Direct cross-convolution using given PSFs (no kernel fit) | Explicit grid of PSFs per tile (`part = 512`) | Exact variance + source + astrometric error | CPU |
-| **Undersampled Scene** (`skydiff-alerts`) | Space telescopes whose pixels undersample the PSF (Roman WFI, JWST NIRCam) | 2× fine-grid B-spline sky model + joint star deblending + PSF residual polish | Continuous polynomial PSF polish across detector | Pixel-independent science noise (science image untouched) | CPU |
+| **ZOGY** (`skydiff::subtract_zogy`, `skydiff.subtract_zogy`) | Sparse fields or images with well-known PSFs | Direct cross-convolution using given PSFs (no kernel fit) | Explicit grid of PSFs per tile (`part = 512`) | Exact variance + source + astrometric error | CPU or NVIDIA GPU (`cuda`) |
+| **Undersampled Scene** (`skydiff-alerts`) | Space telescopes whose pixels undersample the PSF (Roman WFI, JWST NIRCam) | 2× fine-grid B-spline sky model + joint star deblending + PSF residual polish | Continuous polynomial PSF polish across detector | Pixel-independent science noise (science image untouched) | CPU or NVIDIA GPU (`cuda`) |
 
 ---
 
@@ -52,7 +52,7 @@ where $R$ is the aligned reference image and $I$ is the science image.
 Implements Zackay, Ofek & Gal-Yam (2016, ApJ, 830, 27) without fitting a convolution kernel:
 
 - **Calibration**: Estimates flux scale, background offset, and sub-pixel shift from matched sources unless a `Calibration` is provided explicitly.
-- **Tiled Fourier filtering**: Processes the image in overlapping tiles (`part = 512` pixels by default), allowing both pixel variances and PSFs (`psfs` grid of stamps) to vary across the frame.
+- **Tiled Fourier filtering**: Processes the image in overlapping tiles (`part = 512` pixels by default), allowing both pixel variances and PSFs (`psfs` grid of stamps) to vary across the frame. Runs on CPU via `realfft`/`rustfft` or on NVIDIA GPUs via batched cuFFT (`cuda/zogy.cu`, `Gpu::subtract_zogy`, and `skydiff.subtract_zogy(..., device=...)`).
 - **Outputs**: Produces the decorrelated proper difference image `image`, `variance`, matched-filter `flux` and `error`, astrometric-error-corrected detection statistic `corrected_score` (incorporating `position_error`), and fractional PSF pixel coverage `covered`.
 - **When to prefer ZOGY vs SFFT**: ZOGY excels in sparse fields with too few sources to constrain a polynomial kernel, or when PSFs are accurately known. If the supplied PSF width is off by ~5%, ZOGY leaves ~5% bright-source residuals whereas SFFT adapts via its fitted kernel and remains near ~1%.
 
