@@ -83,7 +83,8 @@ impl Telescope {
     }
 
     /// Whether detections on a straight line are taken for the flashes of a satellite. Roman
-    /// and JWST are far beyond those, and this has not been tested on images of DECam.
+    /// and JWST are far beyond those. In images of DECam most lines are in clusters of other
+    /// false detections.
     pub(crate) fn has_flashes(self) -> bool {
         self == Telescope::Ztf
     }
