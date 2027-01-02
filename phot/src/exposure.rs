@@ -33,6 +33,8 @@ pub struct Exposure {
     pub rays_marked: bool,
     /// The pixels where their light was taken out, if what remains can be far off.
     pub rays: Option<Array2<bool>>,
+    /// As [`Image::access`].
+    pub access: Option<i32>,
     /// How far the stars that gave it its sky coordinates are from them, in arcseconds,
     /// if the file tells.
     pub scatter: Option<f64>,
@@ -206,6 +208,7 @@ impl Exposure {
             error: cut_error,
             rays_marked: image.rays_marked,
             rays,
+            access: image.access,
             scatter: image.scatter,
             suspect,
             fit,

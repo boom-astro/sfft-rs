@@ -77,7 +77,8 @@ const TABLES: &str = "
 CREATE TABLE IF NOT EXISTS images (
     id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, band TEXT NOT NULL,
     detector INTEGER NOT NULL, mjd REAL NOT NULL, ra REAL NOT NULL, dec REAL NOT NULL,
-    north REAL NOT NULL, east REAL NOT NULL, depth REAL NOT NULL, pack TEXT NOT NULL
+    north REAL NOT NULL, east REAL NOT NULL, depth REAL NOT NULL, pack TEXT NOT NULL,
+    access REAL
 );
 CREATE INDEX IF NOT EXISTS images_place ON images (dec);
 CREATE TABLE IF NOT EXISTS objects (
@@ -150,9 +151,16 @@ pub struct Stored {
     pub offset: [f64; 2],
     pub depth: f64,
     pub pack: PathBuf,
+    /// As [`Header::access`].
+    pub access: Option<i32>,
 }
 
 impl Stored {
+    /// The larger, the fewer may see it. An image of ZTF that does not tell is for the fewest.
+    pub(crate) fn closed(&self) -> i32 {
+        self.access.unwrap_or(3)
+    }
+
     /// How stacks of it cut the sky.
     pub fn grid(&self) -> Grid {
         Grid::of(Telescope::of(&self.name), self.detector)
@@ -306,6 +314,7 @@ impl Store {
             ("forced", "mjd"),
             ("sources", "mjd"),
             ("windows", "images"),
+            ("images", "access"),
         ] {
             let sql = "SELECT count(*) FROM pragma_table_info(?1) WHERE name = ?2";
             if db.query_row(sql, [table, name], |row| row.get::<_, i64>(0))? == 0 {
@@ -798,8 +807,8 @@ impl Store {
     }
 }
 
-const IMAGE: &str =
-    "i.id, i.name, i.band, i.detector, i.mjd, i.ra, i.dec, i.north, i.east, i.depth, i.pack";
+const IMAGE: &str = "i.id, i.name, i.band, i.detector, i.mjd, i.ra, i.dec, i.north, i.east, i.depth, i.pack, \
+     i.access";
 const FLUX: &str = "INSERT OR REPLACE INTO forced VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
 /// When a flux was taken. That of a detection in a stack is of its exact place.
 const DATE: &str = "CASE WHEN i.detector > 0 THEN i.mjd ELSE coalesce((SELECT s.mjd
@@ -821,6 +830,9 @@ fn stored(row: &Row, k: usize) -> rusqlite::Result<Stored> {
         offset: [row.get(k + 7)?, row.get(k + 8)?],
         depth: row.get(k + 9)?,
         pack: PathBuf::from(row.get::<_, String>(k + 10)?),
+        access: row
+            .get::<_, Option<f64>>(k + 11)?
+            .map(|access| access as i32),
     })
 }
 
@@ -937,9 +949,10 @@ fn insert_image(work: &Transaction, path: &Path, header: &Header) -> Result<Stor
         offset: [middle(0), middle(1)],
         depth: header.depth,
         pack,
+        access: header.access,
     };
     work.execute(
-        "INSERT INTO images VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        "INSERT INTO images VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             image.id,
             image.name,
@@ -952,6 +965,7 @@ fn insert_image(work: &Transaction, path: &Path, header: &Header) -> Result<Stor
             image.offset[1],
             image.depth,
             image.pack.to_string_lossy(),
+            image.access.map(f64::from),
         ],
     )?;
     Ok(image)
@@ -1628,6 +1642,7 @@ mod tests {
             offset: [0.0; 2],
             depth: 50.0,
             pack: PathBuf::new(),
+            access: None,
         }
     }
 
@@ -1824,7 +1839,7 @@ mod tests {
     fn stored_objects(part: u16, places: &[f64]) -> Store {
         let store = Store::with(Connection::open_in_memory().unwrap()).unwrap();
         store.part(part).unwrap();
-        let image = "INSERT INTO images VALUES (1, 'a', 'F158', 1, 0, 0, 0, 0, 0, 0, '')";
+        let image = "INSERT INTO images VALUES (1, 'a', 'F158', 1, 0, 0, 0, 0, 0, 0, '', NULL)";
         store.db.execute(image, []).unwrap();
         for (i, east) in places.iter().enumerate() {
             let [id, seen] = ["objects", "sources"].map(|t| next(&store.db, t).unwrap());
@@ -1848,8 +1863,7 @@ mod tests {
         let mut objects = Vec::new();
         for (i, (id, east, score)) in detections.iter().enumerate() {
             let image = image(*id, 0.0);
-            let sql =
-                "INSERT OR IGNORE INTO images VALUES (?1, ?1, 'F158', 1, 0, 0, 0, 0, 0, 0, '')";
+            let sql = "INSERT OR IGNORE INTO images VALUES (?1, ?1, 'F158', 1, 0, 0, 0, 0, 0, 0, '', NULL)";
             work.execute(sql, [id]).unwrap();
             let mut one = candidate(10.0, 10.0, 1.0);
             one.sky = moved(one.sky, [0.0, east / 3600.0]);

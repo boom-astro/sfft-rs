@@ -19,7 +19,7 @@ Bytes 5..     : Raw Avro datum (no embedded schema header)
 |---|---|---|---|
 | **Single-image Roman alerts** | `10` | `roman_alerts` | Identical wire framing to RAPID v00.10 |
 | **Single-image JWST alerts** | `10` | `jwst_alerts` | Same schema; Roman-only fields are `null` |
-| **Single-image ZTF alerts** | `10` | `ztf_alerts` | As JWST's: `program` is the field, `detector` is `4 × (CCD − 1) + quadrant`, `observation` is the night, `visit` the fraction of the day in the file name, and `band` is `ZTF_g`, `ZTF_r` or `ZTF_i` |
+| **Single-image ZTF alerts** | `10` | `ztf_alerts` | As JWST's: `program` is the field, `detector` is `4 × (CCD − 1) + quadrant`, `observation` is the night, `visit` the fraction of the day in the file name, `band` is `ZTF_g`, `ZTF_r` or `ZTF_i`, and `programCategory` tells who may see the alert: `1` for everyone, `2` for ZTF's partners, `3` for Caltech, `null` if the image does not tell |
 | **Single-image DECam alerts** | `10` | `decam_alerts` | As JWST's: `program` is the number of the proposal, `detector` is `CCDNUM`, `observation` is the date (UTC), `visit` the time as `HHMMSS`, and `band` is `g`, `r`, `i` or `z` |
 | **Stacked alerts (`--stacks`)** | `1000010` | *(use a dedicated `--topic`)* | Adds top-level `stack` record (`skydiff.v01.stack`) |
 

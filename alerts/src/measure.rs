@@ -238,6 +238,7 @@ pub fn examine(
         references: Vec::new(),
         covered: finite as f64 / subtracted.image.len() as f64,
         rays_marked: science.rays_marked,
+        access: science.access,
         scatter,
         response: Vec::new(),
         candidates,

@@ -594,6 +594,10 @@ pub fn stack(
         references: Vec::new(),
         covered: sum.flux.iter().filter(|v| v.is_finite()).count() as f64 / sum.flux.len() as f64,
         rays_marked: true,
+        access: images
+            .iter()
+            .max_by_key(|image| image.closed())
+            .and_then(|image| image.access),
         response: Vec::new(),
         candidates,
         stacked: Some(Stacked {

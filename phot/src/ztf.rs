@@ -85,6 +85,7 @@ pub fn open(path: &Path, mut fits: Fits) -> Result<Image, Error> {
         suspect: None,
         rays_marked: true,
         rays: None,
+        access: header.number("PROGRMID").ok().map(|id| id as i32),
         scatter: None,
         noise: Noise::Counts { gain, read },
         wcs: Wcs::Fits(Box::new(skydiff::Wcs::from_header(&header)?)),

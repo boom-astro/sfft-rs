@@ -80,6 +80,7 @@ fn image(sources: &[Source], shift: [f64; 2], mjd: f64, seed: u64) -> Image {
         suspect: None,
         rays_marked: true,
         rays: None,
+        access: None,
         scatter: None,
         noise: Noise::Error(variance.mapv(|v| v.sqrt() as f32)),
         wcs: Wcs::Fits(Box::new(
@@ -348,6 +349,70 @@ fn alerts_of_jwst_have_the_same_schema() {
         field_of(about, "observationId"),
         &Value::String(name.into())
     );
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// Who may see the alert of an image may not see all images before it.
+#[test]
+fn alerts_of_ztf_only_have_what_their_readers_may_see() {
+    let earlier = field();
+    let at = [300.0, 420.0];
+    let now = [earlier.as_slice(), &[(at, 6000.0, WIDTH)]].concat();
+    let folder = std::env::temp_dir().join(format!("skydiff-access-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let packs = [Some(2), Some(1), None, Some(2)].into_iter().enumerate();
+    let packs = packs.map(|(i, access)| {
+        let mut science = exposure(&now, [0.0; 2], 61_375.0 + i as f64, 90 + i as u64);
+        science.access = access;
+        let name = format!("ztf_2018060927566{i}_000679_zr_c04_o_q3");
+        let path = folder.join(format!("{name}.pack"));
+        let pack = pack(&science, &earlier, &name, &model());
+        pack.write(&path).unwrap();
+        path
+    });
+    let packs: Vec<_> = packs.collect();
+    let sky = exposure(&now, [0.0; 2], 0.0, 1).wcs.sky(at);
+    let mut store = Store::open(&folder.join("store.sqlite")).unwrap();
+    store.add(&packs, 0.5).unwrap();
+
+    let sources = store.unsent(0.5).unwrap();
+    let place = |s: &&alerts::Source| (s.sky[0] - sky[0]).hypot(s.sky[1] - sky[1]) < 0.5 * PIXEL;
+    let mut sources: Vec<_> = sources.iter().filter(place).collect();
+    sources.sort_by(|a, b| a.mjd.total_cmp(&b.mjd));
+    let packets = Packets::new(0.5, "test").unwrap();
+    let history = store.history(sources[0].object).unwrap();
+    let text = |access: &str| Value::String(access.into());
+    for (source, access, before) in [
+        (sources[0], text("2"), 0),
+        (sources[1], text("1"), 0),
+        (sources[2], Value::Null, 2),
+        (sources[3], text("2"), 2),
+    ] {
+        let shown = Pack::shown(&source.image.pack, &[source.candidate]).unwrap();
+        let alert = packets.alert(source, &history, &shown, 61_380.0).unwrap();
+        assert_eq!(
+            field_of(field_of(&alert, "diaSource"), "programCategory"),
+            &access
+        );
+        for (list, count) in [
+            ("prvDiaSources", before),
+            ("prvDiaForcedSources", before + 1),
+        ] {
+            let Value::Array(points) = field_of(&alert, list) else {
+                panic!("{list}")
+            };
+            assert_eq!(points.len(), count, "{list} for {access:?}");
+        }
+    }
+
+    let none = |_: &str| Ok(None);
+    for (first, count, access) in [(0, 2, Some(2)), (1, 1, Some(1)), (0, 4, None)] {
+        let images = &store.taken("F158", [0.0, 1e6]).unwrap()[first..first + count];
+        let cell = images[0].grid().cell(sky);
+        let window = [61_374.0, 8.0];
+        let stacked = stack(images, &none, &[], cell, window, (1, 5.0)).unwrap();
+        assert_eq!(stacked.unwrap().header.access, access);
+    }
     std::fs::remove_dir_all(&folder).unwrap();
 }
 

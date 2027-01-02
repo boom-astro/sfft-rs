@@ -107,22 +107,26 @@ impl Packets {
             sources: detections,
             points,
         } = history;
-        let past = |mjd: f64| mjd <= source.mjd;
-        let mut before: Vec<&Source> = detections
-            .iter()
-            .filter(|s| s.id != source.id && past(s.mjd))
+        // Who may see an alert may not see everything that ZTF has of its object.
+        let past =
+            |image: &Stored, mjd: f64| mjd <= source.mjd && image.closed() <= source.image.closed();
+        let seen: Vec<&Source> = (detections.iter())
+            .filter(|s| past(&s.image, s.mjd))
             .collect();
-        let last = before.iter().rposition(|s| s.sent);
+        let mut before: Vec<&Source> = (seen.iter().copied())
+            .filter(|s| s.id != source.id)
+            .collect();
+        let same = |s: &&Source| s.sent && s.image.closed() == source.image.closed();
+        let last = before.iter().rposition(same);
         let told = last.map(|k| before[k].mjd);
         before.drain(..known(before.len(), last.map_or(0, |k| k + 1)));
-        let dates = detections.iter().map(|s| s.mjd);
+        let dates = seen.iter().map(|s| s.mjd);
         let first = dates.fold(f64::MAX, f64::min);
         let history = before
             .iter()
             .map(|s| Ok(self.detection(s, &*self.header(&s.image)?, first, now)))
             .collect::<Result<Vec<serde_json::Value>, Error>>()?;
-        let seen: Vec<&Source> = detections.iter().filter(|s| past(s.mjd)).collect();
-        let points: Vec<&Point> = points.iter().filter(|p| past(p.mjd)).collect();
+        let points: Vec<&Point> = (points.iter()).filter(|p| past(&p.image, p.mjd)).collect();
         let old = points.partition_point(|p| told.is_some_and(|told| p.mjd <= told));
         let recent = &points[known(points.len(), old)..];
         let mut alert = json!({
@@ -274,7 +278,8 @@ impl Packets {
             "visit": part(|n| Some(n.visit)),
             "exposure": part(|n| Some(n.exposure)),
             "survey": about.map(|a| a[2]),
-            "programCategory": about.map(|a| a[1]),
+            "programCategory": (about.map(|a| a[1].to_string()))
+                .or(header.access.map(|access| access.to_string())),
         })
     }
 }

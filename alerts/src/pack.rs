@@ -65,6 +65,9 @@ pub struct Header {
     /// Whether the image told which pixels cosmic rays hit.
     #[serde(default = "marked")]
     pub rays_marked: bool,
+    /// Who ZTF lets see it: 1 for everyone, 2 for its partners, 3 for Caltech.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<i32>,
     /// How far the stars that gave the image its coordinates are from them, in arcseconds.
     #[serde(default)]
     pub scatter: Option<f64>,

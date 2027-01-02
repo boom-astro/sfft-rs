@@ -1166,6 +1166,7 @@ mod tests {
                 references: Vec::new(),
                 covered: 1.0,
                 rays_marked: true,
+                access: None,
                 response: Vec::new(),
                 candidates: Vec::new(),
                 stacked: None,
@@ -1192,6 +1193,7 @@ mod tests {
                 offset: [0.0; 2],
                 depth: 1.0,
                 pack,
+                access: None,
             }
         });
         images.collect()

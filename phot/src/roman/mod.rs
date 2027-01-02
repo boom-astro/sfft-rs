@@ -95,6 +95,7 @@ pub fn open(path: &Path) -> Result<Image, Error> {
         suspect: Some(suspect),
         rays_marked,
         rays: Some(rays),
+        access: None,
         // Without a fit to stars, the coordinates are those of the pointing.
         scatter: Some(scatter.filter(|v| v.is_finite()).unwrap_or(f64::MAX)),
         noise: Noise::Error(error),
