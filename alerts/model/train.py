@@ -2,6 +2,7 @@
 
     python train.py JOBS PACKS MODEL.json [--stars JOBS PACKS] [--variables FILE] [--test 7,9]
                     [--false FILE] [--pixel 0.11] [--threshold 0.3] [--comets 0]
+                    [--again 0.1] [--stretch 1]
 
 JOBS holds the jobs of images with sources added to them, and PACKS what `skydiff-alerts
 measure --model none` made of them. Sources that were added are real, and all else is
@@ -14,7 +15,9 @@ false, such as the spikes of a star that turn with the telescope. With --test,
 detectors are left out of the training and the shares found in them are printed.
 --pixel is the width of a pixel in arcseconds, 1.01 for ZTF and 0.263 for DECam, and
 --threshold the score from which on a detection is taken to be real. --comets is the least
-score of what looks like a comet, 0.9 for ZTF.
+score of what looks like a comet, 0.9 for ZTF. --again is the weight of what another
+exposure of the visit has too, small where that can be a real change, and --stretch
+multiplies the logarithm of all odds.
 
 Decision trees learn from the features. A small network learns from the cutouts and the
 features, and is written beside the trees as MODEL.net. Needs numpy, scipy, xgboost and
@@ -51,8 +54,6 @@ TREES = 400
 LEAST = 0.02
 # In a crowded field an image can have very many false candidates.
 MOST = 4000
-# What other exposures have too can be a real change, or the spikes of a star again.
-SEEN = 0.1
 # A source that was added is not used if its flux is wrong by more than both of these, in
 # units of its error and of the flux.
 OFF = (5, 0.5)
@@ -82,15 +83,20 @@ class Measured:
     """The candidates of an image, and which of them were added."""
 
     def __init__(self, job, pack, variables, pixel, false=()):
-        self.pack, self.pixel = pack, pixel / 3600
         header = json.loads(run("show", str(pack)))
         candidates = header["candidates"]
         name = header["name"].split("_")
+        # The pixels of NIRCam's long wavelengths are twice as wide.
+        self.pack, self.pixel = pack, pixel / 3600 * (2 if name[-1].endswith("long") else 1)
+        with open(pack, "rb") as file:
+            self.shown = places(file)[1] > 0
         self.detector = header["detector"]
         if name[0] == "ztf":
             self.program, self.visit = name[2], (name[2], self.detector, name[3])
         elif name[0] == "c4d":
             self.program, self.visit = name[1], (name[1], self.detector)
+        elif name[0].startswith("jw"):
+            self.program, self.visit = name[0][2:7], (name[0], name[1], self.detector)
         else:
             self.program, self.visit = name[0][:5], (name[0], self.detector)
         self.name, self.band, self.depth = header["name"], header["band"], header["depth"]
@@ -160,18 +166,18 @@ def unit(sky):
     return np.column_stack([np.cos(dec) * np.cos(ra), np.cos(dec) * np.sin(ra), np.sin(dec)])
 
 
-def table(images):
+def table(images, again):
     random = np.random.default_rng(1)
     features, real, weights = [], [], []
     for image in images:
         false = ~(image.real | image.near | image.known)
         some = [np.flatnonzero(image.real), np.flatnonzero(image.known)]
         weight = [np.ones(len(some[0])), np.full(len(some[1]), KNOWN)]
-        kinds = ((~image.seen, MOST, 1.0), (image.seen, MOST // 4, SEEN))
+        kinds = ((~image.seen, MOST, 1.0), (image.seen, MOST // 4, again))
         for kind, most, each in () if image.stars else kinds:
             kind = random.permutation(np.flatnonzero(false & kind))
             some.append(kind[:most])
-            share = len(kind) / most if each == 1.0 else 1.0
+            share = len(kind) / most if most == MOST else 1.0
             weight.append(np.full(len(some[-1]), each * np.clip(share, 1.0, 3.0)))
         some = np.concatenate(some)
         features.append(image.features[some])
@@ -180,16 +186,21 @@ def table(images):
     return [np.concatenate(part) for part in (features, real, weights)]
 
 
+def places(file):
+    """Where the cutouts of each candidate are in a file, and their sizes, 0 without any."""
+    assert file.read(8) == b"SFFTALR2"
+    (size,) = struct.unpack("<Q", file.read(8))
+    front = json.loads(zlib.decompress(file.read(size), -15))
+    sizes = np.array(front["cutouts"], int)
+    start = 16 + size + front["header"] + sum(front["tiles"])
+    return start + sizes.cumsum() - sizes, sizes
+
+
 def cutouts(path, some):
     """Those of some candidates, as they are in the file."""
     out = np.full((len(some), 3, SIDE, SIDE), MISSING, np.int16)
     with open(path, "rb") as file:
-        assert file.read(8) == b"SFFTALR2"
-        (size,) = struct.unpack("<Q", file.read(8))
-        front = json.loads(zlib.decompress(file.read(size), -15))
-        sizes = np.array(front["cutouts"])
-        start = 16 + size + front["header"] + sum(front["tiles"])
-        starts = start + sizes.cumsum() - sizes
+        starts, sizes = places(file)
         for k, i in enumerate(some):
             if sizes[i]:
                 file.seek(starts[i])
@@ -205,13 +216,13 @@ def shaped(features):
     return np.column_stack([values, missing.any(axis=1)]).astype(np.float32)
 
 
-def examples(image, likely):
+def examples(image, likely, weight):
     """What the network learns from in an image: cutouts, features, truth and weights."""
     random = np.random.default_rng(zlib.crc32(str(image.pack).encode()))
-    some = [np.flatnonzero(image.real), np.flatnonzero(image.known)]
+    some = [np.flatnonzero(kind & image.shown) for kind in (image.real, image.known)]
     weights = [np.ones(len(some[0])), np.full(len(some[1]), KNOWN)]
     if not image.stars:
-        false = ~(image.real | image.near | image.known)
+        false = ~(image.real | image.near | image.known) & image.shown
         new = np.flatnonzero(false & ~image.seen)
         new = new[np.argsort(-likely[new])]
         others = random.permutation(new[LIKELY:])
@@ -219,7 +230,7 @@ def examples(image, likely):
         for kind, most, each in (
             (new[:LIKELY], LIKELY, 1),
             (others, OTHERS, 1),
-            (again, AGAIN, SEEN),
+            (again, AGAIN, weight),
         ):
             some.append(kind[:most])
             weights.append(np.full(len(some[-1]), each * min(max(len(kind) / most, 1), 3)))
@@ -259,12 +270,12 @@ class Network(nn.Module):
         return self.last(torch.cat([x.mean((2, 3)), middle, known], 1))[:, 0]
 
 
-def learn(images, trees, names):
+def learn(images, trees, names, again):
     torch.manual_seed(1)
     random = np.random.default_rng(1)
     likely = [trees.predict(xgb.DMatrix(i.features, feature_names=names)) for i in images]
     with ProcessPoolExecutor() as pool:
-        parts = list(pool.map(examples, images, likely))
+        parts = list(pool.map(examples, images, likely, [again] * len(images)))
     cut, features, real, weights = (
         torch.from_numpy(np.concatenate(part)).cuda() for part in zip(*parts)
     )
@@ -309,24 +320,25 @@ def look(network, image, some):
     return torch.cat(odds).numpy()
 
 
-def score(trees, network, image, names):
+def score(trees, network, image, names, stretch):
     odds = trees.predict(xgb.DMatrix(image.features, feature_names=names), output_margin=True)
-    likely = np.flatnonzero(odds > math.log(LEAST / (1 - LEAST)))
-    odds[likely] += SHARE * (look(network, image, likely) - odds[likely])
-    return 1 / (1 + np.exp(-odds))
+    likely = np.flatnonzero((odds * stretch > math.log(LEAST / (1 - LEAST))) & image.shown)
+    if len(likely):
+        odds[likely] += SHARE * (look(network, image, likely) - odds[likely])
+    return 1 / (1 + np.exp(-odds * stretch))
 
 
-def fit(images, names):
-    features, real, weights = table(images)
+def fit(images, names, again):
+    features, real, weights = table(images, again)
     print(f"{len(images)} images, {len(real)} candidates, {real.sum()} of them added")
     data = xgb.DMatrix(features, real, weight=weights, feature_names=names)
     return xgb.train(SETTINGS, data, TREES)
 
 
-def test(trees, network, images, names, threshold):
+def test(trees, network, images, names, threshold, stretch):
     for kind in sorted({(i.program, i.band) for i in images}):
         some = [i for i in images if (i.program, i.band) == kind]
-        scores = [score(trees, network, i, names) for i in some]
+        scores = [score(trees, network, i, names, stretch) for i in some]
         good = [score > threshold for score in scores]
         false = np.mean([(g & ~(i.near | i.seen)).sum() for g, i in zip(good, some)])
         print(f"{kind[1]} of {kind[0]}: {len(some)} images, {false:.1f} false in each")
@@ -343,17 +355,18 @@ def test(trees, network, images, names, threshold):
             print(f"  {label}: {', '.join(shares)}")
 
 
-def save(model, names, path, threshold, comets):
+def save(model, names, path, threshold, comets, stretch):
     learner = json.loads(model.save_raw("json"))["learner"]
     base = float(learner["learner_model_param"]["base_score"].strip("[]"))
     trees = []
     for tree in learner["gradient_booster"]["model"]["trees"]:
         left, right = tree["left_children"], tree["right_children"]
         feature = [-1 if k < 0 else f for k, f in zip(left, tree["split_indices"])]
+        value = [v * stretch if k < 0 else v for k, v in zip(left, tree["split_conditions"])]
         trees.append(
             {
                 "feature": feature,
-                "value": tree["split_conditions"],
+                "value": value,
                 "left": [max(k, 0) for k in left],
                 "right": [max(k, 0) for k in right],
                 "missing_left": [bool(v) for v in tree["default_left"]],
@@ -363,7 +376,7 @@ def save(model, names, path, threshold, comets):
         "name": path.stem,
         "threshold": threshold,
         "features": names,
-        "base": math.log(base / (1 - base)),
+        "base": math.log(base / (1 - base)) * stretch,
         "share": SHARE,
         "comets": comets,
         "trees": trees,
@@ -371,7 +384,7 @@ def save(model, names, path, threshold, comets):
     path.write_text(json.dumps(model, separators=(",", ":")))
 
 
-def save_network(network, path):
+def save_network(network, path, stretch):
     """With the normalizations taken into the weights, as whole numbers of steps."""
     tables = []
 
@@ -402,7 +415,7 @@ def save_network(network, path):
             if isinstance(layer, nn.Linear):
                 shapes[name].append([layer.in_features, layer.out_features])
                 for values in numbers(layer.weight, layer.bias):
-                    put(values)
+                    put(values * stretch if layer is network.last[-1] else values)
     norm = network.scale
     scale, plus, mean, variance = numbers(
         norm.weight, norm.bias, norm.running_mean, norm.running_var
@@ -424,6 +437,8 @@ def main():
     parser.add_argument("--pixel", type=float, default=0.11, help="arcseconds")
     parser.add_argument("--threshold", type=float, default=0.3)
     parser.add_argument("--comets", type=float, default=0.0, help="least score of a comet")
+    parser.add_argument("--again", type=float, default=0.1, help="weight of what is seen twice")
+    parser.add_argument("--stretch", type=float, default=1.0, help="factor of the log odds")
     parser.add_argument("--test", default="", help="detectors, such as 7,9")
     options = parser.parse_args()
 
@@ -457,12 +472,14 @@ def main():
 
     held = [int(v) for v in options.test.split(",") if v]
     train = [i for i in images + stars if i.detector not in held]
-    trees = fit(train, names)
-    network = learn(train, trees, names)
-    save(trees, names, options.model, options.threshold, options.comets)
-    save_network(network, options.model.with_suffix(".net"))
+    stretch = options.stretch
+    trees = fit(train, names, options.again)
+    network = learn(train, trees, names, options.again)
+    save(trees, names, options.model, options.threshold, options.comets, stretch)
+    save_network(network, options.model.with_suffix(".net"), stretch)
     if held:
-        test(trees, network, [i for i in images if i.detector in held], names, options.threshold)
+        rest = [i for i in images if i.detector in held]
+        test(trees, network, rest, names, options.threshold, stretch)
 
 
 if __name__ == "__main__":
