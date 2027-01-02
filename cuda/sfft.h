@@ -147,4 +147,44 @@ struct SfftZogy {
 SFFT_API int32_t sfft_zogy(SfftGpu* gpu, const SfftZogy* zogy, float* image, float* variance,
                            float* seen, float* flux, float* error, float* score, float* covered);
 
+struct SfftSceneSample {
+  uint8_t y;
+  uint8_t x;
+  uint8_t img_idx;
+  uint8_t pad;
+  float part_y;
+  float part_x;
+  float value;
+  float variance;
+  float weight;
+  float share;
+};
+
+struct SfftSceneTile {
+  int32_t sample_offset;
+  int32_t sample_count;
+  int32_t h, w;
+  float hold;
+  float typical;
+};
+
+struct SfftSceneBatch {
+  // Samples are pre-bucketed by `y` in `0..152` per tile, preserving sample order within each row.
+  const SfftSceneSample* samples;
+  int64_t total_samples;
+  const int32_t* row_offsets;
+  const SfftSceneTile* tiles;
+  int32_t n_tiles;
+  float likeness[15];
+  float dark;
+  float clip;
+  float inexact;
+  int32_t iterations;
+};
+
+// Solves a batch of undersampled Scene tiles deterministically on the GPU.
+SFFT_API int32_t sfft_scene_batch(SfftGpu* gpu, const SfftSceneBatch* batch, float* out_light,
+                                  float* out_depth, float* out_weight, float* out_misfit,
+                                  uint8_t* outlier_flags);
+
 #endif

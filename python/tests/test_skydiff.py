@@ -267,8 +267,15 @@ def test_zogy_takes_psfs_that_vary_and_a_known_calibration(pair):
     assert np.nanmax(np.abs(same.flux - d.flux) / d.error) < 0.05
     with pytest.raises(ValueError, match="interpolation"):
         skydiff.subtract_zogy(science, reference, interpolation="nearest")
+    with pytest.raises(ValueError, match="device"):
+        skydiff.subtract_zogy(science, reference, device="tpu")
     with pytest.raises(skydiff.SkydiffError):
         skydiff.subtract_zogy(science, reference, calibration=skydiff.Calibration(-1.0))
+    cpu = skydiff.subtract_zogy(science, reference, calibration=known, device="cpu")
+    assert np.allclose(cpu.image, d.image, equal_nan=True)
+    if skydiff.device_count() > 0:
+        gpu = skydiff.subtract_zogy(science, reference, calibration=known, device="gpu")
+        assert np.allclose(gpu.image, cpu.image, atol=1e-4, equal_nan=True)
 
 
 def test_errors_tell_what_went_wrong(pair):

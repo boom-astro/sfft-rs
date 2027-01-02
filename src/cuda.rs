@@ -148,6 +148,77 @@ type ZogyFn = unsafe extern "C" fn(
     *mut f32,
 ) -> i32;
 
+/// One pixel sample of an undersampled scene tile, laid out to match `SfftSceneSample`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SceneSample {
+    pub y: u8,
+    pub x: u8,
+    pub img_idx: u8,
+    pub pad: u8,
+    pub part_y: f32,
+    pub part_x: f32,
+    pub value: f32,
+    pub variance: f32,
+    pub weight: f32,
+    pub share: f32,
+}
+
+/// Per-tile metadata for a GPU scene batch, laid out to match `SfftSceneTile`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SceneTile {
+    pub sample_offset: i32,
+    pub sample_count: i32,
+    pub h: i32,
+    pub w: i32,
+    pub hold: f32,
+    pub typical: f32,
+}
+
+/// Scalar parameters for solving a batch of undersampled scene tiles on the GPU.
+#[derive(Clone, Copy)]
+pub struct SceneParams {
+    pub likeness: [f32; 15],
+    pub dark: f32,
+    pub clip: f32,
+    pub inexact: f32,
+    pub iterations: usize,
+}
+
+/// Host output buffers for a GPU scene batch.
+pub struct SceneOutput<'a> {
+    pub light: &'a mut [f32],
+    pub depth: &'a mut [f32],
+    pub weight: &'a mut [f32],
+    pub misfit: &'a mut [f32],
+    pub outlier_flags: &'a mut [u8],
+}
+
+#[repr(C)]
+struct RawSceneBatch {
+    samples: *const SceneSample,
+    total_samples: i64,
+    row_offsets: *const i32,
+    tiles: *const SceneTile,
+    n_tiles: i32,
+    likeness: [f32; 15],
+    dark: f32,
+    clip: f32,
+    inexact: f32,
+    iterations: i32,
+}
+
+type SceneBatchFn = unsafe extern "C" fn(
+    *mut c_void,
+    *const RawSceneBatch,
+    *mut f32,
+    *mut f32,
+    *mut f32,
+    *mut f32,
+    *mut u8,
+) -> i32;
+
 struct Functions {
     device_count: unsafe extern "C" fn() -> i32,
     open: unsafe extern "C" fn(i32) -> *mut c_void,
@@ -165,6 +236,7 @@ struct Functions {
     subtract:
         unsafe extern "C" fn(*mut c_void, *const RawSubtract, *mut f32, *mut f32, *mut f32) -> i32,
     zogy: ZogyFn,
+    scene_batch: SceneBatchFn,
 }
 
 impl Functions {
@@ -185,6 +257,7 @@ impl Functions {
                 matched: *library.get(b"sfft_matched\0")?,
                 subtract: *library.get(b"sfft_subtract\0")?,
                 zogy: *library.get(b"sfft_zogy\0")?,
+                scene_batch: *library.get(b"sfft_scene_batch\0")?,
             })
         }
     }
@@ -358,14 +431,8 @@ impl Gpu {
             noise: parts.map(|p| raw_kernel(p.1)),
             grid: grid(Decorrelation::padding(&noise)?),
         };
-        let [mut image, mut variance, mut science] = std::array::from_fn(|_| {
-            // Fault pages in parallel across CPU cores so the D2H staging copy hits RAM speed
-            // rather than serial Linux minor page faults.
-            let mut buf = vec![0.0f32; ny * nx];
-            buf.par_chunks_mut(1024)
-                .for_each(|c| c[0] = std::hint::black_box(0.0));
-            Array2::from_shape_vec((ny, nx), buf).expect("buffer matches shape")
-        });
+        let [mut image, mut variance, mut science] =
+            std::array::from_fn(|_| prefaulted_zeros(ny, nx));
         // SAFETY: as above; the images have the shape of the last match.
         self.functions.check(unsafe {
             (self.functions.subtract)(
@@ -501,13 +568,15 @@ impl Gpu {
             n_tiles: raw_tiles.len() as i32,
         };
 
-        let mut image = Array2::zeros((ny, nx));
-        let mut variance = Array2::zeros((ny, nx));
-        let mut seen = Array2::zeros((ny, nx));
-        let mut flux = Array2::zeros((ny, nx));
-        let mut error = Array2::zeros((ny, nx));
-        let mut score = Array2::zeros((ny, nx));
-        let mut covered = Array2::zeros((ny, nx));
+        let [
+            mut image,
+            mut variance,
+            mut seen,
+            mut flux,
+            mut error,
+            mut score,
+            mut covered,
+        ] = std::array::from_fn(|_| prefaulted_zeros(ny, nx));
 
         // SAFETY: all input/output buffers match `(ny, nx)` and filter/tile counts, and
         // outlive the synchronous `sfft_zogy` call.
@@ -528,6 +597,69 @@ impl Gpu {
             prepared, image, variance, seen, flux, error, score, covered,
         ))
     }
+
+    /// Solves a batch of undersampled scene tiles deterministically on the GPU.
+    pub fn solve_scene_batch(
+        &mut self,
+        samples: &[SceneSample],
+        row_offsets: &[i32],
+        tiles: &[SceneTile],
+        params: &SceneParams,
+        output: &mut SceneOutput<'_>,
+    ) -> Result<(), Error> {
+        let nt = tiles.len();
+        if nt == 0 {
+            return Ok(());
+        }
+        const ROW_BUCKETS: usize = 152;
+        const LIGHT_TILE: usize = 128 * 128;
+        const PIX_TILE: usize = 64 * 64;
+        assert_eq!(row_offsets.len(), nt * (ROW_BUCKETS + 1));
+        assert!(output.light.len() >= nt * LIGHT_TILE);
+        assert!(output.depth.len() >= nt * PIX_TILE);
+        assert!(output.weight.len() >= nt * PIX_TILE);
+        assert!(output.misfit.len() >= nt * PIX_TILE);
+        assert!(output.outlier_flags.len() >= samples.len());
+
+        let batch = RawSceneBatch {
+            samples: if samples.is_empty() {
+                null()
+            } else {
+                samples.as_ptr()
+            },
+            total_samples: samples.len() as i64,
+            row_offsets: row_offsets.as_ptr(),
+            tiles: tiles.as_ptr(),
+            n_tiles: nt as i32,
+            likeness: params.likeness,
+            dark: params.dark,
+            clip: params.clip,
+            inexact: params.inexact,
+            iterations: params.iterations as i32,
+        };
+        // SAFETY: all slices match the counts checked above and outlive the synchronous call.
+        self.functions.check(unsafe {
+            (self.functions.scene_batch)(
+                self.state,
+                &batch,
+                output.light.as_mut_ptr(),
+                output.depth.as_mut_ptr(),
+                output.weight.as_mut_ptr(),
+                output.misfit.as_mut_ptr(),
+                output.outlier_flags.as_mut_ptr(),
+            )
+        })
+    }
+}
+
+/// Allocates a zeroed `(ny, nx)` image with its virtual pages faulted in parallel across CPU
+/// cores so synchronous device-to-host copies run at memory bandwidth instead of serial page-fault
+/// speed.
+fn prefaulted_zeros(ny: usize, nx: usize) -> Array2<f32> {
+    let mut buf = vec![0.0f32; ny * nx];
+    buf.par_chunks_mut(1024)
+        .for_each(|c| c[0] = std::hint::black_box(0.0));
+    Array2::from_shape_vec((ny, nx), buf).expect("buffer matches shape")
 }
 
 /// An exposure whose images are stored row by row without gaps.
