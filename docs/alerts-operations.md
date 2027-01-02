@@ -69,7 +69,7 @@ skydiff-alerts watch PROGRAM FOLDER \
 | `flux PACK [RA DEC]` | Query matched-filter flux and error (nJy) at one `(RA, DEC)` or a list on stdin. |
 | `maps PACK FITS` | Export per-pixel PSF-fitted flux and error maps as FITS images with WCS. |
 | `moving STORE` | Export slowly moving detections (up to `10″/hr`) from `STORE` as CSV. |
-| `model` / `features` | Print the active bundled model name (`roman-4`) or the 34 ordered feature names. |
+| `model` / `features` | Print the active bundled model name (`roman-5`) or the 34 ordered feature names. |
 | `fakes IMAGE COUNT FAINT BRIGHT` / `fakes IMAGE COUNT --stars` | Generate injection lists for model training and completeness tests: synthetic transients between `FAINT` and `BRIGHT` nJy, or variable stars with `--stars`. |
 
 ---
@@ -129,7 +129,7 @@ LIMIT 20;
 
 ## Training a Custom Real/Bogus Model
 
-The bundled model (`roman-4`) lives in [`alerts/model/`](https://github.com/boom-astro/skydiff/tree/main/alerts/model) alongside [`train.py`](https://github.com/boom-astro/skydiff/blob/main/alerts/model/train.py):
+The bundled model (`roman-5`) lives in [`alerts/model/`](https://github.com/boom-astro/skydiff/tree/main/alerts/model) alongside [`train.py`](https://github.com/boom-astro/skydiff/blob/main/alerts/model/train.py):
 
 ```bash
 # 1. Generate synthetic transient & variable-star injection jobs

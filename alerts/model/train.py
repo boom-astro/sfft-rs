@@ -1,14 +1,16 @@
 """Trains the model that tells real changes from false ones.
 
     python train.py JOBS PACKS MODEL.json [--stars JOBS PACKS] [--variables FILE] [--test 7,9]
-                    [--pixel 0.11] [--threshold 0.3]
+                    [--false FILE] [--pixel 0.11] [--threshold 0.3]
 
 JOBS holds the jobs of images with sources added to them, and PACKS what `skydiff-alerts
 measure --model none` made of them. Sources that were added are real, and all else is
 false, but counts little if another exposure of the visit has it too. Those of --stars
 have changes of their stars instead, of which only what was added is used. --variables
 has a right ascension and a declination on each line, of stars that are known to vary or
-that several visits show to do so: what is found there is not used. With --test,
+that several visits show to do so: what is found there is not used. --false has the name
+of an image, a right ascension and a declination on each line, of what is known to be
+false, such as the spikes of a star that turn with the telescope. With --test,
 detectors are left out of the training and the shares found in them are printed.
 --pixel is the width of a pixel in arcseconds, 1.01 for ZTF and 0.263 for DECam, and
 --threshold the score from which on a detection is taken to be real.
@@ -53,6 +55,8 @@ SEEN = 0.1
 # A source that was added is not used if its flux is wrong by more than both of these, in
 # units of its error and of the flux.
 OFF = (5, 0.5)
+# What is known to be false counts more, as there is little of it.
+KNOWN = 2.0
 # In units of the depth of an image.
 FLUXES = ((5, 10), (10, 30), (30, math.inf))
 PLACES = ("anywhere", "on light", "on centers")
@@ -76,7 +80,7 @@ def run(*arguments):
 class Measured:
     """The candidates of an image, and which of them were added."""
 
-    def __init__(self, job, pack, variables, pixel):
+    def __init__(self, job, pack, variables, pixel, false=()):
         self.pack, self.pixel = pack, pixel / 3600
         header = json.loads(run("show", str(pack)))
         candidates = header["candidates"]
@@ -121,6 +125,9 @@ class Measured:
             close = 2 * math.sin(math.radians(2.3 * self.pixel) / 2)
             far, _ = variables.query(unit(self.sky), distance_upper_bound=close)
             self.near |= np.isfinite(far)
+        self.known = np.zeros(len(candidates), bool)
+        if false:
+            self.known = (self.distance(np.array(false)) < 1.5).any(axis=1) & ~self.real
 
     def distance(self, sky):
         """In pixels, from each candidate."""
@@ -156,9 +163,9 @@ def table(images):
     random = np.random.default_rng(1)
     features, real, weights = [], [], []
     for image in images:
-        false = ~(image.real | image.near)
-        some = [np.flatnonzero(image.real)]
-        weight = [np.ones(len(some[0]))]
+        false = ~(image.real | image.near | image.known)
+        some = [np.flatnonzero(image.real), np.flatnonzero(image.known)]
+        weight = [np.ones(len(some[0])), np.full(len(some[1]), KNOWN)]
         kinds = ((~image.seen, MOST, 1.0), (image.seen, MOST // 4, SEEN))
         for kind, most, each in () if image.stars else kinds:
             kind = random.permutation(np.flatnonzero(false & kind))
@@ -200,9 +207,10 @@ def shaped(features):
 def examples(image, likely):
     """What the network learns from in an image: cutouts, features, truth and weights."""
     random = np.random.default_rng(zlib.crc32(str(image.pack).encode()))
-    some, weights = [np.flatnonzero(image.real)], [np.ones(image.real.sum())]
+    some = [np.flatnonzero(image.real), np.flatnonzero(image.known)]
+    weights = [np.ones(len(some[0])), np.full(len(some[1]), KNOWN)]
     if not image.stars:
-        false = ~(image.real | image.near)
+        false = ~(image.real | image.near | image.known)
         new = np.flatnonzero(false & ~image.seen)
         new = new[np.argsort(-likely[new])]
         others = random.permutation(new[LIKELY:])
@@ -410,6 +418,7 @@ def main():
     parser.add_argument("model", type=Path)
     parser.add_argument("--stars", type=Path, nargs=2, metavar=("JOBS", "PACKS"))
     parser.add_argument("--variables", type=Path, help="places of known variable stars")
+    parser.add_argument("--false", type=Path, help="images and places of false detections")
     parser.add_argument("--pixel", type=float, default=0.11, help="arcseconds")
     parser.add_argument("--threshold", type=float, default=0.3)
     parser.add_argument("--test", default="", help="detectors, such as 7,9")
@@ -417,13 +426,18 @@ def main():
 
     names = run("features").decode().split()
     variables = options.variables and cKDTree(unit(np.loadtxt(options.variables)))
+    false = {}
+    for line in options.false.read_text().splitlines() if options.false else []:
+        name, ra, dec = line.split()
+        false.setdefault(name, []).append((float(ra), float(dec)))
     with ProcessPoolExecutor() as pool:
 
         def load(jobs, folder):
             packs = sorted(folder.glob("*.pack"))
             jobs = [jobs / f"{pack.stem}.json" for pack in packs]
             same = ([v] * len(packs) for v in (variables, options.pixel))
-            return list(pool.map(Measured, jobs, packs, *same))
+            known = [false.get(pack.stem, ()) for pack in packs]
+            return list(pool.map(Measured, jobs, packs, *same, known))
 
         images = load(options.jobs, options.packs)
         stars = load(*options.stars) if options.stars else []

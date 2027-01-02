@@ -120,7 +120,7 @@ Space telescopes such as Roman WFI and JWST NIRCam have PSFs narrower than or co
     - Because the science image is never resampled, its pixel noise stays uncorrelated and new transients retain the exact native PSF.
 4. **Candidate Extraction & Scoring (`find.rs`, `look.rs`, `score.rs`, `network.rs`)**:
     - Finds positive and negative changes ≥5σ, measures DAOFIND sharpness/roundness, windowed second moments, 3-pixel aperture flux, nearest reference stars/galaxies (`neighbors.rs`), and pixel history in adjacent exposures of the same detector (`beside.rs`, catching hot pixels and persistence).
-    - Evaluates **34 tabular features** (`FEATURES` in `alerts/src/find.rs`) through the bundled `roman-4` model:
+    - Evaluates **34 tabular features** (`FEATURES` in `alerts/src/find.rs`) through the bundled `roman-5` model:
         - **400 gradient-boosted decision trees** (`alerts/model/roman.json`).
         - **7-layer 3×3 CNN + feature MLP** (`alerts/model/roman.net`) run on candidates that pass the tree pre-filter: takes `3 × 63 × 63` cutouts (science, reference, difference scaled by $\operatorname{asinh}(v / \sigma) / 2.5$) through conv channels `3→32→32→64→64→128→128→192` (with 2×2 max pools after layers 1, 3, 5), joins a 2-layer feature MLP (`35→256→128`), and outputs log-odds weighted at `share = 0.4`.
         - Candidates with combined probability ≥ `0.3` trigger alerts.

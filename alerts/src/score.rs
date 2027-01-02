@@ -44,9 +44,13 @@ impl Model {
     /// The one for the images of a telescope.
     pub fn of(telescope: Telescope) -> Result<Model, Error> {
         let (trees, network): (&[u8], &[u8]) = match telescope {
-            Telescope::Roman | Telescope::Jwst => (
+            Telescope::Roman => (
                 include_bytes!("../model/roman.json"),
                 include_bytes!("../model/roman.net"),
+            ),
+            Telescope::Jwst => (
+                include_bytes!("../model/jwst.json"),
+                include_bytes!("../model/jwst.net"),
             ),
             Telescope::Ztf => (
                 include_bytes!("../model/ztf.json"),
