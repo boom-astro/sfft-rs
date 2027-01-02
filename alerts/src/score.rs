@@ -21,6 +21,9 @@ pub struct Model {
     /// The part of the network in the logarithm of the odds.
     #[serde(default)]
     share: f64,
+    /// The least score of what looks like a comet, as the model was trained on stars only.
+    #[serde(default)]
+    comets: f64,
     #[serde(skip)]
     network: Option<Network>,
 }
@@ -114,10 +117,15 @@ impl Model {
         {
             odds += self.share * (seen - odds);
         }
-        if rays_marked || is_of_a_star(candidate) {
+        let score = if rays_marked || is_of_a_star(candidate) {
             chance(odds)
         } else {
             chance(odds - RAY)
+        };
+        if self.comets > score && is_like_a_comet(candidate) {
+            self.comets
+        } else {
+            score
         }
     }
 
@@ -153,6 +161,26 @@ fn is_of_a_star(candidate: &Candidate) -> bool {
     candidate.chi2 < 3.0 + 0.005 * snr * snr && before > least * candidate.flux.abs()
 }
 
+/// Whether new light is round but wider than a star, where the references have none.
+fn is_like_a_comet(candidate: &Candidate) -> bool {
+    let within = |name, [low, high]: [f64; 2]| {
+        let value = candidate.feature(name);
+        value.is_some_and(|value| (low..high).contains(&value))
+    };
+    candidate.flux > 0.0
+        && within("snr", [10.0, f64::INFINITY])
+        && within("misfit", [0.25, 0.9])
+        && within("size", [1.5, 3.5])
+        && within("elongation", [1.0, 1.3])
+        && within("naive_ratio", [0.9, 1.1])
+        && within("naive_alone", [0.0, 0.22])
+        && within("reference_share", [-0.1, 0.1])
+        && within("reference_peak", [-0.05, 0.05])
+        && within("opposite", [0.0, 0.12])
+        && within("streak_share", [-1.0, 0.15])
+        && candidate.feature("missing7") == Some(0.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,6 +200,7 @@ mod tests {
                 missing_left: vec![true, false, false],
             }],
             share: 0.0,
+            comets: 0.0,
             network: None,
         };
         assert!(chance(model.odds(&[0.0, 2.9])) < 0.01);
@@ -189,6 +218,7 @@ mod tests {
                 base: odds,
                 trees: Vec::new(),
                 share: 0.0,
+                comets: 0.0,
                 network: None,
             };
             let candidate = Candidate {
@@ -216,6 +246,65 @@ mod tests {
             assert!(score(5.0, flux, chi2, before, false) < 0.3);
             assert!(score(5.0, flux, chi2, before, true) > 0.99);
             assert!(score(13.0, flux, chi2, before, false) > 0.99);
+        }
+    }
+
+    #[test]
+    fn what_looks_like_a_comet_gets_its_own_least_score() {
+        let score = |comets: f64, change: Option<(&str, f32)>| {
+            let model = Model {
+                name: "test".into(),
+                threshold: 0.3,
+                features: Vec::new(),
+                base: -5.0,
+                trees: Vec::new(),
+                share: 0.0,
+                comets,
+                network: None,
+            };
+            let comet = [
+                ("snr", 177.5),
+                ("misfit", 0.67),
+                ("elongation", 1.04),
+                ("size", 2.41),
+                ("naive_ratio", 1.02),
+                ("naive_alone", 0.17),
+                ("streak_share", 0.04),
+            ];
+            let mut features = vec![0.0; FEATURES.len()];
+            for (name, value) in comet.into_iter().chain(change) {
+                let i = FEATURES.iter().position(|own| *own == name).unwrap();
+                features[i] = value;
+            }
+            let candidate = Candidate {
+                at: [0.0; 2],
+                at_error: [0.1; 2],
+                sky: [0.0; 2],
+                flux: 177.5,
+                error: 1.0,
+                chi2: 435.0,
+                pixels: 9,
+                science: None,
+                reference: None,
+                features,
+                score: None,
+                look: None,
+                near: None,
+                span: None,
+            };
+            model.score(&candidate, &Cutouts::default(), 1.0, true)
+        };
+        assert_eq!(score(0.9, None), 0.9);
+        assert!(score(0.0, None) < 0.1);
+        for change in [
+            ("elongation", 2.0),
+            ("misfit", 0.0),
+            ("reference_share", 1.0),
+            ("missing7", 3.0),
+            ("opposite", 0.5),
+            ("naive_alone", f32::NAN),
+        ] {
+            assert!(score(0.9, Some(change)) < 0.1, "{change:?}");
         }
     }
 
