@@ -59,12 +59,13 @@ Runs full SFFT alignment, cross-convolution, kernel fitting, optional change-rej
 - `interpolation`: `"lanczos"` (Lanczos-3, recommended for ground images) or `"bilinear"`.
 - `device`: override global device for this call (`"cpu"`, `"gpu"`, `"gpu:0"`, etc.).
 
-### `subtract_zogy(science, reference, *, calibration=None, position_error=0.03, part=512, psfs=(None, None), interpolation="lanczos") -> ZogyDifference`
-Runs tiled ZOGY subtraction on CPU.
+### `subtract_zogy(science, reference, *, calibration=None, position_error=0.03, part=512, psfs=(None, None), interpolation="lanczos", device=None) -> ZogyDifference`
+Runs tiled ZOGY subtraction on a GPU if available or on CPU.
 
 - `position_error`: per-axis astrometric uncertainty in pixels (enters `corrected_score`).
 - `part`: tile side length in pixels for locally varying noise/PSF filters.
 - `psfs`: `(science_psfs, reference_psfs)` where each entry is either `None` (use `Exposure.psf`) or a 4D `(rows, cols, side, side)` array of spatially varying PSF stamps.
+- `device`: override global device for this call (`"cpu"`, `"gpu"`, `"gpu:0"`, etc.).
 
 ### `find_transients(difference, psf, *, threshold=5.0) -> structured ndarray`
 Detects positive and negative point-source peaks in a single `Difference` or `ZogyDifference` above `threshold`σ. Returns a structured NumPy array with dtype `FOUND`:

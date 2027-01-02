@@ -2,11 +2,11 @@
 //! these tests pass and say that they checked nothing.
 #![cfg(feature = "cuda")]
 
-use ndarray::{Array2, ArrayView2, s};
+use ndarray::{Array2, Array4, ArrayView2, s};
 use skydiff::cuda::{Gpu, device_count};
 use skydiff::{
-    Basis, Changes, Exposure, Interpolation, Mapping, Model, PairDifference, Scaling, near,
-    subtract_pair,
+    Basis, Calibration, Changes, Exposure, Interpolation, Mapping, Model, PairDifference, Scaling,
+    Zogy, near, subtract_pair, subtract_zogy,
 };
 
 /// Repeatable noise, by xorshift and Box and Muller's transform.
@@ -233,6 +233,160 @@ fn a_gpu_gives_the_same_differences() {
                 let on_gpu = gpu.subtract_pair(&model, &a, &b, map, interpolation, changes);
                 check(&on_gpu.unwrap(), &on_cpu, science.psf.view(), case);
             }
+        }
+    }
+}
+
+#[test]
+fn gpu_zogy_matches_cpu() {
+    if device_count() == 0 {
+        eprintln!("no GPU, skipping");
+        return;
+    }
+    let mut gpu = Gpu::new(0).unwrap();
+    let shape = (320, 300);
+    let mut random = Random(987654321012345);
+    let stars: Vec<([f64; 2], f64)> = (0..180)
+        .map(|_| {
+            let at = [shape.0, shape.1].map(|n| random.uniform() * n as f64);
+            (at, 10f64.powf(2.2 + 1.8 * random.uniform()))
+        })
+        .collect();
+    let middle = [shape.0 as f64 / 2.0, shape.1 as f64 / 2.0];
+    let (sin, cos) = 0.2_f64.sin_cos();
+    let turn = |[y, x]: [f64; 2]| {
+        let (dy, dx) = (y - middle[0], x - middle[1]);
+        [
+            middle[0] + 2.3 + cos * dy + sin * dx,
+            middle[1] - 1.7 - sin * dy + cos * dx,
+        ]
+    };
+    let there: Vec<_> = stars.iter().map(|&(at, f)| (turn(at), f / 0.85)).collect();
+    let aligned_ref_stars: Vec<_> = stars.iter().map(|&(at, f)| (at, f / 0.85)).collect();
+    let mut now = stars.clone();
+    now.push(([160.0, 150.0], 8000.0));
+    let mut science = Image::new(shape, &now, 1.9, 1.5);
+    let reference = Image::new(shape, &there, 2.3, 1.1);
+    let reference_aligned = Image::new(shape, &aligned_ref_stars, 2.3, 1.1);
+    // Inject missing NaN pixels to exercise `covered` and `!is_whole` paths.
+    science.pixels[[100, 100]] = f32::NAN;
+    science.pixels[[101, 100]] = f32::NAN;
+
+    let map = Mapping::new(shape, |p| Some(turn(p)));
+    let (a, b, b_aligned) = (
+        science.exposure(),
+        reference.exposure(),
+        reference_aligned.exposure(),
+    );
+
+    // Spatially varying 2x2 PSF grid for the science image.
+    let psf_side = science.psf.nrows();
+    let psf_half = psf_side / 2;
+    let mut varying = Array4::<f64>::zeros((2, 2, psf_side, psf_side));
+    for r in 0..2 {
+        for c in 0..2 {
+            let w = 1.75 + 0.15 * (r as f64) + 0.1 * (c as f64);
+            let mut sum = 0.0;
+            for y in 0..psf_side {
+                for x in 0..psf_side {
+                    let v = star([y as f64 - psf_half as f64, x as f64 - psf_half as f64], w);
+                    varying[[r, c, y, x]] = v;
+                    sum += v;
+                }
+            }
+            for y in 0..psf_side {
+                for x in 0..psf_side {
+                    varying[[r, c, y, x]] /= sum;
+                }
+            }
+        }
+    }
+
+    let cases: [(&str, Zogy<'_>, Option<&Mapping>, Interpolation); 3] = [
+        (
+            "aligned fitted calibration",
+            Zogy {
+                part: 128,
+                ..Zogy::default()
+            },
+            None,
+            Interpolation::Bilinear,
+        ),
+        (
+            "rotated given calibration",
+            Zogy {
+                calibration: Some(Calibration {
+                    scale: 0.85,
+                    background: 0.0,
+                    shift: [0.1, -0.05],
+                }),
+                part: 128,
+                ..Zogy::default()
+            },
+            Some(&map),
+            Interpolation::Lanczos3,
+        ),
+        (
+            "varying psfs",
+            Zogy {
+                part: 128,
+                psfs: [Some(varying.view()), None],
+                ..Zogy::default()
+            },
+            Some(&map),
+            Interpolation::Lanczos3,
+        ),
+    ];
+
+    let check_plane = |name: &str, case: &str, g: &Array2<f32>, c: &Array2<f32>, tol: f64| {
+        assert_eq!(g.dim(), c.dim(), "{case} {name} shape");
+        let scale = c
+            .iter()
+            .filter(|v| v.is_finite())
+            .map(|v| f64::from(v.abs()))
+            .fold(1.0_f64, f64::max);
+        let mut max_diff = 0.0_f64;
+        for (gv, cv) in g.iter().zip(c) {
+            assert_eq!(gv.is_nan(), cv.is_nan(), "{case} {name} NaN mismatch");
+            if gv.is_finite() {
+                max_diff = max_diff.max((f64::from(*gv) - f64::from(*cv)).abs());
+            }
+        }
+        assert!(
+            max_diff <= tol * scale,
+            "{case} {name}: max_diff={max_diff:.3e} vs scale={scale:.3e}"
+        );
+    };
+
+    for (case, settings, map_opt, interp) in cases {
+        let ref_exp = if map_opt.is_some() { &b } else { &b_aligned };
+        let on_cpu = subtract_zogy(&settings, &a, ref_exp, map_opt, interp).unwrap();
+        let mut prev_img: Option<Array2<f32>> = None;
+        for _ in 0..2 {
+            let on_gpu = gpu
+                .subtract_zogy(&settings, &a, ref_exp, map_opt, interp)
+                .unwrap();
+            assert_eq!(on_gpu.fitted, on_cpu.fitted, "{case} fitted");
+            assert_eq!(on_gpu.changed, on_cpu.changed, "{case} changed");
+            check_plane("image", case, &on_gpu.image, &on_cpu.image, 1e-5);
+            check_plane("variance", case, &on_gpu.variance, &on_cpu.variance, 1e-5);
+            check_plane("science", case, &on_gpu.science, &on_cpu.science, 1e-5);
+            check_plane("flux", case, &on_gpu.flux, &on_cpu.flux, 1e-5);
+            check_plane("error", case, &on_gpu.error, &on_cpu.error, 1e-5);
+            check_plane(
+                "corrected_score",
+                case,
+                &on_gpu.corrected_score,
+                &on_cpu.corrected_score,
+                1e-5,
+            );
+            check_plane("covered", case, &on_gpu.covered, &on_cpu.covered, 1e-5);
+            if let Some(prev) = &prev_img {
+                for (x, y) in prev.iter().zip(&on_gpu.image) {
+                    assert_eq!(x.to_bits(), y.to_bits(), "{case} repeatability");
+                }
+            }
+            prev_img = Some(on_gpu.image);
         }
     }
 }

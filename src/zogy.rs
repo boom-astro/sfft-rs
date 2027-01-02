@@ -619,6 +619,241 @@ fn between_stamps(
     psf
 }
 
+/// Spatial ZOGY filters computed on the probe grid before transforming to tile spectra.
+pub(crate) struct SpatialFilters {
+    pub(crate) kernels: [Array2<f64>; 2],
+    pub(crate) flux: [Array2<f64>; 2],
+    pub(crate) cover: Array2<f64>,
+    pub(crate) information: f64,
+}
+
+#[cfg(feature = "cuda")]
+pub(crate) struct ZogyTilePlan {
+    pub(crate) start: [usize; 2],
+    pub(crate) size: (usize, usize),
+    pub(crate) filter_idx: Option<usize>,
+    pub(crate) is_whole: bool,
+}
+
+#[cfg(feature = "cuda")]
+pub(crate) struct ZogyPrepared {
+    pub(crate) shape: (usize, usize),
+    pub(crate) half: usize,
+    pub(crate) blocks: Blocks,
+    pub(crate) science: Array2<f32>,
+    pub(crate) reference: Array2<f32>,
+    pub(crate) science_var: Array2<f32>,
+    pub(crate) reference_var: Array2<f32>,
+    pub(crate) valid: Array2<f32>,
+    pub(crate) position_error: f64,
+    pub(crate) covered_min: f64,
+    pub(crate) filters: Vec<SpatialFilters>,
+    pub(crate) tiles: Vec<ZogyTilePlan>,
+    parts: Vec<Option<Part>>,
+    calibration: Calibration,
+    fitted: usize,
+    changed: usize,
+}
+
+#[cfg(feature = "cuda")]
+pub(crate) fn prepare_zogy(
+    settings: &Zogy,
+    science: &Exposure<f32>,
+    reference: &Exposure<f32>,
+    to_reference: Option<&Mapping>,
+    interpolation: Interpolation,
+) -> Result<ZogyPrepared, Error> {
+    check_pair(science, reference, to_reference)?;
+    let error = settings.position_error;
+    if !(error.is_finite() && error >= 0.0) {
+        return Err(Error::Model(format!(
+            "ZOGY takes a position error of zero or more, not {error}"
+        )));
+    }
+    let shape = science.image.dim();
+    let stars = Stars::new(settings, science, reference, to_reference, interpolation)?;
+    let half = stars.half_width();
+    let (image, variance, sources) = match to_reference {
+        Some(map) => map.resample_exposure(
+            reference.image,
+            reference.variance,
+            reference.sources,
+            interpolation,
+            SOURCE_SHARE,
+        ),
+        None => (
+            reference.image.to_owned(),
+            reference.variance.to_owned(),
+            reference.sources.to_owned(),
+        ),
+    };
+    let mut pair = Registered::new(
+        [science.image.to_owned(), image],
+        [science.variance.to_owned(), variance],
+        half,
+    );
+    let reach = 2 * half + BEYOND;
+    let blocks = Blocks::tiles([shape.0, shape.1], reach, settings.part.max(1));
+    let probe = Fft2::new([(4 * reach).next_power_of_two().max(PROBE); 2]);
+    let (calibration, fitted, changed) = match settings.calibration {
+        Some(calibration) => (calibration, 0, 0),
+        None => {
+            let sources = &sources & &science.sources;
+            pair.calibrate(&stars, sources.view(), &blocks, &probe)?
+        }
+    };
+    drop(sources);
+    calibration.check()?;
+    pair.fill_alike(&calibration, stars.mismatch(), half);
+
+    let tile_rects = blocks.parts();
+    let noise: Vec<Option<([f64; 2], i32)>> = tile_rects
+        .par_iter()
+        .map(|&(start, size)| {
+            let sigmas = pair.noise(start, size)?;
+            let ratio = (calibration.scale * sigmas[1] / sigmas[0]).ln() / ALIKE;
+            Some((sigmas, ratio.round() as i32))
+        })
+        .collect();
+
+    let make_spatial = |ratio: i32, start, size| -> Result<SpatialFilters, Error> {
+        let ratio = (f64::from(ratio) * ALIKE).exp();
+        let psfs = stars.at(start, size);
+        Filters::spatial(&probe, &psfs, ratio, &calibration, reach)
+    };
+
+    let mut filters = Vec::new();
+    let mut ratio_to_idx: BTreeMap<i32, usize> = BTreeMap::new();
+    let mut tiles = Vec::with_capacity(tile_rects.len());
+    let mut parts = Vec::with_capacity(tile_rects.len());
+
+    if stars.are_uniform() {
+        for &(start, size) in &tile_rects {
+            let i = tiles.len();
+            let Some((sigmas, ratio)) = noise[i] else {
+                tiles.push(ZogyTilePlan {
+                    start,
+                    size,
+                    filter_idx: None,
+                    is_whole: true,
+                });
+                parts.push(None);
+                continue;
+            };
+            let idx = match ratio_to_idx.get(&ratio) {
+                Some(&idx) => idx,
+                None => {
+                    let f = make_spatial(ratio, [0, 0], shape)?;
+                    let idx = filters.len();
+                    filters.push(f);
+                    ratio_to_idx.insert(ratio, idx);
+                    idx
+                }
+            };
+            let f = &filters[idx];
+            tiles.push(ZogyTilePlan {
+                start,
+                size,
+                filter_idx: Some(idx),
+                is_whole: pair.is_whole(start, size, half),
+            });
+            parts.push(Some(Part {
+                kernels: f.kernels.clone(),
+                sigmas,
+                information: f.information / sigmas[0].powi(2),
+            }));
+        }
+    } else {
+        let built: Vec<Option<SpatialFilters>> = tile_rects
+            .par_iter()
+            .zip(&noise)
+            .map(|(&(start, size), n)| {
+                let Some((_, ratio)) = *n else {
+                    return Ok(None);
+                };
+                Ok(Some(make_spatial(ratio, start, size)?))
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        for ((&(start, size), n), spatial) in tile_rects.iter().zip(&noise).zip(built) {
+            match (n, spatial) {
+                (Some((sigmas, _)), Some(f)) => {
+                    let idx = filters.len();
+                    parts.push(Some(Part {
+                        kernels: f.kernels.clone(),
+                        sigmas: *sigmas,
+                        information: f.information / sigmas[0].powi(2),
+                    }));
+                    filters.push(f);
+                    tiles.push(ZogyTilePlan {
+                        start,
+                        size,
+                        filter_idx: Some(idx),
+                        is_whole: pair.is_whole(start, size, half),
+                    });
+                }
+                _ => {
+                    tiles.push(ZogyTilePlan {
+                        start,
+                        size,
+                        filter_idx: None,
+                        is_whole: true,
+                    });
+                    parts.push(None);
+                }
+            }
+        }
+    }
+
+    let [sci_img, ref_img] = pair.images;
+    let [sci_var, ref_var] = pair.variances;
+    Ok(ZogyPrepared {
+        shape,
+        half,
+        blocks,
+        science: sci_img,
+        reference: ref_img,
+        science_var: sci_var,
+        reference_var: ref_var,
+        valid: pair.valid,
+        position_error: settings.position_error,
+        covered_min: COVERED,
+        filters,
+        tiles,
+        parts,
+        calibration,
+        fitted,
+        changed,
+    })
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finish_zogy(
+    prepared: ZogyPrepared,
+    image: Array2<f32>,
+    variance: Array2<f32>,
+    science: Array2<f32>,
+    flux: Array2<f32>,
+    error: Array2<f32>,
+    corrected_score: Array2<f32>,
+    covered: Array2<f32>,
+) -> ZogyDifference<f32> {
+    ZogyDifference {
+        image,
+        variance,
+        science,
+        flux,
+        error,
+        corrected_score,
+        covered,
+        calibration: prepared.calibration,
+        fitted: prepared.fitted,
+        changed: prepared.changed,
+        blocks: prepared.blocks,
+        parts: prepared.parts,
+    }
+}
+
 /// What the images of a part are convolved with, as transforms. Those of the
 /// reference are negative.
 struct Filters {
@@ -638,16 +873,14 @@ struct Filters {
 }
 
 impl Filters {
-    /// The `ratio` is that of the noise of the scaled reference to that of the
-    /// science image. The filters are made on the grid of `probe` for that of `fft`,
-    /// and end `reach` pixels from their centre.
-    fn new(
-        [probe, fft]: [&Fft2; 2],
+    /// Builds the spatial ZOGY kernels on `probe`, truncated at `reach`.
+    fn spatial(
+        probe: &Fft2,
         psfs: &[Array2<f64>; 2],
         ratio: f64,
         calibration: &Calibration,
         reach: usize,
-    ) -> Result<Self, Error> {
+    ) -> Result<SpatialFilters, Error> {
         for psf in psfs {
             check_kernel(psf.view(), [probe.n0, probe.n1])?;
         }
@@ -694,6 +927,30 @@ impl Filters {
         let information = cover.sum();
         cover /= information;
         flux.iter_mut().for_each(|kernel| *kernel /= information);
+        Ok(SpatialFilters {
+            kernels,
+            flux,
+            cover,
+            information,
+        })
+    }
+
+    /// The `ratio` is that of the noise of the scaled reference to that of the
+    /// science image. The filters are made on the grid of `probe` for that of `fft`,
+    /// and end `reach` pixels from their centre.
+    fn new(
+        [probe, fft]: [&Fft2; 2],
+        psfs: &[Array2<f64>; 2],
+        ratio: f64,
+        calibration: &Calibration,
+        reach: usize,
+    ) -> Result<Self, Error> {
+        let SpatialFilters {
+            kernels,
+            flux,
+            cover,
+            information,
+        } = Filters::spatial(probe, psfs, ratio, calibration, reach)?;
         let spectrum = |kernel: &Array2<f64>| fft.kernel(kernel.view());
         let squares = |kernel: &Array2<f64>| spectrum(&kernel.mapv(|v| v * v));
         Ok(Filters {

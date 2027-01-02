@@ -19,7 +19,8 @@ use crate::decorrelate::{Decorrelation, NoisePart, check_kernel, compose};
 use crate::fourier::{even_fast_size, fast_size};
 use crate::pair::{REPEATS, SOURCE_SHARE, Search, UNUSUAL, check_pair, psfs, settled};
 use crate::system::{System, WeightedNormal};
-use crate::{Changes, Error, Exposure, Model, PairDifference, Solution};
+use crate::zogy::{finish_zogy, prepare_zogy};
+use crate::{Changes, Error, Exposure, Model, PairDifference, Solution, Zogy, ZogyDifference};
 
 /// The grid on which the PSFs of a difference are worked out.
 const PSF_GRID: (usize, usize) = (512, 512);
@@ -92,6 +93,132 @@ struct RawSubtract {
     grid: [i64; 2],
 }
 
+#[repr(C)]
+struct RawZogyTile {
+    start_y: i32,
+    start_x: i32,
+    size_y: i32,
+    size_x: i32,
+    filter_idx: i32,
+    is_whole: i32,
+}
+
+#[repr(C)]
+struct RawZogyFilter {
+    diff0: *const f64,
+    diff1: *const f64,
+    flux0: *const f64,
+    flux1: *const f64,
+    cover: *const f64,
+    k_side: i32,
+    c_ny: i32,
+    c_nx: i32,
+}
+
+#[repr(C)]
+struct RawZogy {
+    science: *const f32,
+    reference: *const f32,
+    science_var: *const f32,
+    reference_var: *const f32,
+    valid: *const f32,
+    ny: i64,
+    nx: i64,
+    half: i32,
+    fft_n0: i32,
+    fft_n1: i32,
+    lead: i32,
+    position_error: f64,
+    covered_min: f64,
+    filters: *const RawZogyFilter,
+    n_filters: i32,
+    tiles: *const RawZogyTile,
+    n_tiles: i32,
+}
+
+type ZogyFn = unsafe extern "C" fn(
+    *mut c_void,
+    *const RawZogy,
+    *mut f32,
+    *mut f32,
+    *mut f32,
+    *mut f32,
+    *mut f32,
+    *mut f32,
+    *mut f32,
+) -> i32;
+
+/// One pixel sample of an undersampled scene tile, laid out to match `SfftSceneSample`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SceneSample {
+    pub y: u8,
+    pub x: u8,
+    pub img_idx: u8,
+    pub pad: u8,
+    pub part_y: f32,
+    pub part_x: f32,
+    pub value: f32,
+    pub variance: f32,
+    pub weight: f32,
+    pub share: f32,
+}
+
+/// Per-tile metadata for a GPU scene batch, laid out to match `SfftSceneTile`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SceneTile {
+    pub sample_offset: i32,
+    pub sample_count: i32,
+    pub h: i32,
+    pub w: i32,
+    pub hold: f32,
+    pub typical: f32,
+}
+
+/// Scalar parameters for solving a batch of undersampled scene tiles on the GPU.
+#[derive(Clone, Copy)]
+pub struct SceneParams {
+    pub likeness: [f32; 15],
+    pub dark: f32,
+    pub clip: f32,
+    pub inexact: f32,
+    pub iterations: usize,
+}
+
+/// Host output buffers for a GPU scene batch.
+pub struct SceneOutput<'a> {
+    pub light: &'a mut [f32],
+    pub depth: &'a mut [f32],
+    pub weight: &'a mut [f32],
+    pub misfit: &'a mut [f32],
+    pub outlier_flags: &'a mut [u8],
+}
+
+#[repr(C)]
+struct RawSceneBatch {
+    samples: *const SceneSample,
+    total_samples: i64,
+    row_offsets: *const i32,
+    tiles: *const SceneTile,
+    n_tiles: i32,
+    likeness: [f32; 15],
+    dark: f32,
+    clip: f32,
+    inexact: f32,
+    iterations: i32,
+}
+
+type SceneBatchFn = unsafe extern "C" fn(
+    *mut c_void,
+    *const RawSceneBatch,
+    *mut f32,
+    *mut f32,
+    *mut f32,
+    *mut f32,
+    *mut u8,
+) -> i32;
+
 struct Functions {
     device_count: unsafe extern "C" fn() -> i32,
     open: unsafe extern "C" fn(i32) -> *mut c_void,
@@ -108,6 +235,8 @@ struct Functions {
     matched: unsafe extern "C" fn(*mut c_void, *mut f64, *mut f64, *mut bool) -> i32,
     subtract:
         unsafe extern "C" fn(*mut c_void, *const RawSubtract, *mut f32, *mut f32, *mut f32) -> i32,
+    zogy: ZogyFn,
+    scene_batch: SceneBatchFn,
 }
 
 impl Functions {
@@ -127,6 +256,8 @@ impl Functions {
                 refit: *library.get(b"sfft_refit\0")?,
                 matched: *library.get(b"sfft_matched\0")?,
                 subtract: *library.get(b"sfft_subtract\0")?,
+                zogy: *library.get(b"sfft_zogy\0")?,
+                scene_batch: *library.get(b"sfft_scene_batch\0")?,
             })
         }
     }
@@ -300,14 +431,8 @@ impl Gpu {
             noise: parts.map(|p| raw_kernel(p.1)),
             grid: grid(Decorrelation::padding(&noise)?),
         };
-        let [mut image, mut variance, mut science] = std::array::from_fn(|_| {
-            // Fault pages in parallel across CPU cores so the D2H staging copy hits RAM speed
-            // rather than serial Linux minor page faults.
-            let mut buf = vec![0.0f32; ny * nx];
-            buf.par_chunks_mut(1024)
-                .for_each(|c| c[0] = std::hint::black_box(0.0));
-            Array2::from_shape_vec((ny, nx), buf).expect("buffer matches shape")
-        });
+        let [mut image, mut variance, mut science] =
+            std::array::from_fn(|_| prefaulted_zeros(ny, nx));
         // SAFETY: as above; the images have the shape of the last match.
         self.functions.check(unsafe {
             (self.functions.subtract)(
@@ -369,6 +494,172 @@ impl Gpu {
         let weights = fitted.mapv(|fit| f32::from(u8::from(fit)));
         model.fit_from_sample(reference.view(), science.view(), weights.view(), None, None)
     }
+
+    /// [`subtract_zogy`](crate::subtract_zogy) on the GPU, with the same result up to
+    /// floating-point rounding.
+    pub fn subtract_zogy(
+        &mut self,
+        settings: &Zogy,
+        science: &Exposure<f32>,
+        reference: &Exposure<f32>,
+        to_reference: Option<&Mapping>,
+        interpolation: Interpolation,
+    ) -> Result<ZogyDifference<f32>, Error> {
+        let prepared = prepare_zogy(settings, science, reference, to_reference, interpolation)?;
+        let (ny, nx) = prepared.shape;
+        let sci = contiguous(prepared.science.view());
+        let ref_img = contiguous(prepared.reference.view());
+        let svar = contiguous(prepared.science_var.view());
+        let rvar = contiguous(prepared.reference_var.view());
+        let valid = contiguous(prepared.valid.view());
+
+        let raw_filters: Vec<RawZogyFilter> = prepared
+            .filters
+            .iter()
+            .map(|f| RawZogyFilter {
+                diff0: f.kernels[0].as_slice().expect("contiguous kernel").as_ptr(),
+                diff1: f.kernels[1].as_slice().expect("contiguous kernel").as_ptr(),
+                flux0: f.flux[0].as_slice().expect("contiguous kernel").as_ptr(),
+                flux1: f.flux[1].as_slice().expect("contiguous kernel").as_ptr(),
+                cover: f.cover.as_slice().expect("contiguous cover").as_ptr(),
+                k_side: f.kernels[0].nrows() as i32,
+                c_ny: f.cover.nrows() as i32,
+                c_nx: f.cover.ncols() as i32,
+            })
+            .collect();
+        let raw_tiles: Vec<RawZogyTile> = prepared
+            .tiles
+            .iter()
+            .map(|t| RawZogyTile {
+                start_y: t.start[0] as i32,
+                start_x: t.start[1] as i32,
+                size_y: t.size.0 as i32,
+                size_x: t.size.1 as i32,
+                filter_idx: t.filter_idx.map_or(-1, |i| i as i32),
+                is_whole: i32::from(t.is_whole),
+            })
+            .collect();
+
+        let input = RawZogy {
+            science: sci.as_ptr(),
+            reference: ref_img.as_ptr(),
+            science_var: svar.as_ptr(),
+            reference_var: rvar.as_ptr(),
+            valid: valid.as_ptr(),
+            ny: ny as i64,
+            nx: nx as i64,
+            half: prepared.half as i32,
+            fft_n0: prepared.blocks.fft.n0 as i32,
+            fft_n1: prepared.blocks.fft.n1 as i32,
+            lead: prepared.blocks.lead() as i32,
+            position_error: prepared.position_error,
+            covered_min: prepared.covered_min,
+            filters: if raw_filters.is_empty() {
+                null()
+            } else {
+                raw_filters.as_ptr()
+            },
+            n_filters: raw_filters.len() as i32,
+            tiles: if raw_tiles.is_empty() {
+                null()
+            } else {
+                raw_tiles.as_ptr()
+            },
+            n_tiles: raw_tiles.len() as i32,
+        };
+
+        let [
+            mut image,
+            mut variance,
+            mut seen,
+            mut flux,
+            mut error,
+            mut score,
+            mut covered,
+        ] = std::array::from_fn(|_| prefaulted_zeros(ny, nx));
+
+        // SAFETY: all input/output buffers match `(ny, nx)` and filter/tile counts, and
+        // outlive the synchronous `sfft_zogy` call.
+        self.functions.check(unsafe {
+            (self.functions.zogy)(
+                self.state,
+                &input,
+                image.as_mut_ptr(),
+                variance.as_mut_ptr(),
+                seen.as_mut_ptr(),
+                flux.as_mut_ptr(),
+                error.as_mut_ptr(),
+                score.as_mut_ptr(),
+                covered.as_mut_ptr(),
+            )
+        })?;
+        Ok(finish_zogy(
+            prepared, image, variance, seen, flux, error, score, covered,
+        ))
+    }
+
+    /// Solves a batch of undersampled scene tiles deterministically on the GPU.
+    pub fn solve_scene_batch(
+        &mut self,
+        samples: &[SceneSample],
+        row_offsets: &[i32],
+        tiles: &[SceneTile],
+        params: &SceneParams,
+        output: &mut SceneOutput<'_>,
+    ) -> Result<(), Error> {
+        let nt = tiles.len();
+        if nt == 0 {
+            return Ok(());
+        }
+        const ROW_BUCKETS: usize = 152;
+        const LIGHT_TILE: usize = 128 * 128;
+        const PIX_TILE: usize = 64 * 64;
+        assert_eq!(row_offsets.len(), nt * (ROW_BUCKETS + 1));
+        assert!(output.light.len() >= nt * LIGHT_TILE);
+        assert!(output.depth.len() >= nt * PIX_TILE);
+        assert!(output.weight.len() >= nt * PIX_TILE);
+        assert!(output.misfit.len() >= nt * PIX_TILE);
+        assert!(output.outlier_flags.len() >= samples.len());
+
+        let batch = RawSceneBatch {
+            samples: if samples.is_empty() {
+                null()
+            } else {
+                samples.as_ptr()
+            },
+            total_samples: samples.len() as i64,
+            row_offsets: row_offsets.as_ptr(),
+            tiles: tiles.as_ptr(),
+            n_tiles: nt as i32,
+            likeness: params.likeness,
+            dark: params.dark,
+            clip: params.clip,
+            inexact: params.inexact,
+            iterations: params.iterations as i32,
+        };
+        // SAFETY: all slices match the counts checked above and outlive the synchronous call.
+        self.functions.check(unsafe {
+            (self.functions.scene_batch)(
+                self.state,
+                &batch,
+                output.light.as_mut_ptr(),
+                output.depth.as_mut_ptr(),
+                output.weight.as_mut_ptr(),
+                output.misfit.as_mut_ptr(),
+                output.outlier_flags.as_mut_ptr(),
+            )
+        })
+    }
+}
+
+/// Allocates a zeroed `(ny, nx)` image with its virtual pages faulted in parallel across CPU
+/// cores so synchronous device-to-host copies run at memory bandwidth instead of serial page-fault
+/// speed.
+fn prefaulted_zeros(ny: usize, nx: usize) -> Array2<f32> {
+    let mut buf = vec![0.0f32; ny * nx];
+    buf.par_chunks_mut(1024)
+        .for_each(|c| c[0] = std::hint::black_box(0.0));
+    Array2::from_shape_vec((ny, nx), buf).expect("buffer matches shape")
 }
 
 /// An exposure whose images are stored row by row without gaps.

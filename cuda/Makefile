@@ -8,9 +8,9 @@ newest = $(lastword $(ARCHITECTURES))
 codes = $(foreach a,$(ARCHITECTURES),-gencode arch=compute_$(a),code=sm_$(a)) \
 	-gencode arch=compute_$(newest),code=compute_$(newest)
 
-libsfft_cuda.so: sfft.cu sfft.h
+libsfft_cuda.so: sfft.cu zogy.cu scene.cu sfft.h internal.h
 	$(NVCC) -std=c++17 -O3 --extended-lambda $(codes) -Xcompiler -fPIC,-fvisibility=hidden,-Wall \
-		-shared -o $@ sfft.cu -lcufft_static_nocallback -lculibos
+		-shared -o $@ sfft.cu zogy.cu scene.cu -lcufft_static_nocallback -lculibos
 
 .PHONY: clean
 clean:

@@ -7,6 +7,7 @@
 use ndarray::{Array2, ArrayView2, ArrayViewMut2, Axis, s};
 use rayon::prelude::*;
 use skydiff::Mapping;
+use skydiff::cuda::{Gpu, SceneOutput, SceneParams, SceneSample, SceneTile};
 
 /// Fine cells along a pixel.
 pub const FINE: usize = 2;
@@ -64,11 +65,27 @@ impl Scene {
         likeness: &Likeness,
         judge: Option<ArrayView2<f32>>,
     ) -> Scene {
+        let mut gpu = gpu_device().and_then(|d| Gpu::new(d).ok());
+        Scene::build(shape, images, likeness, judge, gpu.as_mut())
+    }
+
+    fn build(
+        shape: (usize, usize),
+        images: &mut [Earlier],
+        likeness: &Likeness,
+        judge: Option<ArrayView2<f32>>,
+        gpu: Option<&mut Gpu>,
+    ) -> Scene {
         let dark = dark(images);
         clean(shape, images, dark, judge);
         let images = &*images;
+        let mut light_buf = vec![0.0f32; (FINE * shape.0) * (FINE * shape.1)];
+        light_buf
+            .par_chunks_mut(4096)
+            .for_each(|c| c.fill(f32::NAN));
         let mut scene = Scene {
-            light: Array2::from_elem((FINE * shape.0, FINE * shape.1), f32::NAN),
+            light: Array2::from_shape_vec((FINE * shape.0, FINE * shape.1), light_buf)
+                .expect("light buffer matches shape"),
             weight: Array2::zeros(shape),
             depth: Array2::zeros(shape),
             misfit: Array2::zeros(shape),
@@ -111,13 +128,322 @@ impl Scene {
                 x0 += w;
             }
         }
-        tiles
-            .into_par_iter()
-            .for_each_init(TileWork::new, |work, (corner, out)| {
-                work.solve(corner, images, likeness, dark, out);
-            });
+        let done = match gpu {
+            Some(gpu) => solve_tiles_gpu(gpu, &mut tiles, images, likeness, dark),
+            None => 0,
+        };
+        if done < tiles.len() {
+            tiles
+                .into_par_iter()
+                .skip(done)
+                .for_each_init(TileWork::new, |work, (corner, out)| {
+                    work.solve(corner, images, likeness, dark, out);
+                });
+        }
         scene
     }
+}
+
+/// Number of tiles solved per GPU batch (128 tiles ≈ 512 MB VRAM, 2,048 CG blocks).
+const GPU_BATCH: usize = 128;
+const ROW_BUCKETS: usize = SIDE - 3;
+const LIGHT_TILE: usize = (FINE * TILE) * (FINE * TILE);
+const PIX_TILE: usize = TILE * TILE;
+
+/// Returns the GPU device index to use, or `None` if disabled via `SKYDIFF_DEVICE=cpu` or unavailable.
+fn gpu_device() -> Option<usize> {
+    let count = skydiff::cuda::device_count();
+    if count == 0 {
+        return None;
+    }
+    match std::env::var("SKYDIFF_DEVICE") {
+        Ok(v) if v.eq_ignore_ascii_case("cpu") => None,
+        Ok(v) => match v.parse::<usize>() {
+            Ok(idx) if idx < count => Some(idx),
+            _ => Some(0),
+        },
+        Err(_) => Some(0),
+    }
+}
+
+struct PreparedTile {
+    samples: Vec<Sample>,
+    ends: Vec<usize>,
+    holes: Array2<u32>,
+    row_offsets: [i32; ROW_BUCKETS + 1],
+    typical: Option<f32>,
+}
+
+const ZERO_SCENE_SAMPLE: SceneSample = SceneSample {
+    y: 0,
+    x: 0,
+    img_idx: 0,
+    pad: 0,
+    part_y: 0.0,
+    part_x: 0.0,
+    value: 0.0,
+    variance: 0.0,
+    weight: 0.0,
+    share: 0.0,
+};
+
+#[derive(Default)]
+struct GpuBatchBuf {
+    prepared: Vec<PreparedTile>,
+    all_samples: Vec<SceneSample>,
+    all_row_offsets: Vec<i32>,
+    gpu_tiles: Vec<SceneTile>,
+    slot_of: Vec<Option<usize>>,
+}
+
+/// Collects and row-buckets all tiles in a batch in parallel on CPU into reusable `buf`.
+fn prepare_gpu_batch(
+    chunk: &[([usize; 2], TileOut<'_>)],
+    images: &[Earlier],
+    buf: &mut GpuBatchBuf,
+) {
+    buf.prepared = chunk
+        .par_iter()
+        .map_init(Vec::<f32>::new, |weight_buf, (corner, _)| {
+            let mut samples = Vec::new();
+            let mut ends = Vec::with_capacity(images.len());
+            let mut holes = Array2::zeros((TILE, TILE));
+            let origin = corner.map(|v| v as f32 - MARGIN as f32);
+            for (i, image) in images.iter().enumerate() {
+                collect(image, origin, &mut samples, weight_buf, |at| {
+                    left_out(&mut holes, image, *corner, at, i)
+                });
+                beyond(image, *corner, |at| hole(&mut holes, at, i));
+                ends.push(samples.len());
+            }
+            let typical = samples.iter().map(|s| s.weight).reduce(f32::max);
+            let mut row_offsets = [0i32; ROW_BUCKETS + 1];
+            if typical.is_some() {
+                let mut counts = [0i32; ROW_BUCKETS];
+                for s in &samples {
+                    counts[usize::from(s.y)] += 1;
+                }
+                for r in 0..ROW_BUCKETS {
+                    row_offsets[r + 1] = row_offsets[r] + counts[r];
+                }
+            }
+            PreparedTile {
+                samples,
+                ends,
+                holes,
+                row_offsets,
+                typical,
+            }
+        })
+        .collect();
+
+    buf.all_row_offsets.clear();
+    buf.gpu_tiles.clear();
+    buf.slot_of.clear();
+    let mut total_samples = 0usize;
+
+    for (bi, prep) in buf.prepared.iter().enumerate() {
+        if let Some(typical) = prep.typical {
+            let (h, w) = chunk[bi].1.weight.dim();
+            let sample_offset = total_samples as i32;
+            let sample_count = prep.samples.len() as i32;
+            total_samples += prep.samples.len();
+            buf.all_row_offsets.extend_from_slice(&prep.row_offsets);
+            buf.slot_of.push(Some(buf.gpu_tiles.len()));
+            buf.gpu_tiles.push(SceneTile {
+                sample_offset,
+                sample_count,
+                h: h as i32,
+                w: w as i32,
+                hold: HOLD * typical,
+                typical,
+            });
+        } else {
+            buf.slot_of.push(None);
+        }
+    }
+
+    // Bucket-sort every active tile's samples directly into `all_samples` in parallel.
+    buf.all_samples.resize(total_samples, ZERO_SCENE_SAMPLE);
+    let mut active_dsts: Vec<(usize, &mut [SceneSample])> = Vec::with_capacity(buf.gpu_tiles.len());
+    let mut rest = buf.all_samples.as_mut_slice();
+    for (bi, prep) in buf.prepared.iter().enumerate() {
+        if prep.typical.is_some() {
+            let (dst, tail) = rest.split_at_mut(prep.samples.len());
+            active_dsts.push((bi, dst));
+            rest = tail;
+        }
+    }
+    let prepared_ref = &buf.prepared;
+    active_dsts.into_par_iter().for_each(|(bi, dst)| {
+        let prep = &prepared_ref[bi];
+        let mut cursor =
+            std::array::from_fn::<usize, ROW_BUCKETS, _>(|r| prep.row_offsets[r] as usize);
+        let mut img_idx = 0usize;
+        for (k, s) in prep.samples.iter().enumerate() {
+            while prep.ends[img_idx] <= k {
+                img_idx += 1;
+            }
+            let r = usize::from(s.y);
+            let pos = cursor[r];
+            cursor[r] = pos + 1;
+            dst[pos] = SceneSample {
+                y: s.y as u8,
+                x: s.x as u8,
+                img_idx: img_idx as u8,
+                pad: 0,
+                part_y: s.part[0],
+                part_x: s.part[1],
+                value: s.value,
+                variance: s.variance,
+                weight: s.weight,
+                share: s.share,
+            };
+        }
+    });
+}
+
+/// Solves tiles on the GPU in double-buffered batches, overlapping CPU collection/bucketing of
+/// batch `b + 1` with GPU execution of batch `b`. Returns how many tiles completed successfully.
+fn solve_tiles_gpu(
+    gpu: &mut Gpu,
+    tiles: &mut [([usize; 2], TileOut<'_>)],
+    images: &[Earlier],
+    likeness: &Likeness,
+    dark: f32,
+) -> usize {
+    if tiles.is_empty() {
+        return 0;
+    }
+    let params = SceneParams {
+        likeness: likeness.0,
+        dark,
+        clip: CLIP,
+        inexact: INEXACT,
+        iterations: ITERATIONS,
+    };
+    let mut cur = GpuBatchBuf::default();
+    let mut next = GpuBatchBuf::default();
+    let mut out_light: Vec<f32> = Vec::new();
+    let mut out_depth: Vec<f32> = Vec::new();
+    let mut out_weight: Vec<f32> = Vec::new();
+    let mut out_misfit: Vec<f32> = Vec::new();
+    let mut outlier_flags: Vec<u8> = Vec::new();
+
+    let mut chunks: Vec<&mut [([usize; 2], TileOut<'_>)]> = tiles.chunks_mut(GPU_BATCH).collect();
+    prepare_gpu_batch(chunks[0], images, &mut cur);
+
+    let mut done = 0usize;
+    let n_chunks = chunks.len();
+    for b in 0..n_chunks {
+        let (head, tail) = chunks.split_at_mut(b + 1);
+        let chunk = &mut head[b];
+        let next_chunk = tail.first().map(|c| &**c);
+
+        let nt = cur.gpu_tiles.len();
+        if nt > 0 {
+            out_light.resize(nt * LIGHT_TILE, 0.0);
+            out_depth.resize(nt * PIX_TILE, 0.0);
+            out_weight.resize(nt * PIX_TILE, 0.0);
+            out_misfit.resize(nt * PIX_TILE, 0.0);
+            outlier_flags.resize(cur.all_samples.len(), 0);
+        }
+
+        let gpu_ok = std::thread::scope(|s| {
+            let gpu_handle = s.spawn(|| -> bool {
+                if nt == 0 {
+                    return true;
+                }
+                let mut output = SceneOutput {
+                    light: &mut out_light,
+                    depth: &mut out_depth,
+                    weight: &mut out_weight,
+                    misfit: &mut out_misfit,
+                    outlier_flags: &mut outlier_flags,
+                };
+                gpu.solve_scene_batch(
+                    &cur.all_samples,
+                    &cur.all_row_offsets,
+                    &cur.gpu_tiles,
+                    &params,
+                    &mut output,
+                )
+                .is_ok()
+            });
+            if let Some(nc) = next_chunk {
+                prepare_gpu_batch(nc, images, &mut next);
+            }
+            gpu_handle.join().unwrap_or(false)
+        });
+        if !gpu_ok {
+            return done;
+        }
+
+        let out_light_ref = &out_light;
+        let out_depth_ref = &out_depth;
+        let out_weight_ref = &out_weight;
+        let out_misfit_ref = &out_misfit;
+        let outlier_flags_ref = &outlier_flags;
+        let all_samples_ref = &cur.all_samples;
+        let gpu_tiles_ref = &cur.gpu_tiles;
+        let slot_of_ref = &cur.slot_of;
+
+        chunk
+            .par_iter_mut()
+            .zip(cur.prepared.par_iter_mut())
+            .enumerate()
+            .for_each(|(bi, ((corner, out), prep))| {
+                let (h, w) = out.weight.dim();
+                if let Some(slot) = slot_of_ref[bi] {
+                    let l_base = slot * LIGHT_TILE;
+                    for y in 0..FINE * h {
+                        let mut row = out.light.row_mut(y);
+                        let dst = row.as_slice_mut().expect("contiguous light row");
+                        let src = &out_light_ref[l_base + y * (FINE * TILE)..][..FINE * w];
+                        dst.copy_from_slice(src);
+                    }
+                    let p_base = slot * PIX_TILE;
+                    for y in 0..h {
+                        let mut d_row = out.depth.row_mut(y);
+                        d_row
+                            .as_slice_mut()
+                            .expect("contiguous depth row")
+                            .copy_from_slice(&out_depth_ref[p_base + y * TILE..][..w]);
+                        let mut w_row = out.weight.row_mut(y);
+                        w_row
+                            .as_slice_mut()
+                            .expect("contiguous weight row")
+                            .copy_from_slice(&out_weight_ref[p_base + y * TILE..][..w]);
+                        let mut m_row = out.misfit.row_mut(y);
+                        m_row
+                            .as_slice_mut()
+                            .expect("contiguous misfit row")
+                            .copy_from_slice(&out_misfit_ref[p_base + y * TILE..][..w]);
+                    }
+                    let off = gpu_tiles_ref[slot].sample_offset as usize;
+                    let cnt = gpu_tiles_ref[slot].sample_count as usize;
+                    let flags = &outlier_flags_ref[off..off + cnt];
+                    if flags.iter().any(|&f| f != 0) {
+                        let tile_samples = &all_samples_ref[off..off + cnt];
+                        for (&flag, s) in flags.iter().zip(tile_samples) {
+                            if flag != 0 {
+                                let img_idx = usize::from(s.img_idx);
+                                let at = [
+                                    (f32::from(s.y) + s.part_y) / FINE as f32 - MARGIN as f32,
+                                    (f32::from(s.x) + s.part_x) / FINE as f32 - MARGIN as f32,
+                                ];
+                                left_out(&mut prep.holes, &images[img_idx], *corner, at, img_idx);
+                            }
+                        }
+                    }
+                }
+                out.holes.assign(&prep.holes.slice(s![..h, ..w]));
+            });
+
+        done += chunk.len();
+        std::mem::swap(&mut cur, &mut next);
+    }
+    done
 }
 
 fn zip_tile_bands<A, B, C, D, E>(
@@ -1616,5 +1942,106 @@ mod tests {
         for (a, b) in s1.misfit.iter().zip(&s4.misfit) {
             assert_eq!(a.to_bits(), b.to_bits());
         }
+    }
+
+    #[test]
+    fn gpu_scene_matches_cpu_and_is_repeatable() {
+        if skydiff::cuda::device_count() == 0 {
+            return;
+        }
+        let shape = (140, 140);
+        let shifts = [
+            [0.3, 0.1],
+            [0.62, 0.4],
+            [0.17, 0.83],
+            [0.9, 0.55],
+            [0.45, 0.25],
+            [0.75, 0.72],
+        ];
+        let stars: Vec<[f64; 3]> = (0..36)
+            .map(|i| {
+                [
+                    12.13 + 21.37 * (i / 6) as f64,
+                    13.4 + 21.21 * (i % 6) as f64,
+                    1000.0,
+                ]
+            })
+            .collect();
+        let make_images = || -> Vec<Earlier> {
+            shifts
+                .iter()
+                .enumerate()
+                .map(|(idx, &s)| {
+                    let mut image = sky(shape, s, &stars) - 50.0;
+                    let mut variance = Array2::from_elem(shape, 1.0);
+                    let mut struck = Array2::from_elem(shape, false);
+                    if idx == 2 {
+                        // Bright cosmic ray outlier (triggers 2nd CG pass + hole flagging).
+                        image[[45, 50]] += 500.0;
+                        image[[105, 110]] += 600.0;
+                    }
+                    if idx == 4 {
+                        // Struck pixel with elevated variance (tests `s.share < 1.0`).
+                        image[[70, 75]] -= 25.0;
+                        variance[[70, 75]] = 64.0;
+                        struck[[70, 75]] = true;
+                    }
+                    if idx == 1 {
+                        // NaN pixel (tests `collect` hole path).
+                        image[[30, 80]] = f32::NAN;
+                    }
+                    Earlier {
+                        image,
+                        variance,
+                        struck: Some(struck),
+                        there: Mapping::new(shape, |at| Some([at[0] - s[0], at[1] - s[1]])),
+                        back: Mapping::new(shape, |at| Some([at[0] + s[0], at[1] + s[1]])),
+                    }
+                })
+                .collect()
+        };
+        let like = likeness();
+        let cpu = Scene::build(shape, &mut make_images(), &like, None, None);
+        let mut gpu = Gpu::new(0).unwrap();
+        let g1 = Scene::build(shape, &mut make_images(), &like, None, Some(&mut gpu));
+        let g2 = Scene::build(shape, &mut make_images(), &like, None, Some(&mut gpu));
+
+        // GPU runs must be bit-identical.
+        assert_eq!(g1.holes, g2.holes);
+        for (a, b) in g1.light.iter().zip(&g2.light) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        for (a, b) in g1.weight.iter().zip(&g2.weight) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        for (a, b) in g1.depth.iter().zip(&g2.depth) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        for (a, b) in g1.misfit.iter().zip(&g2.misfit) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+
+        // GPU must agree closely with CPU across all outputs.
+        assert_eq!(cpu.holes, g1.holes);
+        let max_diff = |a: &Array2<f32>, b: &Array2<f32>| -> f32 {
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| {
+                    if x.is_nan() && y.is_nan() {
+                        0.0
+                    } else {
+                        (x - y).abs()
+                    }
+                })
+                .fold(0.0, f32::max)
+        };
+        let dl = max_diff(&cpu.light, &g1.light);
+        let dd = max_diff(&cpu.depth, &g1.depth);
+        let dw = max_diff(&cpu.weight, &g1.weight);
+        let dm = max_diff(&cpu.misfit, &g1.misfit);
+        assert!(dl < 5e-3, "light max diff {dl}");
+        assert!(dd < 1e-4, "depth max diff {dd}");
+        assert!(dw < 1e-4, "weight max diff {dw}");
+        assert!(dm < 1e-2, "misfit max diff {dm}");
     }
 }

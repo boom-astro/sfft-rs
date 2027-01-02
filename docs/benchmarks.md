@@ -31,6 +31,8 @@ Compute time per detector for Lanczos-3 astrometric alignment, cross-convolution
 | **ATLAS** (`1024²` cutout, `hw=2 deg=0`) | **~0.01 s** *(scaled)* | **~0.015 s** *(scaled)* | **~0.06 – 0.08 s** (10–16T) / **~0.35 s** (1T) | **<0.1 s / cutout** |
 
 - **Apple M1 Max (10T CPU)** reference points: DECam `0.317 s` (SFFT) / `0.221–0.398 s` (ZOGY), ZTF `0.435 s` (SFFT).
+- **GPU ZOGY** (`cuda/zogy.cu`, given calibration, aligned): DECam `4094 × 2046` takes **`0.077 s`** on NVIDIA H100 (`2.37×` vs 8T EPYC 9534 `0.184 s`) and **`0.163 s`** on NVIDIA A40 (`2.40×` vs 8T EPYC 7763 `0.391 s`); Roman `4088 × 4088` takes **`0.161 s`** on H100 (`1.75×` vs 8T) and **`0.274 s`** on A40 (`1.36×` vs 8T), with `max_diff ≤ 1.2e-7`.
+- **GPU Undersampled `Scene::new`** (`cuda/scene.cu`, 16-ref Roman `4088 × 4088`, 4,096 tiles): **`7.0 – 7.9 s`** on NVIDIA A40 vs `9.8 s` on 8-core EPYC 7763 (including `1.8 s` CPU `clean()`), bit-exact repeatable across runs (`0.0` diff); set `SKYDIFF_DEVICE=cpu` to force CPU execution.
 - **CPU ZOGY** on DECam `4094 × 2046` (1 EPYC core): `1.45 s` (given calibration) / `2.35 s` (fitted calibration).
 - **Source & transient helpers**: `find_sources` takes `~0.04–0.14 s` (10–16T) and `find_transients` takes `~0.04 s`.
 
@@ -52,9 +54,9 @@ The core `skydiff` suite validates every step against reference SFFT Python outp
 ### CUDA Verification (on a machine with an NVIDIA GPU)
 ```bash
 make -C cuda
-SFFT_CUDA_LIBRARY=$PWD/cuda/libsfft_cuda.so cargo test --features cuda --release
+SFFT_CUDA_LIBRARY=$PWD/cuda/libsfft_cuda.so cargo test --workspace --features cuda --release
 ```
-Compares GPU differences against CPU differences and checks multi-stream execution repeatability.
+Compares GPU SFFT, ZOGY, and undersampled `Scene::new` outputs against CPU and checks multi-stream and run-to-run repeatability.
 
 ### Python Tests
 ```bash
@@ -69,6 +71,6 @@ pytest
 
 `skydiff`, `forced-phot`, and `skydiff-alerts` are designed and tested to produce **bit-identical outputs across thread counts**:
 
-- Parallel reductions in `Psf::from_stars` / `Psf::without_neighbours` (`phot/src/psf.rs`), `Scene::new` (`alerts/src/scene.rs`), SFFT normal-equation assembly (`src/solver.rs`), and GPU reductions (`cuda/sfft.cu`) use fixed chunking and deterministic merge order independent of `RAYON_NUM_THREADS`.
+- Parallel reductions in `Psf::from_stars` / `Psf::without_neighbours` (`phot/src/psf.rs`), `Scene::new` (`alerts/src/scene.rs`), SFFT normal-equation assembly (`src/solver.rs`), and GPU kernels (`cuda/sfft.cu`, `cuda/zogy.cu`, `cuda/scene.cu`) use fixed chunking and deterministic merge order independent of `RAYON_NUM_THREADS` (with no floating-point atomics).
 - Unit tests (`from_stars_is_independent_of_thread_count`, `scene_is_identical_across_thread_counts`) explicitly assert byte-for-byte equality across varying Rayon pool sizes.
 - Control thread count explicitly via `RAYON_NUM_THREADS=N` when running multiple workers per host.

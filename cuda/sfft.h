@@ -108,4 +108,83 @@ SFFT_API int32_t sfft_matched(SfftGpu* gpu, double* reference, double* science, 
 SFFT_API int32_t sfft_subtract(SfftGpu* gpu, const SfftSubtract* subtract, float* image,
                                float* variance, float* science);
 
+struct SfftZogyTile {
+  int32_t start_y, start_x;
+  int32_t size_y, size_x;
+  int32_t filter_idx;
+  int32_t is_whole;
+};
+
+struct SfftZogyFilter {
+  const double* diff0;
+  const double* diff1;
+  const double* flux0;
+  const double* flux1;
+  const double* cover;
+  int32_t k_side;
+  int32_t c_ny, c_nx;
+};
+
+struct SfftZogy {
+  const float* science;
+  const float* reference;
+  const float* science_var;
+  const float* reference_var;
+  const float* valid;
+  int64_t ny, nx;
+  int32_t half;
+  int32_t fft_n0, fft_n1;
+  int32_t lead;
+  double position_error;
+  double covered_min;
+  const SfftZogyFilter* filters;
+  int32_t n_filters;
+  const SfftZogyTile* tiles;
+  int32_t n_tiles;
+};
+
+// Runs tiled ZOGY filtering and output assembly on the GPU.
+SFFT_API int32_t sfft_zogy(SfftGpu* gpu, const SfftZogy* zogy, float* image, float* variance,
+                           float* seen, float* flux, float* error, float* score, float* covered);
+
+struct SfftSceneSample {
+  uint8_t y;
+  uint8_t x;
+  uint8_t img_idx;
+  uint8_t pad;
+  float part_y;
+  float part_x;
+  float value;
+  float variance;
+  float weight;
+  float share;
+};
+
+struct SfftSceneTile {
+  int32_t sample_offset;
+  int32_t sample_count;
+  int32_t h, w;
+  float hold;
+  float typical;
+};
+
+struct SfftSceneBatch {
+  // Samples are pre-bucketed by `y` in `0..152` per tile, preserving sample order within each row.
+  const SfftSceneSample* samples;
+  int64_t total_samples;
+  const int32_t* row_offsets;
+  const SfftSceneTile* tiles;
+  int32_t n_tiles;
+  float likeness[15];
+  float dark;
+  float clip;
+  float inexact;
+  int32_t iterations;
+};
+
+// Solves a batch of undersampled Scene tiles deterministically on the GPU.
+SFFT_API int32_t sfft_scene_batch(SfftGpu* gpu, const SfftSceneBatch* batch, float* out_light,
+                                  float* out_depth, float* out_weight, float* out_misfit,
+                                  uint8_t* outlier_flags);
+
 #endif

@@ -317,6 +317,7 @@ fn subtract_zogy(
     part: usize,
     psfs: [Option<PyReadonlyArray4<'_, f64>>; 2],
     lanczos: bool,
+    gpu: Option<&Gpu>,
 ) -> PyResult<ZogyDifference> {
     let mapping = both_wcs(&science, &reference)?;
     let settings = Zogy {
@@ -333,7 +334,14 @@ fn subtract_zogy(
     let shape = a.image.dim();
     let result = py.detach(|| {
         let map = mapping.map(|(from, to)| Mapping::between(&from, &to, shape));
-        skydiff::subtract_zogy(&settings, &a, &b, map.as_ref(), interpolation(lanczos))
+        let interp = interpolation(lanczos);
+        match gpu {
+            Some(gpu) => {
+                let mut gpu = gpu.0.lock().unwrap_or_else(|broken| broken.into_inner());
+                gpu.subtract_zogy(&settings, &a, &b, map.as_ref(), interp)
+            }
+            None => skydiff::subtract_zogy(&settings, &a, &b, map.as_ref(), interp),
+        }
     });
     let mut rest = result.map_err(to_python)?;
     let mut take =

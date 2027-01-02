@@ -248,8 +248,9 @@ def subtract_zogy(
     part=512,
     psfs=(None, None),
     interpolation="lanczos",
+    device=None,
 ):
-    """Subtract a reference from a science image with ZOGY, on the CPU.
+    """Subtract a reference from a science image with ZOGY, on a GPU if available or on CPU.
 
     This is the method of Zackay, Ofek & Gal-Yam (2016). It takes the PSFs as they
     are given instead of fitting a kernel: when they are 5% too wide, bright sources
@@ -267,6 +268,7 @@ def subtract_zogy(
     the shape ``(rows, columns, side, side)``, with a PSF for the centre of each of
     ``rows`` by ``columns`` equal parts of the image.
     """
+    number = _parse(device or get_device())
     return _subtract_zogy(
         science._native(),
         reference._native(),
@@ -275,6 +277,7 @@ def subtract_zogy(
         part,
         [None if v is None else np.asarray(v, np.float64) for v in psfs],
         _is_lanczos(interpolation),
+        None if number is None else _gpu(number),
     )
 
 
