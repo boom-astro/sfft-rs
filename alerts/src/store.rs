@@ -64,6 +64,11 @@ const THERE: f64 = 3.0;
 /// this where the sky is blank.
 const LIKELY: f64 = 0.3;
 const MANY: f64 = 20.0;
+/// So many likely ones on blank sky, and at least one in this many of them, are on a
+/// straight line to within these pixels only if a satellite flashed along it.
+const FLASHES: usize = 6;
+const AMONG: usize = 12;
+const BESIDE: f64 = 2.0;
 /// What remains of the score of what is most likely a flaw.
 const FLAW: f64 = 0.25;
 /// The largest part of the variance from bright sources where the sky is blank.
@@ -339,7 +344,8 @@ impl Store {
         for (path, header) in new {
             let image = insert_image(&work, &path, &header)?;
             let scale = header.plate.scale();
-            for (i, candidate) in shown(header.candidates, least) {
+            let telescope = Telescope::of(&header.name);
+            for (i, candidate) in shown(telescope, header.candidates, least) {
                 let others = &self.others;
                 sources.push(link((&work, others), &image, (i, &candidate), scale)?);
             }
@@ -524,7 +530,8 @@ impl Store {
         let read = |image: &Stored| {
             let header = Pack::header(&image.pack)?;
             let scale = header.plate.scale();
-            let mut here = shown(header.candidates, least);
+            let telescope = Telescope::of(&image.name);
+            let mut here = shown(telescope, header.candidates, least);
             let around = image.coarse() * AROUND;
             here.retain(|(_, one)| area.holds(moved(one.sky, image.offset), around));
             Ok((scale, here))
@@ -1467,9 +1474,9 @@ fn absent(candidate: &Candidate) -> bool {
 /// The detections of an image to link, with their numbers there. What is absent and was
 /// in a single reference is most often a cosmic ray, and what looks brighter but is
 /// absent is a flaw of the references: they count for less, but can still be looked up.
-/// Where an image has many likely ones on blank sky, most are false, so that each needs
-/// more support from other exposures. Many stars may vary.
-fn shown(candidates: Vec<Candidate>, least: f64) -> Vec<(usize, Candidate)> {
+/// So do the flashes of satellites. Where an image has many likely ones on blank sky, most
+/// are false, so that each needs more support from other exposures. Many stars may vary.
+fn shown(telescope: Telescope, candidates: Vec<Candidate>, least: f64) -> Vec<(usize, Candidate)> {
     let possible = |one: &Candidate| {
         let references = one.feature("references").unwrap_or(0.0);
         !absent(one) || (one.flux < 0.0 && references > 1.5)
@@ -1484,6 +1491,20 @@ fn shown(candidates: Vec<Candidate>, least: f64) -> Vec<(usize, Candidate)> {
     }
     let blank = |one: &Candidate| one.span.is_none() && one.feature("doubt").unwrap_or(0.0) < BLANK;
     let likely = |(_, one): &&(usize, Candidate)| blank(one) && one.score >= Some(LIKELY);
+    if telescope.has_flashes() {
+        let bright = shown
+            .iter()
+            .filter(likely)
+            .filter(|(_, one)| one.flux > 0.0);
+        let mut places: Vec<[f64; 2]> = bright.map(|(_, one)| one.at).collect();
+        while let Some(line) = line(&places) {
+            places.retain(|at| !line.holds(*at));
+            let on_it = |(_, one): &&mut (usize, Candidate)| one.flux > 0.0 && line.holds(one.at);
+            for (_, one) in shown.iter_mut().filter(on_it) {
+                one.score = one.score.map(|score| FLAW * score);
+            }
+        }
+    }
     let excess = (shown.iter().filter(likely).count() as f64 / MANY).max(1.0);
     for (_, one) in shown.iter_mut().filter(|(_, one)| blank(one)) {
         one.score = one
@@ -1491,6 +1512,40 @@ fn shown(candidates: Vec<Candidate>, least: f64) -> Vec<(usize, Candidate)> {
             .map(|score| chance(logit(score) - 2.0 * excess.ln()));
     }
     shown
+}
+
+/// A straight line over an image, through a point and along a step of one pixel.
+struct Line {
+    from: [f64; 2],
+    step: [f64; 2],
+}
+
+impl Line {
+    fn through(from: [f64; 2], to: [f64; 2]) -> Option<Line> {
+        let [x, y] = [to[0] - from[0], to[1] - from[1]];
+        let length = x.hypot(y);
+        (length > BESIDE).then_some(Line {
+            from,
+            step: [x / length, y / length],
+        })
+    }
+
+    fn holds(&self, at: [f64; 2]) -> bool {
+        let [x, y] = [at[0] - self.from[0], at[1] - self.from[1]];
+        (x * self.step[1] - y * self.step[0]).abs() < BESIDE
+    }
+}
+
+/// The line that holds the most of these places, if chance does not put as many on one.
+fn line(places: &[[f64; 2]]) -> Option<Line> {
+    let least = FLASHES.max(places.len().div_ceil(AMONG));
+    let pairs = (0..places.len()).flat_map(|i| (0..i).map(move |j| (i, j)));
+    pairs
+        .filter_map(|(i, j)| Line::through(places[i], places[j]))
+        .map(|line| (places.iter().filter(|at| line.holds(**at)).count(), line))
+        .max_by_key(|(held, _)| *held)
+        .filter(|(held, _)| *held >= least)
+        .map(|(_, line)| line)
 }
 
 /// What is on the sky is in all exposures. So is what a galaxy or a star leaves in the
@@ -1753,7 +1808,7 @@ mod tests {
             fainter,
             new,
         ];
-        let shown = shown(all, 0.02);
+        let shown = shown(Telescope::Roman, all, 0.02);
         let scores: Vec<f64> = shown.iter().map(|(_, one)| one.score.unwrap()).collect();
         assert_eq!(scores, [0.125, 0.5, 0.125, 0.5, 0.5]);
     }
@@ -1761,7 +1816,8 @@ mod tests {
     #[test]
     fn an_image_with_many_detections_is_trusted_less() {
         let score = |number| {
-            let shown = shown(vec![candidate(10.0, 10.0, 4.0); number], 0.02);
+            let all = vec![candidate(10.0, 10.0, 4.0); number];
+            let shown = shown(Telescope::Roman, all, 0.02);
             assert_eq!(shown.len(), number);
             shown[0].1.score.unwrap()
         };
@@ -1776,9 +1832,56 @@ mod tests {
             .unwrap()] = 0.8;
         let mut both = vec![star; 100];
         both.extend(vec![candidate(10.0, 10.0, 4.0); 40]);
-        let shown = shown(both, 0.02);
+        let shown = shown(Telescope::Roman, both, 0.02);
         assert_eq!(shown[0].1.score, Some(0.5));
         assert!((shown[100].1.score.unwrap() - 0.2).abs() < 1e-9);
+    }
+
+    #[test]
+    fn flashes_along_a_line_are_not_trusted() {
+        let at = |x: f64, y: f64| {
+            let mut one = candidate(10.0, 10.0, 4.0);
+            one.at = [x, y];
+            one
+        };
+        let scores = |telescope, flashes: usize| {
+            let along = (0..flashes).map(|i| 311.0 * i as f64 + 40.0);
+            let mut all: Vec<Candidate> = along.map(|x| at(x, 0.7 * x + 100.0)).collect();
+            all.extend([at(900.0, 100.0), at(200.0, 1700.0), at(1500.0, 900.0)]);
+            // A star that faded on the same line.
+            let mut faded = at(500.0, 450.0);
+            faded.flux = -10.0;
+            all.push(faded);
+            let shown = shown(telescope, all, 0.02);
+            shown.iter().map(|(_, one)| one.score.unwrap()).collect()
+        };
+        let all: Vec<f64> = scores(Telescope::Ztf, 6);
+        assert_eq!(all[..6], [0.125; 6]);
+        assert_eq!(all[6..], [0.5; 4]);
+        assert_eq!(scores(Telescope::Ztf, 5), [0.5; 9]);
+        assert_eq!(scores(Telescope::Roman, 6), [0.5; 10]);
+    }
+
+    #[test]
+    fn two_satellites_make_two_lines_and_chance_makes_none() {
+        // Places without order, from a generator of random numbers.
+        let mut state = 7_u64;
+        let mut random = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) as f64 / (1_u64 << 31) as f64 * 3072.0
+        };
+        for number in [20, 60, 200] {
+            let places: Vec<[f64; 2]> = (0..number).map(|_| [random(), random()]).collect();
+            assert!(line(&places).is_none(), "{number}");
+        }
+        let mut places: Vec<[f64; 2]> = (0..8).map(|i| [300.0 * i as f64, 50.0]).collect();
+        places.extend((0..7).map(|i| [1000.0, 400.0 * i as f64 + 90.0]));
+        let first = line(&places).unwrap();
+        places.retain(|at| !first.holds(*at));
+        assert_eq!(places.len(), 7);
+        assert!(line(&places).unwrap().holds([1000.0, 3000.0]));
     }
 
     #[test]
