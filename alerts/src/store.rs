@@ -992,14 +992,14 @@ fn same(error: f64, coarse: f64) -> f64 {
     (SAME_SIGMA * error).clamp(coarse * SAME, 2.0 * coarse * SAME)
 }
 
-/// The telescope of the images of a store, which are all of one.
-/// The name of one of the images, which are all of one telescope and all stacks or none.
+/// The name of one of the images of a store, which are all stacks or none.
 fn some_name(db: &Connection) -> Result<String, Error> {
     let mut ask = db.prepare_cached("SELECT name FROM images LIMIT 1")?;
     let name: Option<String> = ask.query_row([], |row| row.get(0)).optional()?;
     Ok(name.unwrap_or_default())
 }
 
+/// The telescope of the images of a store, which are all of one.
 fn telescope(db: &Connection) -> Result<Telescope, Error> {
     Ok(Telescope::of(&some_name(db)?))
 }
