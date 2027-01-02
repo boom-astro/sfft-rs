@@ -562,9 +562,13 @@ pub fn stack(
     let cutouts = candidates.iter().map(|one| sum.cutouts(one.at)).collect();
     let thousandth = |mjd: f64| (1000.0 * mjd).round() as i64;
     let (band, Cell { row, column, .. }) = (&images[0].band, cell);
+    let telescope = match cell.grid {
+        Grid::Decam => "c4d_",
+        _ => "",
+    };
     let header = Header {
         name: format!(
-            "stack_{}_{row}_{column}_{days}d_{}_{}",
+            "stack_{telescope}{}_{row}_{column}_{days}d_{}_{}",
             band.to_lowercase(),
             thousandth(first),
             thousandth(last)
@@ -573,6 +577,7 @@ pub fn stack(
         detector: 0,
         mjd: times.iter().sum::<f64>() / times.len() as f64,
         exposure_time: None,
+        program: None,
         plate: sum.plate.clone(),
         scatter: None,
         depth: 0.0,

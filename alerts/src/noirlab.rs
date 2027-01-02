@@ -61,6 +61,15 @@ pub(crate) fn detector(name: &str) -> Option<(&str, i32)> {
     Some((file, number))
 }
 
+/// The name of an image without its version, as an exposure is often calibrated again.
+pub(crate) fn unversioned(name: &str) -> String {
+    let parts = detector(name).filter(|_| Telescope::of(name) == Telescope::Decam);
+    let parts = parts.and_then(|(file, number)| Some((file.rsplit_once('_')?.0, number)));
+    parts.map_or(name.into(), |(exposure, number)| {
+        format!("{exposure}_ccd{number:02}")
+    })
+}
+
 /// The file that holds the image of a detector, and its number, for the path that
 /// [`Archive::get`](crate::Archive::get) gives.
 pub(crate) fn split(path: &Path) -> Option<(PathBuf, i32)> {

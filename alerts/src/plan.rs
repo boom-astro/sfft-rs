@@ -124,6 +124,7 @@ pub fn plan(new: &Known, known: &[Known], rules: &Rules) -> Option<Job> {
             references: vec![reference],
             beside: Vec::new(),
             exposure_time: new.exposure_time,
+            program: Some(new.program),
             most: 1,
             threshold: 5.0,
             fakes: Vec::new(),
@@ -215,6 +216,7 @@ pub fn plan(new: &Known, known: &[Known], rules: &Rules) -> Option<Job> {
             _ => beside(new, known, rules),
         },
         exposure_time: new.exposure_time,
+        program: Some(new.program),
         threshold: 5.0,
         fakes: Vec::new(),
     })

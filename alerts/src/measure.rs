@@ -32,6 +32,8 @@ pub struct Job {
     /// Seconds.
     #[serde(default)]
     pub exposure_time: Option<f64>,
+    #[serde(default)]
+    pub program: Option<i32>,
     /// Stop after this many references that match.
     #[serde(default = "most_references")]
     pub most: usize,
@@ -158,6 +160,7 @@ pub fn measure(
     }
     let mut pack = examine(&name, &science, &subtracted, &beside, job.threshold, model)?;
     pack.header.exposure_time = job.exposure_time;
+    pack.header.program = job.program;
     pack.header.references = used;
     Ok(pack)
 }
@@ -228,6 +231,7 @@ pub fn examine(
         detector: Name::parse(name).map_or(0, |name| name.detector),
         mjd: science.mjd,
         exposure_time: None,
+        program: None,
         plate,
         depth: 0.0,
         noise: science.noise,
