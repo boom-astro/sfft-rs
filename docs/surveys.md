@@ -32,7 +32,7 @@
     - Masks 8-direction diffraction spikes (`30°` hex mirror + `0°/180°` strut) and halos.
 - **PSF**: Uses bundled [STPSF](https://stpsf.readthedocs.io) templates (`phot/psf/jwst.gz`) per detector and filter, refined by up to 10% from available field stars (since high-latitude JWST fields often have fewer than 12 bright stars).
 - **Zero point**: Total flux (all light, AB nJy) from STPSF normalization.
-- **Alert pipeline**: Supported via `--telescope jwst` (default Kafka topic `jwst_alerts`). Uses an earlier model for Roman (`roman-4`), which finds more of the faint sources in its images than `roman-5`, pulls references across all programs, filters `FULL` subarray and `FIXED` targets (resolving pupil-wheel narrow/medium filters), and leaves Roman-specific `diaObject` band statistics and `plan`/`pass`/`segment` fields `null`. Where only two references cover a pixel and disagree, the science image breaks the tie (`dark_defects = true`) to handle dark bad pixels.
+- **Alert pipeline**: Supported via `--telescope jwst` (default Kafka topic `jwst_alerts`). Uses its own model (`jwst-1`), pulls references across all programs, filters `FULL` subarray and `FIXED` targets (resolving pupil-wheel narrow/medium filters), and leaves Roman-specific `diaObject` band statistics and `plan`/`pass`/`segment` fields `null`. Where only two references cover a pixel and disagree, the science image breaks the tie (`dark_defects = true`) to handle dark bad pixels.
 
 ### ZTF (`phot/src/ztf.rs`)
 - **Files**: Science (`*_sciimg.fits`) and reference (`*_refimg.fits`) quadrant images, paired with sibling mask files (`*_mskimg.fits`) for science exposures (references require no mask).
