@@ -9,7 +9,8 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use crate::stacks::{Place, Window};
 use crate::subtract::is_placed;
 use crate::{
-    Candidate, Cell, Error, Forced, Grid, Header, Name, Pack, Packed, Quality, Reference, Telescope,
+    Candidate, Cell, Error, Forced, Grid, Header, Model, Name, Pack, Packed, Quality, Reference,
+    Telescope,
 };
 
 /// Distances are those in images of Roman; [`Telescope::coarse`] tells those of others.
@@ -666,6 +667,15 @@ impl Store {
         telescope(&self.db)
     }
 
+    /// The score from which on its detections, in images or in stacks, are taken to be real.
+    pub fn threshold(&self) -> Result<f64, Error> {
+        let telescope = self.telescope()?;
+        if some_name(&self.db)?.starts_with("stack_") {
+            return Ok(telescope.stack_threshold());
+        }
+        Ok(Model::of(telescope)?.threshold)
+    }
+
     /// The bands that it has images of.
     pub fn bands(&self) -> Result<Vec<String>, Error> {
         let mut ask = self
@@ -983,10 +993,15 @@ fn same(error: f64, coarse: f64) -> f64 {
 }
 
 /// The telescope of the images of a store, which are all of one.
-fn telescope(db: &Connection) -> Result<Telescope, Error> {
+/// The name of one of the images, which are all of one telescope and all stacks or none.
+fn some_name(db: &Connection) -> Result<String, Error> {
     let mut ask = db.prepare_cached("SELECT name FROM images LIMIT 1")?;
     let name: Option<String> = ask.query_row([], |row| row.get(0)).optional()?;
-    Ok(Telescope::of(&name.unwrap_or_default()))
+    Ok(name.unwrap_or_default())
+}
+
+fn telescope(db: &Connection) -> Result<Telescope, Error> {
+    Ok(Telescope::of(&some_name(db)?))
 }
 
 fn coarse(db: &Connection) -> Result<f64, Error> {
@@ -1963,5 +1978,23 @@ mod tests {
         let gone = [1, 4, 5].map(|i| (at(3, i), None));
         assert_eq!(rows(&third, retired), [gone[0], of(3, 2), gone[1], gone[2]]);
         assert_eq!(next(&third.db, "objects").unwrap(), at(4, 3));
+    }
+
+    #[test]
+    fn stacks_have_a_threshold_of_their_own() {
+        let threshold = |name: &str| {
+            let store = Store::open(Path::new(":memory:")).unwrap();
+            let sql = "INSERT INTO images VALUES (1, ?1, 'zr', 1, 0, 0, 0, 0, 0, 0, '', NULL)";
+            store.db.execute(sql, [name]).unwrap();
+            store.threshold().unwrap()
+        };
+        for image in ["ztf_1", "c4d_1", "jw1", "r1"] {
+            let telescope = Telescope::of(image);
+            let stack = threshold(&format!("stack_{image}"));
+            assert_eq!(stack, telescope.stack_threshold());
+            let one = Model::of(telescope).unwrap().threshold;
+            assert_eq!(threshold(image), one);
+            assert_eq!(stack != one, telescope == Telescope::Ztf);
+        }
     }
 }

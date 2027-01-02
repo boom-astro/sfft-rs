@@ -72,6 +72,16 @@ impl Telescope {
         }
     }
 
+    /// The score from which on a detection in a stack is taken to be real. The rule for
+    /// stacks gives 0.5 to those on known sources.
+    pub(crate) fn stack_threshold(self) -> f64 {
+        match self {
+            Telescope::Roman | Telescope::Jwst => 0.3,
+            Telescope::Ztf => 0.55,
+            Telescope::Decam => 0.7,
+        }
+    }
+
     /// How many times further apart than in images of Roman the detections of a source can
     /// be, as its pixels are wider.
     pub(crate) fn coarse(self) -> f64 {

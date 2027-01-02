@@ -67,6 +67,8 @@ pub(crate) struct Running<'a> {
     folder: PathBuf,
     store: Store,
     packets: Packets,
+    /// The score from which on an image has shown a detection itself.
+    likely: f64,
     /// The images that are in no window that is over.
     waiting: BTreeMap<(String, Cell), Vec<Arc<Stored>>>,
     over: HashMap<Place, Vec<Window>>,
@@ -124,7 +126,12 @@ pub(crate) fn store_in(folder: &Path) -> PathBuf {
 
 impl<'a> Running<'a> {
     /// Objects have the numbers that they have in the survey's store.
-    pub fn open(survey: &Path, about: &'a Stacks, likely: f64) -> Result<Running<'a>, Error> {
+    pub fn open(
+        survey: &Path,
+        about: &'a Stacks,
+        telescope: Telescope,
+        likely: f64,
+    ) -> Result<Running<'a>, Error> {
         let images = store_in(survey);
         let folder = survey.join("stacks").join(format!("{}d", about.days));
         for part in ["packs", "alerts"] {
@@ -144,7 +151,8 @@ impl<'a> Running<'a> {
             about,
             over: store.windows()?,
             store,
-            packets: Packets::stacked(likely, RULE)?,
+            packets: Packets::stacked(telescope.stack_threshold(), RULE)?,
+            likely,
             folder,
             waiting: BTreeMap::new(),
             seen: 0,
@@ -260,7 +268,7 @@ impl<'a> Running<'a> {
         let some = self.waiting[key][..count].iter();
         let some: Vec<Stored> = some.map(|image| Stored::clone(image)).collect();
         let window = [start, self.about.days];
-        let likely = (FEW, self.packets.threshold);
+        let likely = (FEW, self.likely);
         let work = || {
             let Some(pack) = stack_of(images, &some, key.1, window, likely)? else {
                 return Ok(None);
@@ -363,7 +371,7 @@ mod tests {
             days: 1.0,
             topic: None,
         };
-        let mut all = Running::open(&folder, &about, 0.3).unwrap();
+        let mut all = Running::open(&folder, &about, Telescope::Roman, 0.3).unwrap();
         let then = now() - 1.3;
         for (i, hours) in [2.0, 0.0, 30.0].into_iter().enumerate() {
             all.take(image(i as i64, then + hours / 24.0));
@@ -380,7 +388,7 @@ mod tests {
 
         let place = place(&cell.0, cell.1);
         all.store.close(&place, ([start, end], count)).unwrap();
-        let mut again = Running::open(&folder, &about, 0.3).unwrap();
+        let mut again = Running::open(&folder, &about, Telescope::Roman, 0.3).unwrap();
         // Another window may have more images of the same time.
         let same: Vec<_> = (0..3).map(|i| image(i, then + 0.1 * i as f64)).collect();
         assert!(again.has(&place, &same[..2], 2) && !again.has(&place, &same, 3));
