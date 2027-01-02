@@ -1,3 +1,4 @@
+#include "internal.h"
 #include "sfft.h"
 
 #include <cuda_runtime.h>
@@ -781,6 +782,7 @@ struct SfftGpu {
   PinnedBuffer<char> h2d_pin[2], d2h_pin[2];
   PinnedBuffer<unsigned long long> scalar_pin;
   int h2d_slot = 0;
+  ZogyState* zogy_state = nullptr;
 
   explicit SfftGpu(int device) : device(device) {
     check(cudaSetDevice(device));
@@ -803,6 +805,10 @@ struct SfftGpu {
     cudaSetDevice(device);
     if (stream) cudaStreamSynchronize(stream);
     if (copy_stream) cudaStreamSynchronize(copy_stream);
+    if (zogy_state) {
+      zogy_state_destroy(zogy_state);
+      zogy_state = nullptr;
+    }
     thrust_alloc.release();
     clear_grids();
     if (ev_image) cudaEventDestroy(ev_image);
@@ -1792,6 +1798,11 @@ int32_t sfft_matched(SfftGpu* gpu, double* reference, double* science, uint8_t* 
     check(cudaStreamSynchronize(gpu->stream));
   });
 }
+
+int sfft_gpu_device(const SfftGpu* gpu) { return gpu->device; }
+cudaStream_t sfft_gpu_stream(const SfftGpu* gpu) { return gpu->stream; }
+void sfft_set_error(const char* message) { last_error = message ? message : "unknown GPU error"; }
+ZogyState*& sfft_zogy_state(SfftGpu* gpu) { return gpu->zogy_state; }
 
 int32_t sfft_subtract(SfftGpu* gpu, const SfftSubtract* subtract, float* image, float* variance,
                       float* science) {

@@ -19,7 +19,8 @@ use crate::decorrelate::{Decorrelation, NoisePart, check_kernel, compose};
 use crate::fourier::{even_fast_size, fast_size};
 use crate::pair::{REPEATS, SOURCE_SHARE, Search, UNUSUAL, check_pair, psfs, settled};
 use crate::system::{System, WeightedNormal};
-use crate::{Changes, Error, Exposure, Model, PairDifference, Solution};
+use crate::zogy::{finish_zogy, prepare_zogy};
+use crate::{Changes, Error, Exposure, Model, PairDifference, Solution, Zogy, ZogyDifference};
 
 /// The grid on which the PSFs of a difference are worked out.
 const PSF_GRID: (usize, usize) = (512, 512);
@@ -92,6 +93,61 @@ struct RawSubtract {
     grid: [i64; 2],
 }
 
+#[repr(C)]
+struct RawZogyTile {
+    start_y: i32,
+    start_x: i32,
+    size_y: i32,
+    size_x: i32,
+    filter_idx: i32,
+    is_whole: i32,
+}
+
+#[repr(C)]
+struct RawZogyFilter {
+    diff0: *const f64,
+    diff1: *const f64,
+    flux0: *const f64,
+    flux1: *const f64,
+    cover: *const f64,
+    k_side: i32,
+    c_ny: i32,
+    c_nx: i32,
+}
+
+#[repr(C)]
+struct RawZogy {
+    science: *const f32,
+    reference: *const f32,
+    science_var: *const f32,
+    reference_var: *const f32,
+    valid: *const f32,
+    ny: i64,
+    nx: i64,
+    half: i32,
+    fft_n0: i32,
+    fft_n1: i32,
+    lead: i32,
+    position_error: f64,
+    covered_min: f64,
+    filters: *const RawZogyFilter,
+    n_filters: i32,
+    tiles: *const RawZogyTile,
+    n_tiles: i32,
+}
+
+type ZogyFn = unsafe extern "C" fn(
+    *mut c_void,
+    *const RawZogy,
+    *mut f32,
+    *mut f32,
+    *mut f32,
+    *mut f32,
+    *mut f32,
+    *mut f32,
+    *mut f32,
+) -> i32;
+
 struct Functions {
     device_count: unsafe extern "C" fn() -> i32,
     open: unsafe extern "C" fn(i32) -> *mut c_void,
@@ -108,6 +164,7 @@ struct Functions {
     matched: unsafe extern "C" fn(*mut c_void, *mut f64, *mut f64, *mut bool) -> i32,
     subtract:
         unsafe extern "C" fn(*mut c_void, *const RawSubtract, *mut f32, *mut f32, *mut f32) -> i32,
+    zogy: ZogyFn,
 }
 
 impl Functions {
@@ -127,6 +184,7 @@ impl Functions {
                 refit: *library.get(b"sfft_refit\0")?,
                 matched: *library.get(b"sfft_matched\0")?,
                 subtract: *library.get(b"sfft_subtract\0")?,
+                zogy: *library.get(b"sfft_zogy\0")?,
             })
         }
     }
@@ -368,6 +426,107 @@ impl Gpu {
         })?;
         let weights = fitted.mapv(|fit| f32::from(u8::from(fit)));
         model.fit_from_sample(reference.view(), science.view(), weights.view(), None, None)
+    }
+
+    /// [`subtract_zogy`](crate::subtract_zogy) on the GPU, with the same result up to
+    /// floating-point rounding.
+    pub fn subtract_zogy(
+        &mut self,
+        settings: &Zogy,
+        science: &Exposure<f32>,
+        reference: &Exposure<f32>,
+        to_reference: Option<&Mapping>,
+        interpolation: Interpolation,
+    ) -> Result<ZogyDifference<f32>, Error> {
+        let prepared = prepare_zogy(settings, science, reference, to_reference, interpolation)?;
+        let (ny, nx) = prepared.shape;
+        let sci = contiguous(prepared.science.view());
+        let ref_img = contiguous(prepared.reference.view());
+        let svar = contiguous(prepared.science_var.view());
+        let rvar = contiguous(prepared.reference_var.view());
+        let valid = contiguous(prepared.valid.view());
+
+        let raw_filters: Vec<RawZogyFilter> = prepared
+            .filters
+            .iter()
+            .map(|f| RawZogyFilter {
+                diff0: f.kernels[0].as_slice().expect("contiguous kernel").as_ptr(),
+                diff1: f.kernels[1].as_slice().expect("contiguous kernel").as_ptr(),
+                flux0: f.flux[0].as_slice().expect("contiguous kernel").as_ptr(),
+                flux1: f.flux[1].as_slice().expect("contiguous kernel").as_ptr(),
+                cover: f.cover.as_slice().expect("contiguous cover").as_ptr(),
+                k_side: f.kernels[0].nrows() as i32,
+                c_ny: f.cover.nrows() as i32,
+                c_nx: f.cover.ncols() as i32,
+            })
+            .collect();
+        let raw_tiles: Vec<RawZogyTile> = prepared
+            .tiles
+            .iter()
+            .map(|t| RawZogyTile {
+                start_y: t.start[0] as i32,
+                start_x: t.start[1] as i32,
+                size_y: t.size.0 as i32,
+                size_x: t.size.1 as i32,
+                filter_idx: t.filter_idx.map_or(-1, |i| i as i32),
+                is_whole: i32::from(t.is_whole),
+            })
+            .collect();
+
+        let input = RawZogy {
+            science: sci.as_ptr(),
+            reference: ref_img.as_ptr(),
+            science_var: svar.as_ptr(),
+            reference_var: rvar.as_ptr(),
+            valid: valid.as_ptr(),
+            ny: ny as i64,
+            nx: nx as i64,
+            half: prepared.half as i32,
+            fft_n0: prepared.blocks.fft.n0 as i32,
+            fft_n1: prepared.blocks.fft.n1 as i32,
+            lead: prepared.blocks.lead() as i32,
+            position_error: prepared.position_error,
+            covered_min: prepared.covered_min,
+            filters: if raw_filters.is_empty() {
+                null()
+            } else {
+                raw_filters.as_ptr()
+            },
+            n_filters: raw_filters.len() as i32,
+            tiles: if raw_tiles.is_empty() {
+                null()
+            } else {
+                raw_tiles.as_ptr()
+            },
+            n_tiles: raw_tiles.len() as i32,
+        };
+
+        let mut image = Array2::zeros((ny, nx));
+        let mut variance = Array2::zeros((ny, nx));
+        let mut seen = Array2::zeros((ny, nx));
+        let mut flux = Array2::zeros((ny, nx));
+        let mut error = Array2::zeros((ny, nx));
+        let mut score = Array2::zeros((ny, nx));
+        let mut covered = Array2::zeros((ny, nx));
+
+        // SAFETY: all input/output buffers match `(ny, nx)` and filter/tile counts, and
+        // outlive the synchronous `sfft_zogy` call.
+        self.functions.check(unsafe {
+            (self.functions.zogy)(
+                self.state,
+                &input,
+                image.as_mut_ptr(),
+                variance.as_mut_ptr(),
+                seen.as_mut_ptr(),
+                flux.as_mut_ptr(),
+                error.as_mut_ptr(),
+                score.as_mut_ptr(),
+                covered.as_mut_ptr(),
+            )
+        })?;
+        Ok(finish_zogy(
+            prepared, image, variance, seen, flux, error, score, covered,
+        ))
     }
 }
 

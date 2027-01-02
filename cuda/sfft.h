@@ -108,4 +108,43 @@ SFFT_API int32_t sfft_matched(SfftGpu* gpu, double* reference, double* science, 
 SFFT_API int32_t sfft_subtract(SfftGpu* gpu, const SfftSubtract* subtract, float* image,
                                float* variance, float* science);
 
+struct SfftZogyTile {
+  int32_t start_y, start_x;
+  int32_t size_y, size_x;
+  int32_t filter_idx;
+  int32_t is_whole;
+};
+
+struct SfftZogyFilter {
+  const double* diff0;
+  const double* diff1;
+  const double* flux0;
+  const double* flux1;
+  const double* cover;
+  int32_t k_side;
+  int32_t c_ny, c_nx;
+};
+
+struct SfftZogy {
+  const float* science;
+  const float* reference;
+  const float* science_var;
+  const float* reference_var;
+  const float* valid;
+  int64_t ny, nx;
+  int32_t half;
+  int32_t fft_n0, fft_n1;
+  int32_t lead;
+  double position_error;
+  double covered_min;
+  const SfftZogyFilter* filters;
+  int32_t n_filters;
+  const SfftZogyTile* tiles;
+  int32_t n_tiles;
+};
+
+// Runs tiled ZOGY filtering and output assembly on the GPU.
+SFFT_API int32_t sfft_zogy(SfftGpu* gpu, const SfftZogy* zogy, float* image, float* variance,
+                           float* seen, float* flux, float* error, float* score, float* covered);
+
 #endif
