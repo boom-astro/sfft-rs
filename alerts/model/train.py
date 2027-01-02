@@ -56,7 +56,7 @@ SEEN = 0.1
 # units of its error and of the flux.
 OFF = (5, 0.5)
 # What is known to be false counts more, as there is little of it.
-KNOWN = 5.0
+KNOWN = 2.0
 # In units of the depth of an image.
 FLUXES = ((5, 10), (10, 30), (30, math.inf))
 PLACES = ("anywhere", "on light", "on centers")
