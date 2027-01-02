@@ -9,7 +9,7 @@
 | **Roman WFI** | 18 × `4088 × 4088` SCAs (`0.11″/px`) | Yes (CPU & GPU) | Yes (`1024²` cutout) | **Yes** (`--telescope roman`, incl. `stack`) | `*_cal.asdf` (L2 ASDF + gWCS) |
 | **JWST NIRCam** | 10 detectors (`2048²` SW/LW) | Yes (CPU & GPU) | Yes (`2048²` cutout) | **Yes** (`--telescope jwst`, incl. `stack`) | `*_cal.fits` (MAST Level 2b FITS) |
 | **ZTF** | 64 × `3072 × 3072` quadrants (`1.01″/px`) | Yes (CPU & GPU) | Yes (`1024²` cutout) | **Yes** (`--telescope ztf`, incl. `stack`; reads a folder) | `*_sciimg.fits`, `*_refimg.fits` + `*_mskimg.fits` |
-| **DECam** | 60 × `4094 × 2046` CCDs (`0.26″/px`) | Yes (CPU & GPU) | Yes (`2048²` cutout) | Subtraction core ready; no archive/model/schema adapter yet | `*_ooi_*.fits.fz` + `*_ood_*.fits.fz` |
+| **DECam** | 60 × `4094 × 2046` CCDs (`0.26″/px`) | Yes (CPU & GPU) | Yes (`2048²` cutout) | **Yes** (`--telescope decam`, incl. `stack`; asks NOIRLab) | `*_ooi_*.fits.fz` + `*_ood_*.fits.fz` |
 | **ATLAS** | `0.4°` PDS cutouts (`1.86″/px`) | Yes (CPU & GPU) | Yes (`1024²` cutout) | Subtraction core ready; no archive/model/schema adapter yet | PDS cutout FITS |
 
 ---
@@ -40,12 +40,13 @@
 - **PSF & subtraction**: Fitted from the `100` stars nearest the target (`cutout = 1024`, `half_width = 2`, `kernel_degree = 2`, Lanczos-3 interpolation).
 - **Zero point**: Matched to IPAC's PSF-fit zero point (7-pixel aperture scale in the header).
 - **Validation**: Dimmed real-star injection recovery over three nights (27 stars) gives measured/injected flux ratios of `1.005`, `1.002`, and `0.993`.
-- **Alert pipeline**: Supported via `--telescope ztf` (default Kafka topic `ztf_alerts`), for images in a folder. Whole quadrants are matched to their `*_refimg.fits` with `subtract_pair` (`kernel_degree = 0`, flux scale of degree 1), and a model trained on ZTF's images (`ztf-1`) scores what is left.
+- **Alert pipeline**: Supported via `--telescope ztf` (default Kafka topic `ztf_alerts`), for images in a folder. Whole quadrants are matched to their `*_refimg.fits` with `subtract_pair` (`kernel_degree = 0`, flux scale of degree 1), and a model trained on ZTF's images (`ztf-3`) scores what is left.
 
 ### DECam (`phot/src/decam.rs`)
 - **Files**: NOIRLab InstCal multi-extension FITS (`*_ooi_*.fits.fz`) with matching DQ mask (`*_ood_*.fits.fz`). `forced-phot` automatically locates and reads only the CCD extension containing the target coordinates.
 - **PSF & subtraction**: Fitted from the `100` stars nearest the target (`cutout = 2048`, `half_width = 1`, `kernel_degree = 2`, Lanczos-3 interpolation).
-- **Zero point**: Total flux. Legacy Surveys reductions (`_ls9`, `_ls10`) lack standard InstCal zero points and are rejected; use `_v1`, `_v2`, or `_vx`. Note that NOIRLab InstCal r-band zero points measured `0.059 mag` brighter than DES DR2 (scatter `0.013 mag` across detectors) in testing; cross-check against a catalog if absolute calibration better than ~0.06 mag is required.
+- **Zero point**: Total flux. Legacy Surveys reductions (`_ls9`, `_ls10`) lack standard InstCal zero points and are rejected; use `_v1`, `_v2`, or `_vx`. Note that NOIRLab InstCal r-band zero points measured `0.059 mag` brighter than DES DR2 (scatter `0.013 mag` across detectors) in testing; cross-check against a catalog if absolute calibration better than ~0.06 mag is required. A file `NAME.zero` beside `NAME.fits.fz`, with a number, replaces the zero point of the header (`phot::zero_file`).
+- **Alert pipeline**: Supported via `--telescope decam` (default Kafka topic `decam_alerts`), for the InstCal images of a proposal at NOIRLab. Every exposure gets its zero point from stars of Gaia, as quick reductions (`_dsl`) have none and those of others were up to 1 mag off in testing. Up to 8 references are added up on the pixels of the new image (`skydiff::Coadd`) and matched to it with `subtract_pair` (`kernel_degree = 0`, flux scale of degree 1). A model trained on DECam's images (`decam-1`) scores what is left.
 
 ### ATLAS (`phot/src/atlas.rs`)
 - **Files**: `0.4°` PDS/CATCH cutouts around the target position.
@@ -72,6 +73,7 @@ pub struct Camera {
     pub interpolation: Interpolation, // Lanczos3 (ground) or Bilinear (sharp/undersampled)
     pub sharp: bool,                // Undersampled PSF flag (enables template star removal)
     pub dark_defects: bool,         // Let science break 2-reference ties in Scene::clean
+    pub at_edges: Option<[f64; 2]>, // How much more of stars is left near the edges, and over how many px
     pub spikes: Option<Spikes>,     // Diffraction-spike geometry, if any
     pub farthest: f64,              // How far from the position asked for a source may be (px)
 }

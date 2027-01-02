@@ -76,6 +76,7 @@ fn image(sources: &[([f64; 2], f64)], fwhm: f64, shift: [f64; 2], seed: u64) -> 
             interpolation: Interpolation::Lanczos3,
             sharp: false,
             dark_defects: false,
+            at_edges: None,
             spikes: None,
             farthest: 3.0,
         },

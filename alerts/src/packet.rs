@@ -212,7 +212,7 @@ impl Packets {
         let part = |f: fn(&Name) -> Option<i32>| name.as_ref().and_then(f);
         // The list of programs is Roman's.
         let about = name.as_ref().filter(|name| name.plan.is_some());
-        let about = about.and_then(|name| program(name.program));
+        let about = about.and_then(|name| program(name.program?));
         let dates = header.references.iter().map(|(_, mjd, _)| *mjd);
         // That of a reference of ZTF is when its last exposure was taken.
         let first_date = finite(dates.clone().fold(f64::INFINITY, f64::min))
@@ -270,7 +270,7 @@ impl Packets {
             "hp9": cell(9, s.sky),
             "diffImageId": s.image.id,
             "observationId": s.image.name,
-            "program": part(|n| Some(n.program)),
+            "program": part(|n| n.program).or(header.program),
             "plan": part(|n| n.plan),
             "pass": part(|n| n.pass),
             "segment": part(|n| n.segment),

@@ -1,6 +1,6 @@
 # `skydiff-alerts` Operations & CLI Reference
 
-`skydiff-alerts` is a standalone Rust binary that polls MAST for calibrated Roman WFI or JWST NIRCam exposures, or a folder for those of ZTF, runs image subtraction and real/bogus scoring, maintains a SQLite object/light-curve store, stacks multi-epoch differences, and publishes RAPID-compatible Avro alerts to disk or Kafka.
+`skydiff-alerts` is a standalone Rust binary that polls MAST for calibrated Roman WFI or JWST NIRCam exposures, NOIRLab for those of DECam, or a folder for those of ZTF, runs image subtraction and real/bogus scoring, maintains a SQLite object/light-curve store, stacks multi-epoch differences, and publishes RAPID-compatible Avro alerts to disk or Kafka.
 
 ---
 
@@ -10,7 +10,7 @@
 
 ```bash
 skydiff-alerts watch PROGRAM FOLDER \
-  [--telescope roman|jwst|ztf] \
+  [--telescope roman|jwst|ztf|decam] \
   [--since YYYY-MM-DDTHH:MM:SS] \
   [--kafka FILE] [--topic NAME] \
   [--detectors 1,2,...] \
@@ -18,32 +18,34 @@ skydiff-alerts watch PROGRAM FOLDER \
   [--stacks DAYS,...] \
   [--together N] \
   [--keep GB] \
+  [--boom URL] \
   [--once]
 ```
 
 | Argument / Flag | Default | Description |
 |---|---|---|
-| `PROGRAM` | required | Integer program number, or `all` for every public program. For JWST, references are always searched across all programs; `PROGRAM` filters only which new images generate alerts. |
+| `PROGRAM` | required | Integer program number, or `all` for every public program. For DECam, a proposal such as `2025B-589422`; its references are its own images. For JWST, references are always searched across all programs; `PROGRAM` filters only which new images generate alerts. |
 | `FOLDER` | required | Working directory holding `catalog.jsonl`, `images/`, `packs/`, `alerts/`, and `store.sqlite`. Resumes cleanly on restart. |
-| `--telescope NAME` | `roman` | `roman` (`*_cal.asdf`, polls every 60 s, default topic `roman_alerts`) or `jwst` (`*_cal.fits`, polls every 600 s, default topic `jwst_alerts`) or `ztf` (`*_sciimg.fits` with `*_mskimg.fits` and `*_refimg.fits` in `FOLDER/images`, which is read every 60 s and never emptied, default topic `ztf_alerts`). |
+| `--telescope NAME` | `roman` | `roman` (`*_cal.asdf`, polls every 60 s, default topic `roman_alerts`) or `jwst` (`*_cal.fits`, polls every 600 s, default topic `jwst_alerts`) or `ztf` (`*_sciimg.fits` with `*_mskimg.fits` and `*_refimg.fits` in `FOLDER/images`, which is read every 60 s and never emptied, default topic `ztf_alerts`) or `decam` (`*_ooi_*.fits.fz` with `*_ood_*.fits.fz`, polls every 60 s, default topic `decam_alerts`). |
 | `--since DATE` | now | UTC ISO timestamp (`YYYY-MM-DDTHH:MM:SS`). Only images filed/released (for ZTF, put into the folder) on or after this time are measured. |
 | `--kafka FILE` | none | librdkafka client properties file (at minimum `bootstrap.servers=HOST:PORT`). Alerts remain unsent and retry every 60 s if brokers are unreachable. |
-| `--topic NAME` | `roman_alerts` / `jwst_alerts` / `ztf_alerts` | Override Kafka topic (requires `--kafka`). |
-| `--detectors LIST` | all | Comma-separated detector numbers (`1..=18` for Roman WFI, `1..=10` for JWST NIRCam, `1..=64` for ZTF). Useful for partitioning a survey across hosts. |
+| `--topic NAME` | `roman_alerts` / `jwst_alerts` / `ztf_alerts` / `decam_alerts` | Override Kafka topic (requires `--kafka`). |
+| `--detectors LIST` | all | Comma-separated detector numbers (`1..=18` for Roman WFI, `1..=10` for JWST NIRCam, `1..=64` for ZTF, `1..=62` for DECam). Useful for partitioning a survey across hosts. |
 | `--near RA,DEC,R` | whole sky | Restrict to images whose centers fall within `R` degrees of `(RA, DEC)`. |
 | `--stacks DAYS,...` | none | Also stack the differences of each place over windows of `DAYS` days, for each length given, and send what they show to the topic `TOPIC_DAYSd`. |
 | `--together N` | `2` | Number of images measured concurrently inside one process (split `RAYON_NUM_THREADS` accordingly). |
 | `--keep GB` | `500` | Disk cache cap for `images/` (oldest unused files are evicted after every visit). |
+| `--boom URL` | `SKYDIFF_BOOM` | DECam only: address of the [BOOM](https://github.com/boom-astro/boom) API whose `Gaia_DR4` or `Gaia_DR3` collection gives the stars for the zero points, such as `http://localhost:4000`. The login comes from `SKYDIFF_BOOM_USER` and `SKYDIFF_BOOM_PASSWORD`. Without a BOOM, or if it does not answer, the public Gaia servers of GAVO and ESA are asked. |
 | `--once` | off | Process everything currently available and exit instead of polling continuously. |
 
 ### Step-by-Step Pipeline Commands
 
 | Command | Purpose |
 |---|---|
-| `search PROGRAM SINCE CATALOG [--telescope NAME] [--images DIR]` | Query MAST for images released since `SINCE` (UTC), or for ZTF read `DIR` (default `images`), and append new entries to `CATALOG` (JSONL). |
+| `search PROGRAM SINCE CATALOG [--telescope NAME] [--images DIR]` | Query MAST for images released since `SINCE` (UTC), ask NOIRLab for DECam, or for ZTF read `DIR` (default `images`), and append new entries to `CATALOG` (JSONL). |
 | `plan CATALOG SINCE JOBS [--apart HOURS]` | Write one job JSON per image filed since `SINCE` (MJD) into `JOBS/`. `--apart HOURS` enables using both earlier and later references separated by at least `HOURS` (useful for TNO/slow-mover searches and first-visit differences). |
-| `measure JOB PACK [--images DIR] [--model FILE]` | Subtract references from one science image and write a compressed `.pack`. Use `--model none` to skip scoring (e.g. when generating training data). |
-| `batch FOLDER JOBS [--images DIR] [--together N] [--keep GB] [--model FILE]` | Run all unfinished jobs listed in `JOBS` (one path of a job file per line), resuming where a prior run stopped. |
+| `measure JOB PACK [--images DIR] [--model FILE] [--boom URL]` | Subtract references from one science image and write a compressed `.pack`. Use `--model none` to skip scoring (e.g. when generating training data). |
+| `batch FOLDER JOBS [--images DIR] [--together N] [--keep GB] [--model FILE] [--boom URL]` | Run all unfinished jobs listed in `JOBS` (one path of a job file per line), resuming where a prior run stopped. |
 | `score [--model FILE] PACK...` | Re-score existing `.pack` files with a new or updated model without re-subtracting. |
 | `repack PACK...` | Convert legacy-format `.pack` files to the current tiled format in place. |
 | `link STORE PACK...` | Ingest `.pack` files into SQLite `STORE`, link detections to objects, update multi-exposure scores, and run forced photometry + reference-flux recovery. |
@@ -105,7 +107,7 @@ Because `measure` jobs are completely independent, large backlogs can be fanned 
 
 | Table | Primary Key | Key Columns |
 |---|---|---|
-| `images` | `id` | `name` (unique), `band`, `detector` (`0` for stacks, `1..=18` Roman, `1..=10` JWST, `1..=64` ZTF), `mjd`, `ra`, `dec`, `north`, `east`, `depth`, `pack`, `access` (who may see one of ZTF: `1` everyone, `2` its partners, `3` Caltech) |
+| `images` | `id` | `name` (unique), `band`, `detector` (`0` for stacks, `1..=18` Roman, `1..=10` JWST, `1..=64` ZTF, `1..=62` DECam), `mjd`, `ra`, `dec`, `north`, `east`, `depth`, `pack`, `access` (who may see one of ZTF: `1` everyone, `2` its partners, `3` Caltech) |
 | `objects` | `id` | `zone` (1″ Dec strip), `ra`, `dec`, `ra0`, `dec0`, `weight` |
 | `sources` | `id` | `object`, `image`, `candidate`, `ra`, `dec`, `flux`, `error`, `score` (single-image), `trust`, `total` (multi-exposure score), `north`, `east` (proper motion if moving), `sent` (MJD when emitted), `mjd` (exact per-place date for stacks) |
 | `forced` | `(object, image)` | `flux`, `error`, `held` (flux held in references), `whole` (total flux error), `base` (baseline error), `mjd` (per-pixel stack MJD) |

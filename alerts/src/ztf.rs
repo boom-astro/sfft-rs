@@ -14,6 +14,9 @@ const UNIX: f64 = 40_587.0;
 
 /// The file of the reference image for an exposure.
 pub(crate) fn reference(name: &str) -> Option<String> {
+    if Telescope::of(name) != Telescope::Ztf {
+        return None;
+    }
     Name::parse(name).ok()?;
     let mut parts = name.split('_').skip(2);
     let mut part = || parts.next();
@@ -74,7 +77,7 @@ fn known(name: &str, path: &Path, filed: f64) -> Option<Known> {
     let corners = [[0.0, 0.0], [0.0, right], [top, right], [top, 0.0]];
     Some(Known {
         name: name.into(),
-        program: parts.program,
+        program: parts.program?,
         detector: parts.detector,
         band: parts.band?,
         start: header.number("OBSMJD").ok()?,
@@ -94,6 +97,7 @@ mod tests {
         let own = reference(name).unwrap();
         assert_eq!(own, "ztf_000679_zr_c04_q3_refimg.fits");
         assert_eq!(reference("r0104903003001002001_0001_wfi07_f158"), None);
+        assert_eq!(reference("c4d_270101_022353_ooi_g_dsl_ccd28"), None);
         assert_eq!(reference(&own), None);
     }
 }

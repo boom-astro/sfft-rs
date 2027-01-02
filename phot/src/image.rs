@@ -90,6 +90,9 @@ pub struct Camera {
     pub sharp: bool,
     /// Whether pixels that are bad without a flag can also be too dark.
     pub dark_defects: bool,
+    /// How many times more of a star is left in a difference at the edges of a detector, and
+    /// the pixels over which that falls by a factor of e.
+    pub at_edges: Option<[f64; 2]>,
     /// The spikes of its stars, to be hidden unless the image is crowded.
     pub spikes: Option<Spikes>,
     /// How far a source may be from the position asked for.
@@ -117,6 +120,14 @@ impl Image {
         } else {
             Err(Error::Input("it is not from a camera that is known".into()))
         }
+    }
+}
+
+impl Image {
+    /// A detector of DECam by its number (`CCDNUM`), from a file with all of them. Its own
+    /// zero point is used if none is given.
+    pub fn of_decam(path: &Path, number: i32, zero_point: Option<f64>) -> Result<Image, Error> {
+        decam::numbered(path, number, zero_point)
     }
 }
 

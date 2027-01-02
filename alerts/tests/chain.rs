@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use alerts::{
     Area, Candidate, Error, FEATURES, Grid, Job, Model, Pack, Packed, Packets, Quality, Stacks,
-    Store, Stored, Subtraction, Survey, examine, measure, stack,
+    Store, Stored, Subtraction, Survey, choose, examine, measure, stack,
 };
 use apache_avro::types::Value;
 use common::Random;
@@ -97,6 +97,7 @@ fn image(sources: &[Source], shift: [f64; 2], mjd: f64, seed: u64) -> Image {
             interpolation: Interpolation::Bilinear,
             sharp: true,
             dark_defects: false,
+            at_edges: None,
             spikes: None,
             farthest: 5.5,
         },
@@ -459,6 +460,83 @@ fn an_image_from_the_ground_is_matched_to_its_reference() {
     }
     let others = pack.header.candidates.len() - new.len();
     assert!(others <= 3, "{others} others");
+}
+
+#[test]
+fn a_source_near_the_edge_of_an_image_from_the_ground_is_found() {
+    let earlier = field();
+    let new = [([300.0, 16.0], 6000.0), ([622.0, 430.0], 6000.0)];
+    let more: Vec<Source> = new.iter().map(|(at, flux)| (*at, *flux, WIDTH)).collect();
+    let science = from_the_ground(&[earlier.clone(), more].concat(), 1.3, [0.0; 2], 95);
+    let mut subtraction = Subtraction::new(&science);
+    let reference = from_the_ground(&earlier, 1.0, [-2.62, 1.4], 96);
+    subtraction.add(&reference).unwrap();
+    let subtracted = subtraction.finish().unwrap();
+    let name = "ztf_20180609275660_000679_zr_c04_o_q3";
+    let pack = examine(name, &science, &subtracted, &[], 5.0, None).unwrap();
+    for (at, flux) in new {
+        let near = |one: &&Candidate| (one.at[0] - at[0]).hypot(one.at[1] - at[1]) < 0.3;
+        let found = pack.header.candidates.iter().find(near).unwrap();
+        assert!((found.flux / flux - 1.0).abs() < 4.0 * found.error / flux + 0.02);
+    }
+}
+
+#[test]
+fn sources_are_added_to_stars_and_galaxies_but_not_to_cosmic_rays() {
+    let sources = field();
+    let mut image = from_the_ground(&sources, 1.7, [0.0; 2], 94);
+    let rays: Vec<[usize; 2]> = (0..40)
+        .map(|i| [50 + 48 * (i / 8), 50 + 48 * (i % 8)])
+        .collect();
+    for [y, x] in &rays {
+        for k in 0..9 {
+            image.image[[y + k, x + k / 2]] = 3000.0;
+            image.image[[y + k, x + k / 2 + 1]] = 2500.0;
+        }
+    }
+    let fakes = choose(&image, 900, [1000.0, 10_000.0], "image");
+    // No more than there are sources, and two others for each.
+    assert!((150..=510).contains(&fakes.len()), "{}", fakes.len());
+    let places: Vec<[f64; 2]> = fakes
+        .iter()
+        .map(|fake| image.wcs.pixel(fake.sky).unwrap())
+        .collect();
+    let apart = |a: &[f64; 2], b: &[f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
+    for (i, at) in places.iter().enumerate() {
+        assert!(places[..i].iter().all(|other| apart(at, other) > 9.9));
+        if i % 3 == 2 {
+            assert!(sources.iter().any(|(source, ..)| apart(at, source) < 1.0));
+        }
+    }
+}
+
+#[test]
+fn the_light_of_a_source_in_each_reference_from_the_ground_is_known() {
+    let (at, flux) = ([300.0, 420.0], 8000.0);
+    let with = |flux: f64| [field(), vec![(at, flux, WIDTH)]].concat();
+    let science = from_the_ground(&with(flux), 1.3, [0.0; 2], 90);
+    let mut subtraction = Subtraction::new(&science);
+    let references = [(0.0, 1.0, [2.62, -1.4]), (3000.0, 1.5, [-3.3, 0.8])];
+    for (i, (flux, width, shift)) in references.into_iter().enumerate() {
+        let reference = from_the_ground(&with(flux), width, shift, 91 + i as u64);
+        subtraction.add(&reference).unwrap();
+    }
+    assert_eq!(subtraction.len(), 2);
+    let subtracted = subtraction.finish().unwrap();
+    let name = "c4d_261227_044809_ooi_r_dsl_ccd28";
+    let pack = examine(name, &science, &subtracted, &[], 5.0, Some(&model())).unwrap();
+    let near = |one: &&Candidate| (one.at[0] - at[0]).hypot(one.at[1] - at[1]) < 0.3;
+    let found = pack.header.candidates.iter().find(near).unwrap();
+
+    let path = std::env::temp_dir().join(format!("skydiff-shares-{}", std::process::id()));
+    pack.write(&path).unwrap();
+    let shares = Packed::open(&path).unwrap().shares(&[found.sky]).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let shares = shares[0].as_ref().unwrap();
+    // The sharper reference shows faint sources better.
+    assert!(shares[0] > 0.55 && (shares[0] + shares[1] - 1.0).abs() < 1e-6);
+    let whole = found.flux + 3000.0 * shares[1];
+    assert!((whole / flux - 1.0).abs() < 4.0 * found.error / flux + 0.02);
 }
 
 #[test]

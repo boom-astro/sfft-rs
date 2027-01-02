@@ -46,6 +46,7 @@ const CAMERA: Camera = Camera {
     interpolation: Interpolation::Bilinear,
     sharp: true,
     dark_defects: false,
+    at_edges: None,
     spikes: Some(SPIKES),
     // 0.6 arcseconds.
     farthest: 5.5,

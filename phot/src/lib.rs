@@ -27,6 +27,7 @@ mod tie;
 mod ztf;
 
 pub use coordinates::{Wcs, separation, unit_vector};
+pub use decam::zero_file;
 pub use error::Error;
 pub use exposure::{CatalogStar, Exposure};
 pub use forced::{Aim, LeftOut, LightCurve, Point, light_curve};

@@ -103,7 +103,7 @@ pub struct Subtraction<'a> {
     placed: Option<Placed>,
     /// The spikes of its stars, unless it is crowded.
     spikes: Option<Spiky>,
-    /// The difference with the only reference of an image from the ground.
+    /// The references of an image from the ground.
     ground: Option<Ground>,
 }
 
@@ -163,7 +163,7 @@ impl<'a> Subtraction<'a> {
             shapes: Vec::new(),
             placed: None,
             spikes: Spiky::find(science),
-            ground: None,
+            ground: is_from_ground(science).then(|| Ground::new(science)),
         }
     }
 
@@ -215,10 +215,10 @@ impl<'a> Subtraction<'a> {
             }
         }
         let offset = offset(middle).unwrap_or_default();
-        let back = Mapping::new(science.image.dim(), |at| {
+        let back = |at| {
             let q = reference.wcs.locate(science.wcs.direction(at))?;
             Some(shift.there(q))
-        });
+        };
         let quality = Quality {
             expected,
             found,
@@ -227,12 +227,13 @@ impl<'a> Subtraction<'a> {
             scale,
             scatter: reference.scatter,
         };
-        if is_from_ground(science) {
+        if let Some(ground) = &mut self.ground {
             let there = |q| science.wcs.locate(reference.wcs.direction(shift.back(q)));
-            let ground = Ground::new(science, reference, &back, there);
-            self.ground = Some(ground.map_err(|why| Unused::Unmatched(why.to_string()))?);
+            let added = ground.add(reference, back, there, scale);
+            added.map_err(|why| Unused::Unmatched(why.to_string()))?;
             return Ok(quality);
         }
+        let back = Mapping::new(science.image.dim(), back);
         let there = Mapping::new(reference.image.dim(), |q| {
             science.wcs.locate(reference.wcs.direction(shift.back(q)))
         });
@@ -290,11 +291,12 @@ impl<'a> Subtraction<'a> {
 
     /// How many references were taken.
     pub fn len(&self) -> usize {
-        self.references.len()
+        let ground = self.ground.as_ref().map_or(0, Ground::len);
+        self.references.len() + ground
     }
 
     pub fn is_empty(&self) -> bool {
-        self.references.is_empty()
+        self.len() == 0
     }
 
     pub fn finish(mut self) -> Result<Subtracted, Error> {

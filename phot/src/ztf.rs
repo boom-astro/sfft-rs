@@ -20,6 +20,7 @@ const CAMERA: Camera = Camera {
     interpolation: Interpolation::Lanczos3,
     sharp: false,
     dark_defects: false,
+    at_edges: None,
     spikes: None,
     farthest: 1.5,
 };

@@ -15,6 +15,14 @@ const HOST: [f32; 2] = [5.0, 100.0];
 /// light. More is of other sources.
 const OWN: [f64; 2] = [0.1, 0.3];
 
+/// Light that is on fewer pixels than this part of those of a star comes from a cosmic ray.
+const SHARP: f64 = 0.8;
+
+/// Sources that are added are at least so many pixels apart, if a place for them is found
+/// in so many tries.
+const ALONE: f64 = 10.0;
+const TRIES: usize = 100;
+
 /// A source that is not there, to test what is found.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Fake {
@@ -33,11 +41,15 @@ pub struct Fake {
 
 /// Chooses sources for a test with fluxes between two values, evenly in their
 /// logarithm: a third anywhere, a third where there is light, and a third at the
-/// centre of something bright. One in four is gone in the new image.
+/// centre of something bright. One in four is gone in the new image. They are fewer if
+/// the image has no more places that are far enough from the others.
 pub fn choose(image: &Exposure, count: usize, flux: [f64; 2], name: &str) -> Vec<Fake> {
     let mut random = Random::new(name);
     let noise = image.noise as f32;
     let (ny, nx) = image.image.dim();
+    let stamp = image.psf.stamp([0.0; 2]);
+    let (i, j) = (stamp.nrows() / 2, stamp.ncols() / 2);
+    let star = stamp.slice(ndarray::s![i - 1..i + 2, j - 1..j + 2]).sum() / stamp[[i, j]];
     let mut lit = Vec::new();
     let mut centers = Vec::new();
     let mut sum = 0.0_f64;
@@ -49,6 +61,10 @@ pub fn choose(image: &Exposure, count: usize, flux: [f64; 2], name: &str) -> Vec
         let near = image.image.slice(ndarray::s![y - 1..y + 2, x - 1..x + 2]);
         // Light on fewer pixels comes from the detector.
         if near.iter().filter(|n| **n / noise > HOST[0]).count() < 5 {
+            continue;
+        }
+        let peak = near.iter().fold(0.0, |a: f32, b| a.max(*b));
+        if f64::from(near.sum()) < SHARP * star * f64::from(peak) {
             continue;
         }
         sum += f64::from(v.min(HOST[1]));
@@ -66,18 +82,31 @@ pub fn choose(image: &Exposure, count: usize, flux: [f64; 2], name: &str) -> Vec
         }
     }
     let mut fakes = Vec::new();
+    let mut taken: Vec<[f64; 2]> = Vec::new();
     for i in 0..count {
-        let anywhere = [random.uniform() * ny as f64, random.uniform() * nx as f64];
-        let at = match i % 3 {
-            1 if !lit.is_empty() => {
-                let part = random.uniform() * sum;
-                let k = lit.partition_point(|(sum, _)| *sum < part);
-                let at = lit[k.min(lit.len() - 1)].1;
-                at.map(|v| v + random.uniform() - 0.5)
+        let mut place = || {
+            let anywhere = [random.uniform() * ny as f64, random.uniform() * nx as f64];
+            match i % 3 {
+                1 if !lit.is_empty() => {
+                    let part = random.uniform() * sum;
+                    let k = lit.partition_point(|(sum, _)| *sum < part);
+                    let at = lit[k.min(lit.len() - 1)].1;
+                    at.map(|v| v + random.uniform() - 0.5)
+                }
+                2 if !centers.is_empty() => {
+                    centers[(random.uniform() * centers.len() as f64) as usize]
+                }
+                _ => anywhere,
             }
-            2 if !centers.is_empty() => centers[(random.uniform() * centers.len() as f64) as usize],
-            _ => anywhere,
         };
+        let alone = |at: &[f64; 2]| {
+            let far = |other: &[f64; 2]| (at[0] - other[0]).hypot(at[1] - other[1]) >= ALONE;
+            taken.iter().all(far)
+        };
+        let Some(at) = (0..TRIES).map(|_| place()).find(alone) else {
+            break;
+        };
+        taken.push(at);
         let bright = flux[0] * (flux[1] / flux[0]).powf(random.uniform());
         let gone = random.uniform() < 0.25;
         fakes.push(Fake {
